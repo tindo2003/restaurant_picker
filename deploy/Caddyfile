@@ -1,0 +1,8 @@
+{$DISHMAP_DOMAIN} {
+    encode gzip zstd
+
+    reverse_proxy 127.0.0.1:3001 {
+        # Flush immediately for Server-Sent Events (/api/search)
+        flush_interval -1
+    }
+}
