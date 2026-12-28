@@ -618,9 +618,13 @@ export async function runExtractStage(
         }
       }
 
-      // $0 cross-restaurant reuse: identical snapshot content hash OR extracted regional sibling
+      // $0 cross-restaurant reuse: identical snapshot content hash (same brand) OR extracted regional sibling
       if (!options.force) {
-        const hashMatch = store.findExtractedByCombinedHash(combinedHash, r.id);
+        const hashMatch = store.findExtractedByCombinedHash(
+          combinedHash,
+          r.id,
+          r.name,
+        );
         const siblingMatch = hashMatch
           ? null
           : store.findReusableSibling(r, { requireExtracted: true });

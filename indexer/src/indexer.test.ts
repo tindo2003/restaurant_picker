@@ -906,7 +906,14 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
       });
       const id2 = store.upsertRestaurant({
         external_id: 'hash-2',
-        name: 'Spot B',
+        name: 'Spot A #2',
+        postal_code: '95129',
+        website_url: url,
+        source_type: 'official_site',
+      });
+      const idOther = store.upsertRestaurant({
+        external_id: 'hash-other',
+        name: 'Shabuway',
         postal_code: '95129',
         website_url: url,
         source_type: 'official_site',
@@ -950,6 +957,12 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
       store.updateRestaurantCrawlStatus(id1, 'extracted', null);
       store.updateJob(id1, 'extract', 'done');
       store.updateRestaurantCrawlStatus(id2, 'crawled', null);
+
+      // Unrelated brand sharing the same hospitality-group URL hash must NOT cross-clone
+      assert.equal(
+        store.findExtractedByCombinedHash(combinedHash, idOther, 'Shabuway'),
+        null,
+      );
 
       const budget = new BudgetTracker(10, 0);
       const res = await runExtractStage(store, budget);

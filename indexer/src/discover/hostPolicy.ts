@@ -126,6 +126,14 @@ export const REJECTED_JUNK_DOMAINS = [
   '24hourfitness.com',
   'speedway.com',
   'city-data.com',
+  'compass-usa.com',
+  'cafebonappetit.com',
+  'patch.com',
+  'sevenrooms.com',
+  'atly.com',
+  '76.com',
+  'uber.com',
+  'clubdemo.com',
 ];
 
 export const SPA_LIKELY_DOMAINS = [
@@ -176,9 +184,22 @@ export function normalizeUrl(raw: string | null | undefined): string | null {
 export function isRejectedDomain(url: string): boolean {
   try {
     const u = new URL(url);
-    const host = u.hostname.toLowerCase();
+    const host = u.hostname.toLowerCase().replace(/^www\./, '');
     if (host.endsWith('.gov') || host.endsWith('.edu')) return true;
     if (/(?:^|[.-])school\.(org|net|com)$/i.test(host)) return true;
+    // Bare POS vendor root homepages (e.g. https://www.clover.com/) are never a restaurant menu
+    if (
+      (u.pathname === '/' || u.pathname === '') &&
+      (host === 'clover.com' ||
+        host === 'getbento.com' ||
+        host === 'bentobox.com' ||
+        host === 'toasttab.com' ||
+        host === 'squareup.com' ||
+        host === 'chownow.com' ||
+        host === 'order.online')
+    ) {
+      return true;
+    }
     return hostMatchesList(host, REJECTED_JUNK_DOMAINS);
   } catch {
     return true;

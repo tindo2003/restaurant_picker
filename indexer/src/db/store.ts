@@ -8,6 +8,7 @@ import {
   containsCjk,
   normalizeText,
   sha256,
+  tokenSimilarity,
   tokenizeCjkForIndex,
   tokenizeCjkForQuery,
 } from '../utils/text.js';
@@ -924,14 +925,16 @@ export class MenuStore {
   }
 
   /**
-   * Finds any already-extracted restaurant with the exact same snapshots combined_hash
-   * so Stage 4 can reuse extracted dishes at $0 Bedrock cost.
+   * Finds an already-extracted restaurant of the SAME brand with the exact same snapshots
+   * combined_hash so Stage 4 can reuse extracted dishes at $0 Bedrock cost without cross-cloning
+   * unrelated brands that happen to share a hospitality-group or mall directory URL.
    */
   public findExtractedByCombinedHash(
     combinedHash: string,
     excludeRestaurantId: number,
+    targetRestaurantName?: string,
   ): { sourceRestaurantId: number; sourceName: string; dishCount: number } | null {
-    const row = this.db
+    const rows = this.db
       .prepare(
         `SELECT es.restaurant_id AS id, r.name, es.dish_count
          FROM extraction_state es
@@ -941,18 +944,37 @@ export class MenuStore {
            AND es.dish_count > 0
            AND r.crawl_status = 'extracted'
          ORDER BY es.dish_count DESC, es.restaurant_id ASC
-         LIMIT 1`,
+         LIMIT 20`,
       )
-      .get(combinedHash, excludeRestaurantId) as
-      | { id: number; name: string; dish_count: number }
-      | undefined;
+      .all(combinedHash, excludeRestaurantId) as Array<{
+      id: number;
+      name: string;
+      dish_count: number;
+    }>;
 
-    if (!row) return null;
-    return {
-      sourceRestaurantId: row.id,
-      sourceName: row.name,
-      dishCount: row.dish_count,
-    };
+    const targetBrand = targetRestaurantName
+      ? normalizeBrandKey(targetRestaurantName)
+      : null;
+
+    for (const row of rows) {
+      if (targetBrand) {
+        const candBrand = normalizeBrandKey(row.name);
+        const sameBrand =
+          candBrand === targetBrand ||
+          (candBrand.length >= 4 &&
+            targetBrand.length >= 4 &&
+            (candBrand.startsWith(targetBrand) || targetBrand.startsWith(candBrand))) ||
+          tokenSimilarity(row.name, targetRestaurantName!) >= 0.5;
+        if (!sameBrand) continue;
+      }
+      return {
+        sourceRestaurantId: row.id,
+        sourceName: row.name,
+        dishCount: row.dish_count,
+      };
+    }
+
+    return null;
   }
 
   /**
