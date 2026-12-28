@@ -1,5 +1,5 @@
 import type { GeocodeResult } from '../../../shared/types.js';
-import type { DishCacheDb } from '../db/cache.js';
+import type { DishCacheStore } from '../db/cache.js';
 import {
   BAY_AREA_BOUNDS,
   BAY_AREA_PRESETS,
@@ -15,11 +15,11 @@ interface NominatimItem {
 
 /**
  * Resolves a Bay Area city, neighborhood, ZIP code, or street address to coordinates.
- * Checks Bay Area presets -> SQLite cache -> OpenStreetMap Nominatim (free, no key).
+ * Checks Bay Area presets -> cache -> OpenStreetMap Nominatim (free, no key).
  */
 export async function geocodeLocation(
   query: string,
-  cache: DishCacheDb,
+  cache: DishCacheStore,
 ): Promise<GeocodeResult | null> {
   const trimmed = query.trim();
   if (!trimmed) return null;
@@ -48,8 +48,8 @@ export async function geocodeLocation(
     };
   }
 
-  // 2. Check SQLite cache
-  const cached = cache.getGeocode(trimmed);
+  // 2. Check cache
+  const cached = await cache.getGeocode(trimmed);
   if (cached) return cached;
 
   // 3. Query OpenStreetMap Nominatim biased toward SF Bay Area
@@ -101,7 +101,7 @@ export async function geocodeLocation(
       isBayArea: isWithinBayArea(lat, lng),
     };
 
-    cache.setGeocode(trimmed, result);
+    await cache.setGeocode(trimmed, result);
     return result;
   } catch (error) {
     console.warn('[geocode] Nominatim lookup failed:', (error as Error).message);

@@ -65,12 +65,12 @@ export function SearchBar({
             className="mode-indicator"
             title={
               mockMode
-                ? 'Running on built-in Bay Area demo data (zero API spend). Add keys in .env and set USE_MOCK_DATA=false for live lookups.'
-                : 'Connected to live Places + Bedrock Nova 2 Lite + Gemini Search Grounding'
+                ? 'Showing sample Bay Area restaurant data'
+                : 'Searching live Bay Area restaurant menus and reviews'
             }
           >
             <span className={`mode-dot ${mockMode ? 'mock' : ''}`} />
-            {mockMode ? 'Demo Mode (Zero API Spend)' : 'Live Verification'}
+            {mockMode ? 'Sample Bay Area Data' : 'Live Menu Search'}
           </div>
         </div>
 

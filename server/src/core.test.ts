@@ -104,9 +104,9 @@ describe('Dish expansion, vibe cravings, SQLite cache, and SSE auto-widening', (
     expect(vibe.expansion.suggestedDishes).toContain('Khao Soi');
   });
 
-  it('respects SQLite TTL and returns cached verification hits', () => {
+  it('respects SQLite TTL and returns cached verification hits', async () => {
     cache = new DishCacheDb(':memory:', 60_000);
-    cache.setVerification('place-1', 'Súp Cua', {
+    await cache.setVerification('place-1', 'Súp Cua', {
       tier: 'confirmed_menu',
       matchedItemName: 'Súp Cua Măng Tây',
       price: '$12.95',
@@ -119,13 +119,13 @@ describe('Dish expansion, vibe cravings, SQLite cache, and SSE auto-widening', (
       fromCache: false,
     });
 
-    const cached = cache.getVerification('place-1', 'Súp Cua');
+    const cached = await cache.getVerification('place-1', 'Súp Cua');
     expect(cached).not.toBeNull();
     expect(cached?.fromCache).toBe(true);
     expect(cached?.matchedItemName).toBe('Súp Cua Măng Tây');
 
     // Expired entry returns null
-    cache.setVerification('place-old', 'Súp Cua', {
+    await cache.setVerification('place-old', 'Súp Cua', {
       tier: 'confirmed_menu',
       matchedItemName: 'Old Item',
       price: null,
@@ -137,7 +137,7 @@ describe('Dish expansion, vibe cravings, SQLite cache, and SSE auto-widening', (
       verifiedAt: Date.now() - 120_000,
       fromCache: false,
     });
-    expect(cache.getVerification('place-old', 'Súp Cua')).toBeNull();
+    expect(await cache.getVerification('place-old', 'Súp Cua')).toBeNull();
   });
 
   it('auto-widens a tight 1-mile San Jose súp cua search up to <=15 mi until >=3 verified matches', async () => {

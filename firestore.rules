@@ -1,0 +1,38 @@
+rules_version = '2';
+
+// Assumed Data Model:
+// - Collection dish_expansions (ID: sanitized normalized queryKey) -> fields: queryKey: string (required, size <= 200), payloadJson: string (required, size <= 20000), createdAt: number (required)
+// - Collection places_cache (ID: placeId) -> fields: placeId: string (required, size <= 200), payloadJson: string (required, size <= 60000), updatedAt: number (required)
+// - Collection verifications (ID: placeId__dishKey) -> fields: placeId: string (required, size <= 200), dishKey: string (required, size <= 200), payloadJson: string (required, size <= 20000), verifiedAt: number (required)
+// - Collection geocode_cache (ID: sanitized normalized queryKey) -> fields: queryKey: string (required, size <= 200), payloadJson: string (required, size <= 4000), updatedAt: number (required)
+//
+// Access Matrix:
+// - DishMap is a stateless search app with server-owned Firestore caching accessed exclusively by the Express backend via firebase-admin/firestore.
+// - Collection dish_expansions -> get/list/create/update/delete: server only (deny all client SDK access)
+// - Collection places_cache -> get/list/create/update/delete: server only (deny all client SDK access)
+// - Collection verifications -> get/list/create/update/delete: server only (deny all client SDK access)
+// - Collection geocode_cache -> get/list/create/update/delete: server only (deny all client SDK access)
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    match /dish_expansions/{queryKey} {
+      allow read, write: if false;
+    }
+
+    match /places_cache/{placeId} {
+      allow read, write: if false;
+    }
+
+    match /verifications/{verificationId} {
+      allow read, write: if false;
+    }
+
+    match /geocode_cache/{queryKey} {
+      allow read, write: if false;
+    }
+
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

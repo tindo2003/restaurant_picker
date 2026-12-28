@@ -1,5 +1,5 @@
 import type { DishExpansion } from '../../../shared/types.js';
-import type { DishCacheDb } from '../db/cache.js';
+import type { DishCacheStore } from '../db/cache.js';
 import { normalizeText } from '../utils/text.js';
 import { invokeBedrockJson, isBedrockConfigured } from './bedrock.js';
 import { invokeGeminiTextJson, isGeminiConfigured } from './gemini.js';
@@ -45,8 +45,12 @@ const CURATED_DISHES: Record<string, CuratedDishProfile> = {
     variants: [
       'súp cua',
       'sup cua',
+      'soup cua',
       'súp cua măng tây',
       'sup cua mang tay',
+      'súp măng cua',
+      'sup mang cua',
+      'soup mang cua',
       'súp cua óc heo',
       'crab soup',
       'crab asparagus soup',
@@ -297,11 +301,11 @@ export interface ExpandDishResult {
  */
 export async function expandDishQuery(
   rawQuery: string,
-  cache: DishCacheDb,
+  cache: DishCacheStore,
   options: { skipLlm?: boolean } = {},
 ): Promise<ExpandDishResult> {
   const cleanedRaw = rawQuery.trim();
-  const cached = cache.getDishExpansion(cleanedRaw);
+  const cached = await cache.getDishExpansion(cleanedRaw);
   if (cached) {
     return { expansion: cached, usedBedrock: false };
   }
@@ -328,7 +332,7 @@ export async function expandDishQuery(
       openLateRequested,
       searchQueries: [`${title} restaurant`],
     };
-    cache.setDishExpansion(cleanedRaw, expansion);
+    await cache.setDishExpansion(cleanedRaw, expansion);
     return { expansion, usedBedrock: false };
   }
 
@@ -350,7 +354,7 @@ export async function expandDishQuery(
           `${profile.inferredCuisine} restaurant`,
         ],
       };
-      cache.setDishExpansion(cleanedRaw, expansion);
+      await cache.setDishExpansion(cleanedRaw, expansion);
       return { expansion, usedBedrock: false };
     }
   }
@@ -370,7 +374,7 @@ export async function expandDishQuery(
         openLateRequested,
         searchQueries: vibe.searchQueries,
       };
-      cache.setDishExpansion(cleanedRaw, expansion);
+      await cache.setDishExpansion(cleanedRaw, expansion);
       return { expansion, usedBedrock: false };
     }
   }
@@ -453,7 +457,7 @@ export async function expandDishQuery(
             : defaultQueries,
       };
 
-      cache.setDishExpansion(cleanedRaw, expansion);
+      await cache.setDishExpansion(cleanedRaw, expansion);
       return { expansion, usedBedrock };
     }
   }
@@ -477,6 +481,6 @@ export async function expandDishQuery(
     searchQueries: [`${cleanedRaw} restaurant`],
   };
 
-  cache.setDishExpansion(cleanedRaw, fallback);
+  await cache.setDishExpansion(cleanedRaw, fallback);
   return { expansion: fallback, usedBedrock: false };
 }

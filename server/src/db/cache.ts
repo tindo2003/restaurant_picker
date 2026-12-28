@@ -1,6 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { getApps, initializeApp, type App } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import type {
   DishEvidence,
   DishExpansion,
@@ -35,7 +37,217 @@ export interface CachedPlace {
   updatedAt: number;
 }
 
-export class DishCacheDb {
+export interface DishCacheStore {
+  readonly backend: 'firestore' | 'sqlite';
+  getDishExpansion(rawQuery: string): Promise<DishExpansion | null>;
+  setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void>;
+  getPlace(placeId: string, ignoreTtl?: boolean): Promise<CachedPlace | null>;
+  upsertPlace(place: CachedPlace): Promise<void>;
+  getVerification(
+    placeId: string,
+    canonicalDish: string,
+    modifiers?: string[],
+  ): Promise<DishEvidence | null>;
+  setVerification(
+    placeId: string,
+    canonicalDish: string,
+    evidence: DishEvidence,
+    modifiers?: string[],
+  ): Promise<void>;
+  getGeocode(query: string): Promise<GeocodeResult | null>;
+  setGeocode(query: string, result: GeocodeResult): Promise<void>;
+  close(): void;
+}
+
+function buildDishKey(canonicalDish: string, modifiers: string[]): string {
+  const base = canonicalKey(canonicalDish);
+  if (modifiers.length === 0) return base;
+  const modKey = [...modifiers]
+    .map((m) => canonicalKey(m))
+    .filter(Boolean)
+    .sort()
+    .join('+');
+  return modKey ? `${base}__${modKey}` : base;
+}
+
+function safeDocId(raw: string): string {
+  const cleaned = raw
+    .replace(/\//g, '_')
+    .replace(/\s+/g, '_')
+    .replace(/[^a-zA-Z0-9_+-]/g, '_')
+    .slice(0, 180);
+  return cleaned || 'default';
+}
+
+/**
+ * Named Firestore Enterprise cache store (server-only via firebase-admin/firestore).
+ * Actively reads/writes all 4 collections declared in firebase-blueprint.json:
+ * dish_expansions, places_cache, verifications, geocode_cache.
+ */
+export class FirestoreCacheStore implements DishCacheStore {
+  readonly backend = 'firestore' as const;
+  private db: Firestore;
+  private ttlMs: number;
+
+  constructor(
+    projectId = config.firebaseProjectId,
+    databaseId = config.firestoreDatabaseId,
+    ttlMs = config.cacheTtlMs,
+  ) {
+    let app: App;
+    if (getApps().length > 0) {
+      app = getApps()[0];
+    } else {
+      app = initializeApp({ projectId });
+    }
+    this.db = getFirestore(app, databaseId);
+    this.ttlMs = ttlMs;
+  }
+
+  async getDishExpansion(rawQuery: string): Promise<DishExpansion | null> {
+    const queryKey = safeDocId(normalizeText(rawQuery));
+    try {
+      const snap = await this.db.collection('dish_expansions').doc(queryKey).get();
+      if (!snap.exists) return null;
+      const data = snap.data() as { payloadJson?: string } | undefined;
+      if (!data?.payloadJson) return null;
+      return JSON.parse(data.payloadJson) as DishExpansion;
+    } catch (err) {
+      console.warn('[firestore] getDishExpansion failed:', (err as Error).message);
+      return null;
+    }
+  }
+
+  async setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void> {
+    const queryKey = safeDocId(normalizeText(rawQuery));
+    try {
+      await this.db.collection('dish_expansions').doc(queryKey).set({
+        queryKey,
+        payloadJson: JSON.stringify(expansion),
+        createdAt: Date.now(),
+      });
+    } catch (err) {
+      console.warn('[firestore] setDishExpansion failed:', (err as Error).message);
+    }
+  }
+
+  async getPlace(placeId: string, ignoreTtl = false): Promise<CachedPlace | null> {
+    const docId = safeDocId(placeId);
+    try {
+      const snap = await this.db.collection('places_cache').doc(docId).get();
+      if (!snap.exists) return null;
+      const data = snap.data() as
+        | { payloadJson?: string; updatedAt?: number }
+        | undefined;
+      if (!data?.payloadJson) return null;
+      if (!ignoreTtl && Date.now() - (data.updatedAt ?? 0) > this.ttlMs) return null;
+      return JSON.parse(data.payloadJson) as CachedPlace;
+    } catch (err) {
+      console.warn('[firestore] getPlace failed:', (err as Error).message);
+      return null;
+    }
+  }
+
+  async upsertPlace(place: CachedPlace): Promise<void> {
+    const docId = safeDocId(place.placeId);
+    try {
+      await this.db.collection('places_cache').doc(docId).set({
+        placeId: place.placeId,
+        payloadJson: JSON.stringify(place),
+        updatedAt: place.updatedAt,
+      });
+    } catch (err) {
+      console.warn('[firestore] upsertPlace failed:', (err as Error).message);
+    }
+  }
+
+  async getVerification(
+    placeId: string,
+    canonicalDish: string,
+    modifiers: string[] = [],
+  ): Promise<DishEvidence | null> {
+    const dishKey = buildDishKey(canonicalDish, modifiers);
+    const verificationId = safeDocId(`${placeId}__${dishKey}`);
+    try {
+      const snap = await this.db
+        .collection('verifications')
+        .doc(verificationId)
+        .get();
+      if (!snap.exists) return null;
+      const data = snap.data() as
+        | { payloadJson?: string; verifiedAt?: number }
+        | undefined;
+      if (!data?.payloadJson) return null;
+      if (Date.now() - (data.verifiedAt ?? 0) > this.ttlMs) return null;
+      const parsed = JSON.parse(data.payloadJson) as DishEvidence;
+      return { ...parsed, fromCache: true };
+    } catch (err) {
+      console.warn('[firestore] getVerification failed:', (err as Error).message);
+      return null;
+    }
+  }
+
+  async setVerification(
+    placeId: string,
+    canonicalDish: string,
+    evidence: DishEvidence,
+    modifiers: string[] = [],
+  ): Promise<void> {
+    const dishKey = buildDishKey(canonicalDish, modifiers);
+    const verificationId = safeDocId(`${placeId}__${dishKey}`);
+    try {
+      await this.db.collection('verifications').doc(verificationId).set({
+        placeId,
+        dishKey,
+        payloadJson: JSON.stringify(evidence),
+        verifiedAt: evidence.verifiedAt,
+      });
+    } catch (err) {
+      console.warn('[firestore] setVerification failed:', (err as Error).message);
+    }
+  }
+
+  async getGeocode(query: string): Promise<GeocodeResult | null> {
+    const queryKey = safeDocId(normalizeText(query));
+    try {
+      const snap = await this.db.collection('geocode_cache').doc(queryKey).get();
+      if (!snap.exists) return null;
+      const data = snap.data() as
+        | { payloadJson?: string; updatedAt?: number }
+        | undefined;
+      if (!data?.payloadJson) return null;
+      if (Date.now() - (data.updatedAt ?? 0) > 30 * 24 * 60 * 60 * 1000) return null;
+      return JSON.parse(data.payloadJson) as GeocodeResult;
+    } catch (err) {
+      console.warn('[firestore] getGeocode failed:', (err as Error).message);
+      return null;
+    }
+  }
+
+  async setGeocode(query: string, result: GeocodeResult): Promise<void> {
+    const queryKey = safeDocId(normalizeText(query));
+    try {
+      await this.db.collection('geocode_cache').doc(queryKey).set({
+        queryKey,
+        payloadJson: JSON.stringify(result),
+        updatedAt: Date.now(),
+      });
+    } catch (err) {
+      console.warn('[firestore] setGeocode failed:', (err as Error).message);
+    }
+  }
+
+  close(): void {
+    // Firestore Admin SDK manages connections automatically
+  }
+}
+
+/**
+ * Local Node built-in SQLite cache store used for offline unit tests (:memory:)
+ * and local dev when Cloud Run / ADC is not active.
+ */
+export class DishCacheDb implements DishCacheStore {
+  readonly backend = 'sqlite' as const;
   private db: DatabaseSync;
   private ttlMs: number;
 
@@ -81,7 +293,7 @@ export class DishCacheDb {
     `);
   }
 
-  getDishExpansion(rawQuery: string): DishExpansion | null {
+  async getDishExpansion(rawQuery: string): Promise<DishExpansion | null> {
     const key = normalizeText(rawQuery);
     const row = this.db
       .prepare('SELECT payload_json FROM dish_expansions WHERE query_key = ?')
@@ -94,7 +306,7 @@ export class DishCacheDb {
     }
   }
 
-  setDishExpansion(rawQuery: string, expansion: DishExpansion): void {
+  async setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void> {
     const key = normalizeText(rawQuery);
     this.db
       .prepare(
@@ -107,7 +319,7 @@ export class DishCacheDb {
       .run(key, JSON.stringify(expansion), Date.now());
   }
 
-  getPlace(placeId: string, ignoreTtl = false): CachedPlace | null {
+  async getPlace(placeId: string, ignoreTtl = false): Promise<CachedPlace | null> {
     const row = this.db
       .prepare('SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?')
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
@@ -120,7 +332,7 @@ export class DishCacheDb {
     }
   }
 
-  upsertPlace(place: CachedPlace): void {
+  async upsertPlace(place: CachedPlace): Promise<void> {
     this.db
       .prepare(
         `INSERT INTO places_cache (place_id, payload_json, updated_at)
@@ -132,12 +344,12 @@ export class DishCacheDb {
       .run(place.placeId, JSON.stringify(place), place.updatedAt);
   }
 
-  getVerification(
+  async getVerification(
     placeId: string,
     canonicalDish: string,
     modifiers: string[] = [],
-  ): DishEvidence | null {
-    const dishKey = this.buildDishKey(canonicalDish, modifiers);
+  ): Promise<DishEvidence | null> {
+    const dishKey = buildDishKey(canonicalDish, modifiers);
     const row = this.db
       .prepare(
         'SELECT payload_json, verified_at FROM verifications WHERE place_id = ? AND dish_key = ?',
@@ -155,13 +367,13 @@ export class DishCacheDb {
     }
   }
 
-  setVerification(
+  async setVerification(
     placeId: string,
     canonicalDish: string,
     evidence: DishEvidence,
     modifiers: string[] = [],
-  ): void {
-    const dishKey = this.buildDishKey(canonicalDish, modifiers);
+  ): Promise<void> {
+    const dishKey = buildDishKey(canonicalDish, modifiers);
     this.db
       .prepare(
         `INSERT INTO verifications (place_id, dish_key, payload_json, verified_at)
@@ -173,13 +385,12 @@ export class DishCacheDb {
       .run(placeId, dishKey, JSON.stringify(evidence), evidence.verifiedAt);
   }
 
-  getGeocode(query: string): GeocodeResult | null {
+  async getGeocode(query: string): Promise<GeocodeResult | null> {
     const key = normalizeText(query);
     const row = this.db
       .prepare('SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?')
       .get(key) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
-    // Geocode entries are long-lived (30 days)
     if (Date.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
     try {
       return JSON.parse(row.payload_json) as GeocodeResult;
@@ -188,7 +399,7 @@ export class DishCacheDb {
     }
   }
 
-  setGeocode(query: string, result: GeocodeResult): void {
+  async setGeocode(query: string, result: GeocodeResult): Promise<void> {
     const key = normalizeText(query);
     this.db
       .prepare(
@@ -201,27 +412,28 @@ export class DishCacheDb {
       .run(key, JSON.stringify(result), Date.now());
   }
 
-  private buildDishKey(canonicalDish: string, modifiers: string[]): string {
-    const base = canonicalKey(canonicalDish);
-    if (modifiers.length === 0) return base;
-    const modKey = [...modifiers]
-      .map((m) => canonicalKey(m))
-      .filter(Boolean)
-      .sort()
-      .join('+');
-    return modKey ? `${base}__${modKey}` : base;
-  }
-
   close(): void {
     this.db.close();
   }
 }
 
-let singletonCache: DishCacheDb | null = null;
+let singletonCache: DishCacheStore | null = null;
 
-export function getCacheDb(): DishCacheDb {
+export function getCacheDb(): DishCacheStore {
   if (!singletonCache) {
-    singletonCache = new DishCacheDb();
+    if (
+      config.isCloudRun &&
+      config.firebaseProjectId &&
+      config.firestoreDatabaseId
+    ) {
+      singletonCache = new FirestoreCacheStore(
+        config.firebaseProjectId,
+        config.firestoreDatabaseId,
+        config.cacheTtlMs,
+      );
+    } else {
+      singletonCache = new DishCacheDb();
+    }
   }
   return singletonCache;
 }

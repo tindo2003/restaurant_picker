@@ -1,6 +1,6 @@
 import type { DishExpansion, PriceLevel } from '../../../shared/types.js';
 import { config } from '../config.js';
-import type { CachedPlace, CachedPlaceReview, DishCacheDb } from '../db/cache.js';
+import type { CachedPlace, CachedPlaceReview, DishCacheStore } from '../db/cache.js';
 import { haversineMiles, milesToMeters } from '../utils/geo.js';
 
 export interface CandidatePlace extends CachedPlace {
@@ -204,7 +204,7 @@ export async function discoverCandidatesFromPlaces(params: {
   lat: number;
   lng: number;
   radiusMiles: number;
-  cache: DishCacheDb;
+  cache: DishCacheStore;
 }): Promise<DiscoverCandidatesResult> {
   const { expansion, lat, lng, radiusMiles, cache } = params;
   const queries = expansion.searchQueries.slice(0, 2);
@@ -226,7 +226,7 @@ export async function discoverCandidatesFromPlaces(params: {
       const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
       if (distanceMiles > radiusMiles) continue;
 
-      cache.upsertPlace(place);
+      await cache.upsertPlace(place);
 
       const existing = byId.get(place.placeId);
       if (existing) {

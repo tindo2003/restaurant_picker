@@ -4,7 +4,7 @@ import type {
   VerifiedRestaurant,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
-import type { DishCacheDb } from '../db/cache.js';
+import type { DishCacheStore } from '../db/cache.js';
 import { buildAutoWidenSteps } from '../utils/geo.js';
 import { expandDishQuery } from './dishExpander.js';
 import { getMockRestaurantsForQuery } from './mockData.js';
@@ -37,7 +37,7 @@ function sleep(ms: number): Promise<void> {
  */
 export async function runDishSearchStream(
   req: SearchEngineRequest,
-  cache: DishCacheDb,
+  cache: DishCacheStore,
   emit: (event: SearchSSEEvent) => void,
   isAborted: () => boolean,
 ): Promise<void> {

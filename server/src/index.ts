@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import cors from 'cors';
 import express from 'express';
 import { config } from './config.js';
@@ -16,13 +18,14 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Initialize SQLite cache on startup
-getCacheDb();
+// Initialize cache store (Firestore Enterprise on Cloud Run, SQLite locally)
+const cache = getCacheDb();
 
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     mockMode: config.useMockData,
+    cacheBackend: cache.backend,
     providers: {
       googlePlaces: config.googlePlacesApiKey.length > 0,
       awsBedrock: isBedrockConfigured(),
@@ -39,8 +42,21 @@ app.get('/api/health', (_req, res) => {
 app.use('/api', geocodeRouter);
 app.use('/api', searchRouter);
 
-app.listen(config.port, '127.0.0.1', () => {
+// Serve built React SPA on Cloud Run (or when client/dist exists)
+if (fs.existsSync(config.clientDistDir)) {
+  app.use(express.static(config.clientDistDir));
+  app.get('*', (req, res, next) => {
+    if (req.path.startsWith('/api')) {
+      next();
+      return;
+    }
+    res.sendFile(path.join(config.clientDistDir, 'index.html'));
+  });
+}
+
+const host = config.isCloudRun ? '0.0.0.0' : '127.0.0.1';
+app.listen(config.port, host, () => {
   console.log(
-    `[dish-finder] API listening on http://127.0.0.1:${config.port} | mode=${config.useMockData ? 'MOCK (zero API spend)' : 'LIVE'} | bedrock=${isBedrockConfigured() ? config.bedrockModelId : 'off'} | gemini=${isGeminiConfigured() ? config.geminiModelId : 'off'}`,
+    `[dish-finder] Server listening on http://localhost:${config.port} | mode=${config.useMockData ? 'MOCK' : 'LIVE'} | cache=${cache.backend}`,
   );
 });
