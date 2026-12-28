@@ -25,8 +25,31 @@ export interface ExtractStageSummary {
   totalDishes: number;
 }
 
-const MAX_CHUNK_CHARS = 4_500;
-const MAX_CHUNK_LINES = 55;
+const MAX_CHUNK_CHARS = 9_000;
+const MAX_CHUNK_LINES = 140;
+const MAX_CHUNKS_PER_RESTAURANT = 4;
+
+/**
+ * Scores a snapshot by menu-likeness so actual menu pages / structured JSON / OCR transcripts
+ * are always prioritized ahead of marketing/about/locations pages during extraction.
+ */
+function scoreSnapshotForExtraction(snap: MenuSnapshotRecord): number {
+  let score = 0;
+  if (snap.fetch_tier === 'serpapi_google') score += 100;
+  else if (snap.fetch_tier === 'playwright_json') score += 60;
+  else if (snap.fetch_tier === 'vision_ocr' || snap.fetch_tier === 'static_pdf') score += 45;
+  else if (snap.fetch_tier === 'chain_clone') score += 40;
+
+  if (/\/(menu|menus|restaurantmenu|food|order|ordering|dishes)\b|\.pdf/i.test(snap.source_url)) {
+    score += 30;
+  }
+  if (/\/(about|story|contact|locations?|catering|events|press|careers|gift|privacy|terms)\b/i.test(snap.source_url)) {
+    score -= 25;
+  }
+  const priceHits = (snap.raw_text.match(/\$\s*\d{1,3}(?:\.\d{2})?/g) ?? []).length;
+  score += Math.min(50, priceHits * 2);
+  return score;
+}
 
 export function chunkMenuText(
   text: string,
@@ -641,9 +664,13 @@ export async function runExtractStage(
         const seenContentHashes = new Set<string>();
         const seenLines = new Set<string>();
         let restaurantCharsProcessed = 0;
-        const maxUniqueCharsPerRestaurant = 36_000;
+        const maxUniqueCharsPerRestaurant = 22_000;
 
-        for (const snap of snapshots) {
+        const prioritizedSnapshots = [...snapshots].sort(
+          (a, b) => scoreSnapshotForExtraction(b) - scoreSnapshotForExtraction(a),
+        );
+
+        for (const snap of prioritizedSnapshots) {
           if (seenContentHashes.has(snap.content_hash)) continue;
           seenContentHashes.add(snap.content_hash);
 
@@ -689,10 +716,13 @@ export async function runExtractStage(
         }
 
         const allExtracted: ExtractedDish[] = [];
+        let chunksSent = 0;
         for (const snap of preparedSnapshots) {
+          if (chunksSent >= MAX_CHUNKS_PER_RESTAURANT) break;
           const chunks = chunkMenuText(snap.text);
           for (const chunk of chunks) {
-            if (options.shouldStop?.()) break;
+            if (options.shouldStop?.() || chunksSent >= MAX_CHUNKS_PER_RESTAURANT) break;
+            chunksSent++;
             const dishes = await extractDishesFromChunk(
               client,
               r.name,

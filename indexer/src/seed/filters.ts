@@ -185,6 +185,10 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\bconcessions?\b/i,
   /\bballpark\b/i,
   /\bclubhouse\b/i,
+  /\bburlington\s*coat\b/i,
+  /\blibrary\b/i,
+  /\bclub\s*demonstration\b/i,
+  /\b2go\s*mso\b/i,
 ];
 
 /**

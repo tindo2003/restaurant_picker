@@ -124,6 +124,8 @@ export const REJECTED_JUNK_DOMAINS = [
   'groupon.com',
   'rossstores.com',
   '24hourfitness.com',
+  'speedway.com',
+  'city-data.com',
 ];
 
 export const SPA_LIKELY_DOMAINS = [

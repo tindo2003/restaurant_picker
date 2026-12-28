@@ -29,6 +29,33 @@ const ALCOHOL_OR_ADMIN_PENALTY =
 const NUTRITION_HARD_SKIP =
   /\b(nutrition|nutritional|allergen|allergens|calories|facts[\s_-]?table)\b/i;
 
+const VENDOR_MARKETING_OR_GIFTCARD_PATH =
+  /\/(giftcards?|egiftcards?|gift|rewards?signup|loyalty|pos-systems|ecommerce|mobile-app-unified-link|apps\/developer|not-found)\b/i;
+
+function isNonMenuVendorMarketingUrl(u: URL): boolean {
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  const path = u.pathname.toLowerCase();
+  // Powered-by marketing footer links on vendor root domains (e.g. getbento.com/?utm_source=footer, clover.com/)
+  if (
+    (host === 'getbento.com' ||
+      host === 'bentobox.com' ||
+      host === 'clover.com' ||
+      host === 'squareup.com' ||
+      host === 'popmenu.com' ||
+      host === 'spoton.com' ||
+      host === 'chownow.com' ||
+      host === 'toasttab.com' ||
+      host === 'order.online') &&
+    (path === '/' || path === '')
+  ) {
+    return true;
+  }
+  if (VENDOR_MARKETING_OR_GIFTCARD_PATH.test(path)) {
+    return true;
+  }
+  return false;
+}
+
 const IMAGE_MENU_HINT =
   /\b(menu[-_\s]?page|menu[-_\s]?scan|full[-_\s]?menu|lunch[-_\s]?menu|dinner[-_\s]?menu|food[-_\s]?menu|dessert[-_\s]?menu|drink[-_\s]?menu|menu[-_]?\d+|page[-_]?\d+[-_]?menu|menu\.(jpe?g|png|webp))\b/i;
 
@@ -83,6 +110,7 @@ export function selectMenuSubLinks(
     const href = resolved.toString();
     if (href === baseUrl) return;
     if (isRejectedDomain(href)) return;
+    if (isNonMenuVendorMarketingUrl(resolved)) return;
 
     const combinedText = `${label} ${aria} ${title} ${resolved.pathname}`.trim();
 
