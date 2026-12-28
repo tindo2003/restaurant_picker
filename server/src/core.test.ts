@@ -8,21 +8,21 @@ import {
   shouldSkipStaticScrape,
 } from './services/menuFetcher.js';
 import {
+  circleToBoundingBox,
   extractCityFromAddress,
+  isOpenLateHours,
   rankCandidates,
   type CandidatePlace,
 } from './services/places.js';
-import { runDishSearchStream } from './services/searchEngine.js';
 import {
   buildAutoWidenSteps,
-  circleToBoundingBox,
-  haversineMiles,
-} from './utils/geo.js';
+  runDishSearchStream,
+} from './services/searchEngine.js';
+import { haversineMiles } from './utils/geo.js';
 import {
   classifyGroundedDishMatch,
   findMatchingCitation,
   findVariantInText,
-  isOpenLateHours,
   normalizeText,
 } from './utils/text.js';
 
@@ -203,7 +203,7 @@ describe('Candidate wave prioritization & open-late boost', () => {
       googleMapsUri: 'https://maps.google.com',
       cuisineLabel: 'Vietnamese Restaurant',
       reviews: [],
-      updatedAt: Date.now(),
+      updatedAt: 1_700_000_000_000,
     };
 
     const ranked = rankCandidates(
@@ -260,8 +260,9 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       buildDishKey('Súp Cua', ['quail egg']),
     );
 
-    // Positive TTL = 60s, Negative (cuisine_only) TTL = 5s
-    cache = new DishCacheDb(':memory:', 60_000, 5_000, 10_000);
+    // Deterministic clock: Positive TTL = 60s, Negative (cuisine_only) TTL = 5s
+    let nowMs = 1_700_000_000_000;
+    cache = new DishCacheDb(':memory:', 60_000, 5_000, 10_000, () => nowMs);
 
     await cache.setVerification('place-1', 'Súp Cua', {
       tier: 'confirmed_menu',
@@ -272,12 +273,9 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       sourceLabel: 'Official Menu',
       sourceType: 'official_menu',
       modifierMatch: false,
-      verifiedAt: Date.now() - 10_000, // 10s old -> still valid for positive (60s TTL)
+      verifiedAt: nowMs,
       fromCache: false,
     });
-    const pos = await cache.getVerification('place-1', 'Súp Cua', ['open late']);
-    expect(pos?.fromCache).toBe(true);
-    expect(pos?.matchedItemName).toBe('Súp Cua Măng Tây');
 
     await cache.setVerification('place-miss', 'Súp Cua', {
       tier: 'cuisine_only',
@@ -288,9 +286,16 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       sourceLabel: null,
       sourceType: 'none',
       modifierMatch: false,
-      verifiedAt: Date.now() - 10_000, // 10s old -> expired for negative (5s TTL)
+      verifiedAt: nowMs,
       fromCache: false,
     });
+
+    // Advance 10s: positive entry (60s TTL) stays valid, negative entry (5s TTL) expires
+    nowMs += 10_000;
+
+    const pos = await cache.getVerification('place-1', 'Súp Cua', ['open late']);
+    expect(pos?.fromCache).toBe(true);
+    expect(pos?.matchedItemName).toBe('Súp Cua Măng Tây');
     expect(await cache.getVerification('place-miss', 'Súp Cua')).toBeNull();
 
     // Candidate pool round-trip

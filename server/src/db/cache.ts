@@ -8,7 +8,11 @@ import type {
   PriceLevel,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
-import { canonicalKey, normalizeText } from '../utils/text.js';
+import { normalizeText } from '../utils/text.js';
+
+function canonicalKey(input: string): string {
+  return normalizeText(input).replace(/\s+/g, '_');
+}
 
 export interface CachedPlaceReview {
   text: string;
@@ -89,12 +93,14 @@ export class DishCacheDb implements DishCacheStore {
   private ttlMs: number;
   private negativeTtlMs: number;
   private candidatePoolTtlMs: number;
+  private now: () => number;
 
   constructor(
     dbPath = config.dbPath,
     ttlMs = config.cacheTtlMs,
     negativeTtlMs = config.negativeCacheTtlMs,
     candidatePoolTtlMs = config.candidatePoolTtlMs,
+    now: () => number = Date.now,
   ) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -103,6 +109,7 @@ export class DishCacheDb implements DishCacheStore {
     this.ttlMs = ttlMs;
     this.negativeTtlMs = Math.min(ttlMs, negativeTtlMs);
     this.candidatePoolTtlMs = candidatePoolTtlMs;
+    this.now = now;
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
@@ -156,7 +163,7 @@ export class DishCacheDb implements DishCacheStore {
       )
       .get(key) as { payload_json: string; created_at: number } | undefined;
     if (!row) return null;
-    if (!ignoreTtl && Date.now() - row.created_at > this.ttlMs) return null;
+    if (!ignoreTtl && this.now() - row.created_at > this.ttlMs) return null;
     try {
       return JSON.parse(row.payload_json) as DishExpansion;
     } catch {
@@ -177,7 +184,7 @@ export class DishCacheDb implements DishCacheStore {
            payload_json = excluded.payload_json,
            created_at = excluded.created_at`,
       )
-      .run(key, JSON.stringify(expansion), Date.now());
+      .run(key, JSON.stringify(expansion), this.now());
   }
 
   async getPlace(
@@ -190,7 +197,7 @@ export class DishCacheDb implements DishCacheStore {
       )
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
-    if (!ignoreTtl && Date.now() - row.updated_at > this.ttlMs) return null;
+    if (!ignoreTtl && this.now() - row.updated_at > this.ttlMs) return null;
     try {
       return JSON.parse(row.payload_json) as CachedPlace;
     } catch {
@@ -228,7 +235,7 @@ export class DishCacheDb implements DishCacheStore {
       const parsed = JSON.parse(row.payload_json) as DishEvidence;
       const effectiveTtl =
         parsed.tier === 'cuisine_only' ? this.negativeTtlMs : this.ttlMs;
-      if (Date.now() - row.verified_at > effectiveTtl) return null;
+      if (this.now() - row.verified_at > effectiveTtl) return null;
       return { ...parsed, fromCache: true };
     } catch {
       return null;
@@ -260,7 +267,7 @@ export class DishCacheDb implements DishCacheStore {
       )
       .get(poolKey) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
-    if (Date.now() - row.updated_at > this.candidatePoolTtlMs) return null;
+    if (this.now() - row.updated_at > this.candidatePoolTtlMs) return null;
     try {
       const parsed = JSON.parse(row.payload_json);
       return Array.isArray(parsed) ? (parsed as T[]) : null;
@@ -278,7 +285,7 @@ export class DishCacheDb implements DishCacheStore {
            payload_json = excluded.payload_json,
            updated_at = excluded.updated_at`,
       )
-      .run(poolKey, JSON.stringify(candidates), Date.now());
+      .run(poolKey, JSON.stringify(candidates), this.now());
   }
 
   async getGeocode(query: string): Promise<GeocodeResult | null> {
@@ -289,7 +296,7 @@ export class DishCacheDb implements DishCacheStore {
       )
       .get(key) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
-    if (Date.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
+    if (this.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
     try {
       return JSON.parse(row.payload_json) as GeocodeResult;
     } catch {
@@ -307,7 +314,7 @@ export class DishCacheDb implements DishCacheStore {
            payload_json = excluded.payload_json,
            updated_at = excluded.updated_at`,
       )
-      .run(key, JSON.stringify(result), Date.now());
+      .run(key, JSON.stringify(result), this.now());
   }
 
   close(): void {

@@ -17,11 +17,7 @@ export function normalizeText(input: string): string {
     .trim();
 }
 
-export function canonicalKey(input: string): string {
-  return normalizeText(input).replace(/\s+/g, '_');
-}
-
-export interface TextVariantMatch {
+interface TextVariantMatch {
   variant: string;
   snippet: string;
   price: string | null;
@@ -339,38 +335,6 @@ export function findMatchingCitation(
   }
 
   return best;
-}
-
-/**
- * Checks whether a Google Places `todayHours` string indicates late-night service
- * (open 24 hours, closing >= 10:00 PM, or closing past midnight between 12:00 AM and 5:00 AM).
- */
-export function isOpenLateHours(todayHours: string | null): boolean {
-  if (!todayHours) return false;
-  const lower = todayHours.toLowerCase();
-  if (lower.includes('24 hours') || lower.includes('24/7')) return true;
-
-  // Match intervals like "11:00 AM – 11:30 PM" or "5:00 PM - 1:00 AM"
-  const rangeRegex =
-    /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[–—-]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = rangeRegex.exec(lower)) !== null) {
-    const closeHourRaw = Number.parseInt(match[4], 10);
-    const closeMin = Number.parseInt(match[5] ?? '0', 10);
-    const closePeriod = match[6].toLowerCase();
-
-    if (Number.isNaN(closeHourRaw)) continue;
-    let close24 = closeHourRaw % 12;
-    if (closePeriod === 'pm') close24 += 12;
-
-    const closeMinutes = close24 * 60 + closeMin;
-    // Closing at/after 10:00 PM (1320 min) OR past midnight up to 5:00 AM (0..300 min)
-    if (closeMinutes >= 22 * 60 || closeMinutes <= 5 * 60) {
-      return true;
-    }
-  }
-
-  return false;
 }
 
 /**

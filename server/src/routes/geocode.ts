@@ -1,7 +1,6 @@
 import { Router } from 'express';
 import { getCacheDb } from '../db/cache.js';
-import { geocodeLocation } from '../services/geocode.js';
-import { BAY_AREA_PRESETS } from '../utils/geo.js';
+import { BAY_AREA_PRESETS, geocodeLocation } from '../services/geocode.js';
 
 export const geocodeRouter = Router();
 

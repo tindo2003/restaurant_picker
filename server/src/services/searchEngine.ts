@@ -5,7 +5,6 @@ import type {
 } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
-import { buildAutoWidenSteps } from '../utils/geo.js';
 import { expandDishQuery, expandMultipleDishes } from './dishExpander.js';
 import { getMockRestaurantsForQuery } from './mockData.js';
 import {
@@ -27,6 +26,32 @@ export interface SearchEngineRequest {
 }
 
 const MIN_VERIFIED_BEFORE_WIDEN = 3;
+
+/**
+ * Generates progressive radius steps starting from `requestedMiles` up to `maxAutoWidenMiles` (default 15 mi).
+ * If requestedMiles is already >= maxAutoWidenMiles, returns only [requestedMiles].
+ */
+export function buildAutoWidenSteps(
+  requestedMiles: number,
+  maxAutoWidenMiles = 15,
+): number[] {
+  const clampedStart = Math.max(1, Math.min(25, Math.round(requestedMiles)));
+  if (clampedStart >= maxAutoWidenMiles) {
+    return [clampedStart];
+  }
+
+  const ladder = [5, 10, maxAutoWidenMiles];
+  const steps = [clampedStart];
+  for (const step of ladder) {
+    if (step > steps[steps.length - 1] && step <= maxAutoWidenMiles) {
+      steps.push(step);
+    }
+  }
+  if (steps[steps.length - 1] < maxAutoWidenMiles) {
+    steps.push(maxAutoWidenMiles);
+  }
+  return steps;
+}
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));

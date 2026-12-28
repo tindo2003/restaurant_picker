@@ -1,11 +1,40 @@
-import type { GeocodeResult } from '../../../shared/types.js';
+import type { BayAreaPreset, GeocodeResult } from '../../../shared/types.js';
 import type { DishCacheStore } from '../db/cache.js';
-import {
-  BAY_AREA_BOUNDS,
-  BAY_AREA_PRESETS,
-  isWithinBayArea,
-} from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
+
+/**
+ * Rough SF Bay Area bounding box (South Bay through North Bay / East Bay).
+ */
+const BAY_AREA_BOUNDS = {
+  minLat: 36.98,
+  maxLat: 38.55,
+  minLng: -122.65,
+  maxLng: -121.45,
+};
+
+function isWithinBayArea(lat: number, lng: number): boolean {
+  return (
+    lat >= BAY_AREA_BOUNDS.minLat &&
+    lat <= BAY_AREA_BOUNDS.maxLat &&
+    lng >= BAY_AREA_BOUNDS.minLng &&
+    lng <= BAY_AREA_BOUNDS.maxLng
+  );
+}
+
+export const BAY_AREA_PRESETS: BayAreaPreset[] = [
+  { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
+  { id: 'santa-clara', label: 'Santa Clara, CA', shortLabel: 'Santa Clara', lat: 37.3541, lng: -121.9552 },
+  { id: 'milpitas', label: 'Milpitas, CA', shortLabel: 'Milpitas', lat: 37.4323, lng: -121.8996 },
+  { id: 'sunnyvale', label: 'Sunnyvale, CA', shortLabel: 'Sunnyvale', lat: 37.3688, lng: -122.0363 },
+  { id: 'mountain-view', label: 'Mountain View, CA', shortLabel: 'Mountain View', lat: 37.3861, lng: -122.0839 },
+  { id: 'palo-alto', label: 'Palo Alto, CA', shortLabel: 'Palo Alto', lat: 37.4419, lng: -122.143 },
+  { id: 'san-mateo', label: 'San Mateo, CA', shortLabel: 'San Mateo', lat: 37.563, lng: -122.3255 },
+  { id: 'san-francisco', label: 'San Francisco, CA', shortLabel: 'San Francisco', lat: 37.7749, lng: -122.4194 },
+  { id: 'oakland', label: 'Oakland, CA', shortLabel: 'Oakland', lat: 37.8044, lng: -122.2712 },
+  { id: 'cupertino', label: 'Cupertino, CA', shortLabel: 'Cupertino', lat: 37.323, lng: -122.0322 },
+  { id: 'fremont', label: 'Fremont, CA', shortLabel: 'Fremont', lat: 37.5485, lng: -121.9886 },
+  { id: 'daly-city', label: 'Daly City, CA', shortLabel: 'Daly City', lat: 37.6879, lng: -122.4702 },
+];
 
 interface NominatimItem {
   display_name: string;
