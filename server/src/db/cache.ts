@@ -37,7 +37,10 @@ export interface CachedPlace {
 
 export interface DishCacheStore {
   readonly backend: 'sqlite';
-  getDishExpansion(rawQuery: string): Promise<DishExpansion | null>;
+  getDishExpansion(
+    rawQuery: string,
+    ignoreTtl?: boolean,
+  ): Promise<DishExpansion | null>;
   setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void>;
   getPlace(placeId: string, ignoreTtl?: boolean): Promise<CachedPlace | null>;
   upsertPlace(place: CachedPlace): Promise<void>;
@@ -52,17 +55,25 @@ export interface DishCacheStore {
     evidence: DishEvidence,
     modifiers?: string[],
   ): Promise<void>;
+  getCandidatePool<T>(poolKey: string): Promise<T[] | null>;
+  setCandidatePool<T>(poolKey: string, candidates: T[]): Promise<void>;
   getGeocode(query: string): Promise<GeocodeResult | null>;
   setGeocode(query: string, result: GeocodeResult): Promise<void>;
   close(): void;
 }
 
-function buildDishKey(canonicalDish: string, modifiers: string[]): string {
+const HOURS_ONLY_MODIFIERS = new Set([
+  'open_late',
+  'late_night',
+  'after_midnight',
+]);
+
+export function buildDishKey(canonicalDish: string, modifiers: string[]): string {
   const base = canonicalKey(canonicalDish);
   if (modifiers.length === 0) return base;
   const modKey = [...modifiers]
     .map((m) => canonicalKey(m))
-    .filter(Boolean)
+    .filter((m) => Boolean(m) && !HOURS_ONLY_MODIFIERS.has(m))
     .sort()
     .join('+');
   return modKey ? `${base}__${modKey}` : base;
@@ -76,13 +87,22 @@ export class DishCacheDb implements DishCacheStore {
   readonly backend = 'sqlite' as const;
   private db: DatabaseSync;
   private ttlMs: number;
+  private negativeTtlMs: number;
+  private candidatePoolTtlMs: number;
 
-  constructor(dbPath = config.dbPath, ttlMs = config.cacheTtlMs) {
+  constructor(
+    dbPath = config.dbPath,
+    ttlMs = config.cacheTtlMs,
+    negativeTtlMs = config.negativeCacheTtlMs,
+    candidatePoolTtlMs = config.candidatePoolTtlMs,
+  ) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
     this.ttlMs = ttlMs;
+    this.negativeTtlMs = Math.min(ttlMs, negativeTtlMs);
+    this.candidatePoolTtlMs = candidatePoolTtlMs;
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
@@ -111,6 +131,12 @@ export class DishCacheDb implements DishCacheStore {
         PRIMARY KEY (place_id, dish_key)
       );
 
+      CREATE TABLE IF NOT EXISTS candidate_pools (
+        pool_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS geocode_cache (
         query_key TEXT PRIMARY KEY,
         payload_json TEXT NOT NULL,
@@ -119,12 +145,18 @@ export class DishCacheDb implements DishCacheStore {
     `);
   }
 
-  async getDishExpansion(rawQuery: string): Promise<DishExpansion | null> {
+  async getDishExpansion(
+    rawQuery: string,
+    ignoreTtl = false,
+  ): Promise<DishExpansion | null> {
     const key = normalizeText(rawQuery);
     const row = this.db
-      .prepare('SELECT payload_json FROM dish_expansions WHERE query_key = ?')
-      .get(key) as { payload_json: string } | undefined;
+      .prepare(
+        'SELECT payload_json, created_at FROM dish_expansions WHERE query_key = ?',
+      )
+      .get(key) as { payload_json: string; created_at: number } | undefined;
     if (!row) return null;
+    if (!ignoreTtl && Date.now() - row.created_at > this.ttlMs) return null;
     try {
       return JSON.parse(row.payload_json) as DishExpansion;
     } catch {
@@ -132,7 +164,10 @@ export class DishCacheDb implements DishCacheStore {
     }
   }
 
-  async setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void> {
+  async setDishExpansion(
+    rawQuery: string,
+    expansion: DishExpansion,
+  ): Promise<void> {
     const key = normalizeText(rawQuery);
     this.db
       .prepare(
@@ -145,9 +180,14 @@ export class DishCacheDb implements DishCacheStore {
       .run(key, JSON.stringify(expansion), Date.now());
   }
 
-  async getPlace(placeId: string, ignoreTtl = false): Promise<CachedPlace | null> {
+  async getPlace(
+    placeId: string,
+    ignoreTtl = false,
+  ): Promise<CachedPlace | null> {
     const row = this.db
-      .prepare('SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?')
+      .prepare(
+        'SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?',
+      )
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
     if (!ignoreTtl && Date.now() - row.updated_at > this.ttlMs) return null;
@@ -184,9 +224,11 @@ export class DishCacheDb implements DishCacheStore {
       | { payload_json: string; verified_at: number }
       | undefined;
     if (!row) return null;
-    if (Date.now() - row.verified_at > this.ttlMs) return null;
     try {
       const parsed = JSON.parse(row.payload_json) as DishEvidence;
+      const effectiveTtl =
+        parsed.tier === 'cuisine_only' ? this.negativeTtlMs : this.ttlMs;
+      if (Date.now() - row.verified_at > effectiveTtl) return null;
       return { ...parsed, fromCache: true };
     } catch {
       return null;
@@ -211,10 +253,40 @@ export class DishCacheDb implements DishCacheStore {
       .run(placeId, dishKey, JSON.stringify(evidence), evidence.verifiedAt);
   }
 
+  async getCandidatePool<T>(poolKey: string): Promise<T[] | null> {
+    const row = this.db
+      .prepare(
+        'SELECT payload_json, updated_at FROM candidate_pools WHERE pool_key = ?',
+      )
+      .get(poolKey) as { payload_json: string; updated_at: number } | undefined;
+    if (!row) return null;
+    if (Date.now() - row.updated_at > this.candidatePoolTtlMs) return null;
+    try {
+      const parsed = JSON.parse(row.payload_json);
+      return Array.isArray(parsed) ? (parsed as T[]) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async setCandidatePool<T>(poolKey: string, candidates: T[]): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO candidate_pools (pool_key, payload_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(pool_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(poolKey, JSON.stringify(candidates), Date.now());
+  }
+
   async getGeocode(query: string): Promise<GeocodeResult | null> {
     const key = normalizeText(query);
     const row = this.db
-      .prepare('SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?')
+      .prepare(
+        'SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?',
+      )
       .get(key) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
     if (Date.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;

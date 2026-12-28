@@ -24,11 +24,18 @@ export interface DishExpansion {
   canonicalName: string;
   variants: string[];
   suggestedDishes?: string[];
+  selectedDishes?: string[];
   modifiers: string[];
   inferredCuisine: string;
   relatedCousins: string[];
   openLateRequested: boolean;
   searchQueries: string[];
+}
+
+export interface ExpandResponse {
+  expansion: DishExpansion;
+  mockMode: boolean;
+  fromCache: boolean;
 }
 
 export interface BayAreaPreset {

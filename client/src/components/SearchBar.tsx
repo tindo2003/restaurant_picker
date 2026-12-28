@@ -62,11 +62,13 @@ export function SearchBar({
 
   const heroSubtitle =
     hasSearched && expansion
-      ? expansion.queryType === 'vibe'
-        ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
-        : expansion.queryType === 'cuisine'
-          ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
-          : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
+      ? expansion.selectedDishes && expansion.selectedDishes.length > 1
+        ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
+        : expansion.queryType === 'vibe'
+          ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
+          : expansion.queryType === 'cuisine'
+            ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
+            : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
       : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
 
   return (

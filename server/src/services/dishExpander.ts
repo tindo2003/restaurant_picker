@@ -1,4 +1,5 @@
 import type { DishExpansion } from '../../../shared/types.js';
+import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { normalizeText } from '../utils/text.js';
 import { invokeBedrockJson, isBedrockConfigured } from './bedrock.js';
@@ -155,11 +156,18 @@ const CURATED_DISHES: Record<string, CuratedDishProfile> = {
       'cơm gà hải nam',
     ],
     inferredCuisine: 'Singaporean',
-    relatedCousins: ['poached ginger scallion chicken', 'cantonese white cut chicken'],
+    relatedCousins: [
+      'poached ginger scallion chicken',
+      'cantonese white cut chicken',
+    ],
   },
 };
 
-interface CuratedVibeProfile {
+/**
+ * Offline/mock-only vibe profiles (used ONLY when `skipLlm: true`).
+ * Live queries always use the LLM expander so vibes receive full culinary reasoning.
+ */
+interface OfflineVibeProfile {
   test: (norm: string) => boolean;
   canonicalName: string;
   suggestedDishes: string[];
@@ -169,7 +177,7 @@ interface CuratedVibeProfile {
   searchQueries: string[];
 }
 
-const CURATED_VIBES: CuratedVibeProfile[] = [
+const OFFLINE_VIBES: OfflineVibeProfile[] = [
   {
     test: (norm) =>
       (norm.includes('noodle') || norm.includes('soup') || norm.includes('broth')) &&
@@ -244,10 +252,10 @@ const CURATED_VIBES: CuratedVibeProfile[] = [
 
 function looksLikeVibeQuery(norm: string): boolean {
   return (
-    /\b(something|vibe|craving|mood|feeling like|warm|comforting|hearty|light|refreshing|brothy|creamy|tangy|sour|savory|crispy|crunchy|rich)\b/.test(
+    /\b(something|vibe|craving|mood|feeling like|i want|warm|comforting|hearty|light|refreshing|brothy|creamy|tangy|sour|savory|crispy|crunchy|rich|stinky|funky|garlicky|buttery|smoky|icy|sweet)\b/.test(
       norm,
     ) ||
-    (/\b(noodle|soup|broth|rice|dumpling|seafood|taco)\b/.test(norm) &&
+    (/\b(noodle|soup|broth|rice|dumpling|seafood|taco|dessert)\b/.test(norm) &&
       /\b(and|with|spicy|sweet|sour|crispy|creamy|hot|cold|rich|light)\b/.test(norm))
   );
 }
@@ -275,7 +283,8 @@ function extractModifiersFromQuery(rawQuery: string): {
     working = working.slice(0, withMatch.index).trim();
   }
 
-  const leadingModRegex = /^(spicy|crispy|vegetarian|vegan|gluten[\s-]free|halal|authentic)\s+/i;
+  const leadingModRegex =
+    /^(spicy|crispy|vegetarian|vegan|gluten[\s-]free|halal|authentic)\s+/i;
   const leadingMatch = working.match(leadingModRegex);
   if (leadingMatch && leadingMatch[1]) {
     modifiers.push(leadingMatch[1].toLowerCase());
@@ -289,25 +298,93 @@ function extractModifiersFromQuery(rawQuery: string): {
   };
 }
 
+/**
+ * Unanchored, Bay Area menu-grounded Stage 1 expansion prompt.
+ * Exported so the eval harness benchmarks the exact production prompt.
+ */
+export function buildExpansionPrompt(
+  cleanedRaw: string,
+  options: { forceLiteral?: boolean } = {},
+): { systemPrompt: string; userPrompt: string } {
+  const systemPrompt = [
+    'You are a San Francisco Bay Area culinary and restaurant-menu expert.',
+    'You specialize in multilingual dish names, diacritics, CJK/Vietnamese/Thai/Korean/Mexican/European menu aliases, spelling-typo recovery, and mapping descriptive food cravings to real dishes served at Bay Area restaurants.',
+    'Return ONLY a single valid JSON object with no markdown prose.',
+  ].join(' ');
+
+  const userPrompt = [
+    `Analyze this Bay Area restaurant search query: "${cleanedRaw}"`,
+    '',
+    options.forceLiteral
+      ? 'The user explicitly asked to search this as a literal dish ("queryType": "dish").'
+      : 'Classify queryType accurately:',
+    options.forceLiteral
+      ? ''
+      : '- "dish": user named a specific dish (even with a typo, phonetic spelling, or modifiers like toppings / "open late").',
+    options.forceLiteral
+      ? ''
+      : '- "cuisine": user named a broad cuisine or restaurant category without a specific dish.',
+    options.forceLiteral
+      ? ''
+      : '- "vibe": user described an aroma, flavor, texture, temperature, or mood craving rather than a single named dish.',
+    '',
+    'Return JSON matching this exact schema (replace every placeholder with values derived strictly from the user query):',
+    '{',
+    '  "queryType": "dish" | "cuisine" | "vibe",',
+    '  "canonicalName": "<properly capitalized canonical dish, cuisine, or short craving title>",',
+    '  "suggestedDishes": ["<ONLY if queryType is vibe: 4-6 distinct, concrete dishes genuinely served at Bay Area restaurants that directly satisfy this exact craving. Otherwise []>"],',
+    '  "variants": ["<For dish: 4-8 exact spellings, diacritic/ASCII forms, native script (e.g. CJK/Vietnamese if applicable), and English menu aliases of ONLY this exact dish. For vibe: 6-12 concrete menu names/aliases across suggestedDishes. For cuisine: [canonicalName]>"],',
+    '  "modifiers": ["<only modifiers explicitly requested by the user, e.g. toppings, spice level, dietary needs, or open late>"],',
+    '  "inferredCuisine": "<primary cuisine or culinary category>",',
+    '  "relatedCousins": ["<ONLY for dish: 2-4 close cousin dishes from adjacent traditions to label as similar_dish rather than exact match. For vibe/cuisine: []>"],',
+    '  "openLateRequested": false,',
+    '  "searchQueries": ["<1-2 concise Google Places Text Search queries that best surface Bay Area restaurants serving this>"]',
+    '}',
+    '',
+    'Strict quality rules:',
+    '- NEVER suggest dishes unrelated to the user query.',
+    '- For "dish" queries: fix obvious typos/phonetic spellings; do NOT pollute variants with different dishes from the same cuisine; set suggestedDishes to [].',
+    '- For "vibe" queries: every suggestedDish MUST directly fit the user\'s exact craving AND be realistically orderable at Bay Area restaurants (do NOT include obscure foreign novelties unavailable on Bay Area menus such as surströmming or hákarl).',
+    '- Set openLateRequested to true ONLY if the user mentioned late-night / open late / after midnight.',
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n');
+
+  return { systemPrompt, userPrompt };
+}
+
 export interface ExpandDishResult {
   expansion: DishExpansion;
   usedBedrock: boolean;
+  fromCache: boolean;
+}
+
+export interface ExpandDishOptions {
+  skipLlm?: boolean;
+  skipCache?: boolean;
+  forceLiteral?: boolean;
+  signal?: AbortSignal;
 }
 
 /**
- * Expands a user's dish, cuisine, or descriptive vibe query (e.g., "something noodle soup and spicy")
- * into concrete dish names, multilingual/diacritic variants, modifiers, inferred cuisine, and close cousins.
- * Uses SQLite cache -> Curated Bay Area dictionary -> AWS Bedrock Nova 2 Lite -> Gemini fallback.
+ * Expands a user's dish, cuisine, or descriptive vibe query into canonical dish names,
+ * multilingual/CJK/diacritic variants, modifiers, inferred cuisine, and close cousins.
+ * Order: SQLite TTL cache (unless skipCache) -> Broad cuisines -> Curated exact dishes ->
+ * Offline vibes (only when skipLlm) -> AWS Bedrock (Claude Haiku 4.5 -> Nova 2 Lite) -> Gemini fallback.
  */
 export async function expandDishQuery(
   rawQuery: string,
   cache: DishCacheStore,
-  options: { skipLlm?: boolean } = {},
+  options: ExpandDishOptions = {},
 ): Promise<ExpandDishResult> {
   const cleanedRaw = rawQuery.trim();
-  const cached = await cache.getDishExpansion(cleanedRaw);
-  if (cached) {
-    return { expansion: cached, usedBedrock: false };
+  const cacheKey = options.forceLiteral ? `literal::${cleanedRaw}` : cleanedRaw;
+
+  if (!options.skipCache) {
+    const cached = await cache.getDishExpansion(cacheKey);
+    if (cached) {
+      return { expansion: cached, usedBedrock: false, fromCache: true };
+    }
   }
 
   const normRaw = normalizeText(cleanedRaw);
@@ -315,8 +392,8 @@ export async function expandDishQuery(
     extractModifiersFromQuery(cleanedRaw);
   const normBase = normalizeText(baseQuery);
 
-  // 1. Broad cuisine check
-  if (BROAD_CUISINES.has(normBase)) {
+  // 1. Broad cuisine check (unless user forced literal dish)
+  if (!options.forceLiteral && BROAD_CUISINES.has(normBase)) {
     const title = baseQuery
       .split(' ')
       .map((w) => (w ? w[0].toUpperCase() + w.slice(1).toLowerCase() : ''))
@@ -326,17 +403,18 @@ export async function expandDishQuery(
       queryType: 'cuisine',
       canonicalName: title,
       variants: [title],
+      suggestedDishes: [],
       modifiers,
       inferredCuisine: title,
       relatedCousins: [],
       openLateRequested,
       searchQueries: [`${title} restaurant`],
     };
-    await cache.setDishExpansion(cleanedRaw, expansion);
-    return { expansion, usedBedrock: false };
+    await cache.setDishExpansion(cacheKey, expansion);
+    return { expansion, usedBedrock: false, fromCache: false };
   }
 
-  // 2. Curated Bay Area exact dish dictionary check
+  // 2. Curated Bay Area exact dish dictionary (instant zero-cost fast path)
   for (const [key, profile] of Object.entries(CURATED_DISHES)) {
     const normVariants = profile.variants.map((v) => normalizeText(v));
     if (normBase === key || normVariants.includes(normBase)) {
@@ -345,6 +423,7 @@ export async function expandDishQuery(
         queryType: 'dish',
         canonicalName: profile.canonicalName,
         variants: profile.variants,
+        suggestedDishes: [],
         modifiers,
         inferredCuisine: profile.inferredCuisine,
         relatedCousins: profile.relatedCousins,
@@ -354,79 +433,80 @@ export async function expandDishQuery(
           `${profile.inferredCuisine} restaurant`,
         ],
       };
-      await cache.setDishExpansion(cleanedRaw, expansion);
-      return { expansion, usedBedrock: false };
+      await cache.setDishExpansion(cacheKey, expansion);
+      return { expansion, usedBedrock: false, fromCache: false };
     }
   }
 
-  // 3. Curated descriptive dish-vibe check (works instantly in demo/offline mode and saves LLM calls)
-  for (const vibe of CURATED_VIBES) {
-    if (vibe.test(normRaw)) {
-      const expansion: DishExpansion = {
-        rawQuery: cleanedRaw,
-        queryType: 'vibe',
-        canonicalName: vibe.canonicalName,
-        suggestedDishes: vibe.suggestedDishes,
-        variants: vibe.variants,
-        modifiers: Array.from(new Set([...vibe.modifiers, ...modifiers])),
-        inferredCuisine: vibe.inferredCuisine,
-        relatedCousins: [],
-        openLateRequested,
-        searchQueries: vibe.searchQueries,
-      };
-      await cache.setDishExpansion(cleanedRaw, expansion);
-      return { expansion, usedBedrock: false };
+  // 3. Offline/mock-only vibe shortcut (never intercepts live LLM mode)
+  if (options.skipLlm && !options.forceLiteral) {
+    for (const vibe of OFFLINE_VIBES) {
+      if (vibe.test(normRaw)) {
+        const expansion: DishExpansion = {
+          rawQuery: cleanedRaw,
+          queryType: 'vibe',
+          canonicalName: vibe.canonicalName,
+          suggestedDishes: vibe.suggestedDishes,
+          variants: vibe.variants,
+          modifiers: Array.from(new Set([...vibe.modifiers, ...modifiers])),
+          inferredCuisine: vibe.inferredCuisine,
+          relatedCousins: [],
+          openLateRequested,
+          searchQueries: vibe.searchQueries,
+        };
+        await cache.setDishExpansion(cacheKey, expansion);
+        return { expansion, usedBedrock: false, fromCache: false };
+      }
     }
   }
 
-  // 4. LLM expansion (AWS Bedrock Amazon Nova 2 Lite preferred, Gemini fallback)
-  // Handles arbitrary exact dishes AND free-form dish vibes ("something brothy, sour, with seafood")
+  // 4. LLM expansion (Claude Haiku 4.5 primary -> Nova 2 Lite fallback -> Gemini fallback)
+  let llmFailed = false;
   if (!options.skipLlm && (isBedrockConfigured() || isGeminiConfigured())) {
-    const systemPrompt =
-      'You are a Bay Area culinary menu expert specializing in multilingual dish names, diacritics, restaurant menu aliases, and matching descriptive dish vibes to concrete menu dishes. Return strictly valid JSON.';
-    const userPrompt = [
-      `Analyze this Bay Area restaurant search query: "${cleanedRaw}"`,
-      'Classify queryType as:',
-      '- "dish": user named a specific dish (e.g., "súp cua", "súp cua with quail egg", "khao soi")',
-      '- "cuisine": user named a broad cuisine (e.g., "Vietnamese", "Thai")',
-      '- "vibe": user described a flavor/texture/mood craving rather than one dish name (e.g., "something noodle soup and spicy", "warm comforting broth", "crispy savory street food")',
-      '',
-      'Return JSON with this exact schema:',
-      '{',
-      '  "queryType": "dish" | "cuisine" | "vibe",',
-      '  "canonicalName": "Properly capitalized dish, cuisine, or vibe summary (e.g. Spicy Noodle Soup)",',
-      '  "suggestedDishes": ["If queryType is vibe: 4-6 concrete Bay Area dishes matching that vibe (e.g. Bún Bò Huế, Khao Soi, Laksa, Spicy Miso Ramen). Otherwise empty array []"],',
-      '  "variants": ["For dish: diacritic + ASCII + English menu aliases (4-8 items). For vibe: concrete menu item names/aliases across suggestedDishes (6-12 items)"],',
-      '  "modifiers": ["any user modifiers/flavors like quail egg, spicy, noodle soup, vegetarian, open late"],',
-      '  "inferredCuisine": "Primary cuisine or category (e.g. Vietnamese, Thai, Asian Noodle Soup)",',
-      '  "relatedCousins": ["For dish: 2-4 close cousin dishes from other cuisines to label as similar_dish. For vibe/cuisine: []"],',
-      '  "openLateRequested": boolean,',
-      '  "searchQueries": ["1-2 concise Google Places text search queries to discover strong Bay Area candidates"]',
-      '}',
-    ].join('\n');
+    const { systemPrompt, userPrompt } = buildExpansionPrompt(cleanedRaw, {
+      forceLiteral: options.forceLiteral,
+    });
 
     let llmResult: Partial<DishExpansion> | null = null;
     let usedBedrock = false;
 
     if (isBedrockConfigured()) {
-      llmResult = await invokeBedrockJson(systemPrompt, userPrompt);
+      llmResult = await invokeBedrockJson(systemPrompt, userPrompt, 950, {
+        modelOrder: [config.bedrockExpandModelId, config.bedrockModelId],
+        signal: options.signal,
+        timeoutMs: 12_000,
+      });
       if (llmResult) usedBedrock = true;
     }
-    if (!llmResult && isGeminiConfigured()) {
+    if (!llmResult && !options.signal?.aborted && isGeminiConfigured()) {
       llmResult = await invokeGeminiTextJson(systemPrompt, userPrompt);
     }
 
     if (llmResult && llmResult.canonicalName) {
-      const qType =
-        llmResult.queryType === 'cuisine' || llmResult.queryType === 'vibe'
+      const qType = options.forceLiteral
+        ? 'dish'
+        : llmResult.queryType === 'cuisine' || llmResult.queryType === 'vibe'
           ? llmResult.queryType
           : 'dish';
+
+      const suggestedDishes =
+        qType === 'vibe'
+          ? Array.from(
+              new Set(
+                (llmResult.suggestedDishes ?? [])
+                  .map((s) => s.trim())
+                  .filter(Boolean),
+              ),
+            ).slice(0, 6)
+          : [];
 
       const uniqueVariants = Array.from(
         new Set([
           ...(llmResult.variants ?? []),
-          ...(llmResult.suggestedDishes ?? []),
-          ...(qType === 'dish' ? [llmResult.canonicalName, baseQuery, normalizeText(baseQuery)] : []),
+          ...suggestedDishes,
+          ...(qType === 'dish'
+            ? [llmResult.canonicalName, baseQuery, normalizeText(baseQuery)]
+            : []),
         ]),
       ).filter((v) => v.trim().length > 0);
 
@@ -436,8 +516,8 @@ export async function expandDishQuery(
           ? [`${cuisine} restaurant`]
           : qType === 'vibe'
             ? [
-                `${llmResult.canonicalName} restaurant`,
-                `${(llmResult.suggestedDishes ?? []).slice(0, 3).join(' ')} restaurant`.trim(),
+                `${suggestedDishes.slice(0, 2).join(' ')} restaurant`.trim() ||
+                  `${llmResult.canonicalName} restaurant`,
               ]
             : [`${llmResult.canonicalName} restaurant`, `${cuisine} restaurant`];
 
@@ -445,25 +525,30 @@ export async function expandDishQuery(
         rawQuery: cleanedRaw,
         queryType: qType,
         canonicalName: llmResult.canonicalName,
-        suggestedDishes: llmResult.suggestedDishes ?? [],
+        suggestedDishes,
         variants: uniqueVariants,
-        modifiers: Array.from(new Set([...modifiers, ...(llmResult.modifiers ?? [])])),
+        modifiers: Array.from(
+          new Set([...modifiers, ...(llmResult.modifiers ?? [])]),
+        ),
         inferredCuisine: cuisine,
-        relatedCousins: llmResult.relatedCousins ?? [],
-        openLateRequested: openLateRequested || Boolean(llmResult.openLateRequested),
+        relatedCousins: qType === 'dish' ? llmResult.relatedCousins ?? [] : [],
+        openLateRequested:
+          openLateRequested || Boolean(llmResult.openLateRequested),
         searchQueries:
           llmResult.searchQueries && llmResult.searchQueries.length > 0
             ? llmResult.searchQueries.slice(0, 2)
             : defaultQueries,
       };
 
-      await cache.setDishExpansion(cleanedRaw, expansion);
-      return { expansion, usedBedrock };
+      await cache.setDishExpansion(cacheKey, expansion);
+      return { expansion, usedBedrock, fromCache: false };
     }
+
+    llmFailed = true;
   }
 
-  // 5. Deterministic fallback (works offline / without LLM keys)
-  const isVibe = looksLikeVibeQuery(normRaw);
+  // 5. Deterministic fallback (works offline; NEVER cached if caused by a live LLM failure)
+  const isVibe = !options.forceLiteral && looksLikeVibeQuery(normRaw);
   const fallbackVariants = Array.from(
     new Set([baseQuery, normalizeText(baseQuery)]),
   ).filter(Boolean);
@@ -481,6 +566,89 @@ export async function expandDishQuery(
     searchQueries: [`${cleanedRaw} restaurant`],
   };
 
-  await cache.setDishExpansion(cleanedRaw, fallback);
-  return { expansion: fallback, usedBedrock: false };
+  if (!llmFailed) {
+    await cache.setDishExpansion(cacheKey, fallback);
+  }
+  return { expansion: fallback, usedBedrock: false, fromCache: false };
+}
+
+/**
+ * Expands 1–3 user-selected dishes from the two-step vibe picker in parallel
+ * into a unified multi-dish DishExpansion (up to 3 focused Google Places queries).
+ */
+export async function expandMultipleDishes(
+  rawQuery: string,
+  dishes: string[],
+  cache: DishCacheStore,
+  options: ExpandDishOptions = {},
+): Promise<ExpandDishResult> {
+  const cleanedDishes = Array.from(
+    new Set(dishes.map((d) => d.trim()).filter(Boolean)),
+  ).slice(0, 3);
+
+  if (cleanedDishes.length === 0) {
+    return expandDishQuery(rawQuery, cache, { ...options, forceLiteral: true });
+  }
+
+  if (cleanedDishes.length === 1) {
+    const single = await expandDishQuery(cleanedDishes[0], cache, {
+      ...options,
+      forceLiteral: true,
+    });
+    return {
+      ...single,
+      expansion: {
+        ...single.expansion,
+        rawQuery: rawQuery.trim() || cleanedDishes[0],
+        selectedDishes: cleanedDishes,
+      },
+    };
+  }
+
+  const expandedList = await Promise.all(
+    cleanedDishes.map((dish) =>
+      expandDishQuery(dish, cache, { ...options, forceLiteral: true }),
+    ),
+  );
+
+  const usedBedrock = expandedList.some((r) => r.usedBedrock);
+  const fromCache = expandedList.every((r) => r.fromCache);
+  const canonicalNames = expandedList.map((r) => r.expansion.canonicalName);
+
+  const variants = Array.from(
+    new Set(expandedList.flatMap((r) => r.expansion.variants)),
+  );
+  const modifiers = Array.from(
+    new Set(expandedList.flatMap((r) => r.expansion.modifiers)),
+  );
+  const relatedCousins = Array.from(
+    new Set(expandedList.flatMap((r) => r.expansion.relatedCousins)),
+  );
+  const cuisines = Array.from(
+    new Set(
+      expandedList
+        .map((r) => r.expansion.inferredCuisine)
+        .filter((c) => c && c !== 'Restaurant'),
+    ),
+  );
+  // One focused Places query per selected dish (up to 3 parallel calls)
+  const searchQueries = expandedList
+    .map((r) => r.expansion.searchQueries[0] || `${r.expansion.canonicalName} restaurant`)
+    .slice(0, 3);
+
+  const merged: DishExpansion = {
+    rawQuery: rawQuery.trim() || canonicalNames.join(', '),
+    queryType: 'dish',
+    canonicalName: canonicalNames.join(' · '),
+    selectedDishes: canonicalNames,
+    suggestedDishes: [],
+    variants,
+    modifiers,
+    inferredCuisine: cuisines.slice(0, 2).join(' & ') || 'Bay Area',
+    relatedCousins,
+    openLateRequested: expandedList.some((r) => r.expansion.openLateRequested),
+    searchQueries,
+  };
+
+  return { expansion: merged, usedBedrock, fromCache };
 }

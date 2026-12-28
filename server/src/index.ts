@@ -18,7 +18,7 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Initialize cache store (Firestore Enterprise on Cloud Run, SQLite locally)
+// Initialize built-in Node 22 SQLite cache store
 const cache = getCacheDb();
 
 app.get('/api/health', (_req, res) => {

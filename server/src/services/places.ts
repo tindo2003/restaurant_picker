@@ -1,7 +1,12 @@
 import type { DishExpansion, PriceLevel } from '../../../shared/types.js';
 import { config } from '../config.js';
-import type { CachedPlace, CachedPlaceReview, DishCacheStore } from '../db/cache.js';
-import { haversineMiles, milesToMeters } from '../utils/geo.js';
+import type {
+  CachedPlace,
+  CachedPlaceReview,
+  DishCacheStore,
+} from '../db/cache.js';
+import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
+import { isOpenLateHours, normalizeText } from '../utils/text.js';
 
 export interface CandidatePlace extends CachedPlace {
   distanceMiles: number;
@@ -67,16 +72,24 @@ function mapPriceLevel(raw?: string): PriceLevel {
   }
 }
 
-function extractCityFromAddress(address: string): string {
-  const parts = address.split(',').map((p) => p.trim());
+export function extractCityFromAddress(address: string): string {
+  const parts = address
+    .split(',')
+    .map((p) => p.trim())
+    .filter(Boolean);
+  if (parts.length === 0) return 'Bay Area';
+
+  // Find segment right before state/ZIP (e.g. "CA 95122" or "CA")
+  const stateIdx = parts.findIndex((p) => /^[A-Z]{2}(?:\s+\d{5}(?:-\d{4})?)?$/.test(p));
+  if (stateIdx > 0) {
+    return parts[stateIdx - 1];
+  }
   if (parts.length >= 3) return parts[parts.length - 3];
   if (parts.length === 2) return parts[0];
   return 'Bay Area';
 }
 
-function extractTodayHours(
-  weekdayDescriptions?: string[],
-): string | null {
+function extractTodayHours(weekdayDescriptions?: string[]): string | null {
   if (!weekdayDescriptions || weekdayDescriptions.length === 0) return null;
   // JS getDay(): 0 = Sunday, 1 = Monday ... Google weekdayDescriptions starts on Monday (index 0)
   const jsDay = new Date().getDay();
@@ -127,59 +140,80 @@ async function runTextSearch(
   lat: number,
   lng: number,
   radiusMiles: number,
+  externalSignal?: AbortSignal,
 ): Promise<GooglePlaceApiItem[]> {
-  if (!config.googlePlacesApiKey) return [];
+  if (!config.googlePlacesApiKey || externalSignal?.aborted) return [];
 
-  const radiusMeters = Math.min(50000, Math.max(500, milesToMeters(radiusMiles)));
-  const response = await fetch(
-    'https://places.googleapis.com/v1/places:searchText',
-    {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Goog-Api-Key': config.googlePlacesApiKey,
-        'X-Goog-FieldMask': PLACES_FIELD_MASK,
-      },
-      body: JSON.stringify({
-        textQuery,
-        maxResultCount: 20,
-        locationBias: {
-          circle: {
-            center: { latitude: lat, longitude: lng },
-            radius: radiusMeters,
-          },
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.placesTimeoutMs);
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
+
+  const rectangle = circleToBoundingBox(lat, lng, radiusMiles);
+
+  try {
+    const response = await fetch(
+      'https://places.googleapis.com/v1/places:searchText',
+      {
+        method: 'POST',
+        signal: controller.signal,
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Goog-Api-Key': config.googlePlacesApiKey,
+          'X-Goog-FieldMask': PLACES_FIELD_MASK,
         },
-      }),
-    },
-  );
-
-  if (!response.ok) {
-    const body = await response.text();
-    throw new Error(
-      `Google Places Text Search failed (${response.status}): ${body.slice(0, 200)}`,
+        body: JSON.stringify({
+          textQuery,
+          maxResultCount: 20,
+          locationRestriction: {
+            rectangle,
+          },
+        }),
+      },
     );
-  }
 
-  const data = (await response.json()) as { places?: GooglePlaceApiItem[] };
-  return data.places ?? [];
+    if (!response.ok) {
+      const body = await response.text();
+      throw new Error(
+        `Google Places Text Search failed (${response.status}): ${body.slice(0, 200)}`,
+      );
+    }
+
+    const data = (await response.json()) as { places?: GooglePlaceApiItem[] };
+    return data.places ?? [];
+  } catch (error) {
+    if (externalSignal?.aborted) return [];
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
+  }
 }
 
 /**
- * Ranks candidates per user spec:
- * 1. Direct Places dish hits first (sorted by distance + rating blend)
+ * Ranks candidates:
+ * 1. Direct Places dish hits first (sorted by distance + rating + optional open-late boost)
  * 2. Remaining nearby cuisine candidates ranked by balanced distance + rating score
  */
 export function rankCandidates(
   candidates: CandidatePlace[],
   radiusMiles: number,
+  options: { openLateRequested?: boolean } = {},
 ): CandidatePlace[] {
   const maxDist = Math.max(radiusMiles, 1);
 
   const score = (c: CandidatePlace): number => {
-    const proximityScore = 1 - Math.min(c.distanceMiles / maxDist, 1); // 0..1 (closer is higher)
+    const proximityScore = 1 - Math.min(c.distanceMiles / maxDist, 1); // 0..1
     const ratingScore = c.rating ? (c.rating - 3.0) / 2.0 : 0.4; // ~0..1
     const confidenceBoost = Math.min(Math.log10(c.ratingCount + 1) / 3, 0.25);
-    return proximityScore * 0.55 + Math.max(0, ratingScore) * 0.35 + confidenceBoost;
+    const lateBoost =
+      options.openLateRequested && isOpenLateHours(c.todayHours) ? 0.35 : 0;
+    return (
+      proximityScore * 0.55 +
+      Math.max(0, ratingScore) * 0.35 +
+      confidenceBoost +
+      lateBoost
+    );
   };
 
   return [...candidates].sort((a, b) => {
@@ -193,11 +227,26 @@ export function rankCandidates(
 export interface DiscoverCandidatesResult {
   candidates: CandidatePlace[];
   placesApiCalls: number;
+  fromPoolCache: boolean;
+}
+
+function buildCandidatePoolKey(params: {
+  queries: string[];
+  lat: number;
+  lng: number;
+  radiusMiles: number;
+  openLateRequested: boolean;
+}): string {
+  const latR = params.lat.toFixed(3); // ~110m grid
+  const lngR = params.lng.toFixed(3);
+  const qKey = params.queries.map((q) => normalizeText(q)).join('|');
+  return `${qKey}::${latR},${lngR}::${params.radiusMiles}::${params.openLateRequested ? 'late' : 'std'}`;
 }
 
 /**
  * Discovers candidate restaurants strictly within straight-line `radiusMiles`
- * using 1-2 Google Places Text Search calls.
+ * using parallel Google Places Text Search calls with tight bounding-box
+ * `locationRestriction` and short-TTL candidate-pool caching for stable `loadMore`.
  */
 export async function discoverCandidatesFromPlaces(params: {
   expansion: DishExpansion;
@@ -205,19 +254,55 @@ export async function discoverCandidatesFromPlaces(params: {
   lng: number;
   radiusMiles: number;
   cache: DishCacheStore;
+  refresh?: boolean;
+  signal?: AbortSignal;
 }): Promise<DiscoverCandidatesResult> {
-  const { expansion, lat, lng, radiusMiles, cache } = params;
-  const queries = expansion.searchQueries.slice(0, 2);
-  const byId = new Map<string, CandidatePlace>();
-  let placesApiCalls = 0;
+  const { expansion, lat, lng, radiusMiles, cache, refresh, signal } = params;
+  const maxQueries =
+    expansion.selectedDishes && expansion.selectedDishes.length > 1 ? 3 : 2;
+  const queries = expansion.searchQueries.slice(0, maxQueries);
 
-  for (let idx = 0; idx < queries.length; idx++) {
-    const q = queries[idx];
+  const poolKey = buildCandidatePoolKey({
+    queries,
+    lat,
+    lng,
+    radiusMiles,
+    openLateRequested: expansion.openLateRequested,
+  });
+
+  if (!refresh) {
+    const cachedPool = await cache.getCandidatePool<CandidatePlace>(poolKey);
+    if (cachedPool) {
+      return {
+        candidates: cachedPool,
+        placesApiCalls: 0,
+        fromPoolCache: true,
+      };
+    }
+  }
+
+  if (signal?.aborted) {
+    return { candidates: [], placesApiCalls: 0, fromPoolCache: false };
+  }
+
+  const isMultiDish = Boolean(
+    expansion.selectedDishes && expansion.selectedDishes.length > 1,
+  );
+
+  // Execute all Places Text Search calls in parallel
+  const queryResults = await Promise.all(
+    queries.map((q) => runTextSearch(q, lat, lng, radiusMiles, signal)),
+  );
+  const placesApiCalls = queries.length;
+
+  const byId = new Map<string, CandidatePlace>();
+
+  for (let idx = 0; idx < queryResults.length; idx++) {
+    const rawPlaces = queryResults[idx];
     const isDishQuery =
-      (expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
-      idx === 0;
-    const rawPlaces = await runTextSearch(q, lat, lng, radiusMiles);
-    placesApiCalls += 1;
+      isMultiDish ||
+      ((expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
+        idx === 0);
 
     for (const item of rawPlaces) {
       const place = toCachedPlace(item);
@@ -241,8 +326,17 @@ export async function discoverCandidatesFromPlaces(params: {
     }
   }
 
+  const ranked = rankCandidates(Array.from(byId.values()), radiusMiles, {
+    openLateRequested: expansion.openLateRequested,
+  });
+
+  if (!signal?.aborted) {
+    await cache.setCandidatePool(poolKey, ranked);
+  }
+
   return {
-    candidates: rankCandidates(Array.from(byId.values()), radiusMiles),
+    candidates: ranked,
     placesApiCalls,
+    fromPoolCache: false,
   };
 }

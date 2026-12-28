@@ -471,14 +471,100 @@ a:focus-visible {
   line-height: 1.45;
 }
 
-.vibe-box {
-  border: 1.5px solid var(--ink);
-  background: var(--paper-tint);
-  padding: 10px 14px;
+.vibe-picker-box {
+  border: 2px solid var(--ink);
+  background: var(--chalk);
+  padding: 16px 18px;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 14px;
+}
+
+.vibe-picker-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.vibe-picker-title {
+  margin: 0;
+  font-size: 1.08rem;
+  font-weight: 900;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.vibe-picker-sub {
+  margin: 4px 0 0;
+  font-size: 0.84rem;
+  color: var(--muted);
+}
+
+.vibe-dish-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 12px;
   font-size: 0.86rem;
+  font-weight: 700;
+}
+
+.vibe-dish-chip.selected {
+  background: var(--cab);
+  color: var(--ink);
+  border: 2px solid var(--ink);
+  font-weight: 800;
+}
+
+.vibe-dish-chip:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.vibe-picker-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 4px;
+}
+
+.vibe-confirm-btn {
+  padding: 9px 18px;
+  font-size: 0.88rem;
+}
+
+.vibe-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-thickness: 1.5px;
+  text-underline-offset: 2px;
+  cursor: pointer;
+  padding: 2px 0;
+}
+
+.vibe-text-btn:hover {
+  color: var(--awning);
+}
+
+.late-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border: 1.5px solid var(--ink);
+  background: var(--paper-tint);
+  padding: 8px 12px;
+  font-size: 0.84rem;
+  font-weight: 700;
 }
 
 .progress-box {

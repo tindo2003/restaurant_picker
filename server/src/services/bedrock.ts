@@ -6,7 +6,12 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
-import { extractJsonFromText, findVariantInText } from '../utils/text.js';
+import {
+  classifyGroundedDishMatch,
+  extractJsonFromText,
+  findMatchingCitation,
+  type CitationCandidate,
+} from '../utils/text.js';
 
 let bedrockClient: BedrockRuntimeClient | null = null;
 
@@ -21,22 +26,63 @@ export function isBedrockConfigured(): boolean {
   return config.hasAwsCredentials;
 }
 
+function createTimedSignal(
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error('Bedrock request timed out')), timeoutMs);
+
+  const onExternalAbort = () => controller.abort(externalSignal?.reason);
+  if (externalSignal) {
+    if (externalSignal.aborted) {
+      controller.abort(externalSignal.reason);
+    } else {
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+  }
+
+  return {
+    signal: controller.signal,
+    cleanup: () => {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener('abort', onExternalAbort);
+    },
+  };
+}
+
+export interface InvokeBedrockJsonOptions {
+  modelOrder?: string[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+  temperature?: number;
+}
+
 /**
- * Fast text JSON invocation using Amazon Nova Micro by default (~400-600ms),
- * automatically falling back to Nova 2 Lite if the fast model fails.
+ * Structured JSON invocation via AWS Bedrock Converse API with hard timeout,
+ * AbortSignal propagation, and ordered model fallback.
  */
 export async function invokeBedrockJson<T>(
   systemPrompt: string,
   userPrompt: string,
   maxTokens = 900,
+  options: InvokeBedrockJsonOptions = {},
 ): Promise<T | null> {
-  if (!isBedrockConfigured()) return null;
+  if (!isBedrockConfigured() || options.signal?.aborted) return null;
 
   const modelOrder = Array.from(
-    new Set([config.bedrockFastModelId, config.bedrockModelId]),
+    new Set(
+      options.modelOrder && options.modelOrder.length > 0
+        ? options.modelOrder
+        : [config.bedrockFastModelId, config.bedrockModelId],
+    ),
   );
+  const timeoutMs = options.timeoutMs ?? config.bedrockTimeoutMs;
+  const temperature = options.temperature ?? 0.1;
 
   for (const modelId of modelOrder) {
+    if (options.signal?.aborted) return null;
+    const { signal, cleanup } = createTimedSignal(timeoutMs, options.signal);
     try {
       const command = new ConverseCommand({
         modelId,
@@ -49,11 +95,11 @@ export async function invokeBedrockJson<T>(
         ],
         inferenceConfig: {
           maxTokens,
-          temperature: 0.1,
+          temperature,
         },
       });
 
-      const response = await getClient().send(command);
+      const response = await getClient().send(command, { abortSignal: signal });
       const text = (response.output?.message?.content ?? [])
         .map((block) => ('text' in block && block.text ? block.text : ''))
         .join('\n');
@@ -61,10 +107,13 @@ export async function invokeBedrockJson<T>(
       const parsed = extractJsonFromText<T>(text);
       if (parsed !== null) return parsed;
     } catch (error) {
+      if (options.signal?.aborted) return null;
       console.warn(
         `[bedrock] Text invocation failed (${modelId}):`,
         (error as Error).message,
       );
+    } finally {
+      cleanup();
     }
   }
 
@@ -92,9 +141,14 @@ export async function extractDishFromMenuMedia(params: {
   relatedCousins: string[];
   bytes: Uint8Array;
   mediaKind: 'pdf' | 'png' | 'jpeg' | 'webp';
+  signal?: AbortSignal;
 }): Promise<BedrockMenuOcrResult | null> {
-  if (!isBedrockConfigured()) return null;
+  if (!isBedrockConfigured() || params.signal?.aborted) return null;
 
+  const { signal, cleanup } = createTimedSignal(
+    config.bedrockTimeoutMs,
+    params.signal,
+  );
   try {
     const mediaBlock: ContentBlock =
       params.mediaKind === 'pdf'
@@ -143,18 +197,22 @@ export async function extractDishFromMenuMedia(params: {
       },
     });
 
-    const response = await getClient().send(command);
+    const response = await getClient().send(command, { abortSignal: signal });
     const text = (response.output?.message?.content ?? [])
       .map((block) => ('text' in block && block.text ? block.text : ''))
       .join('\n');
 
     return extractJsonFromText<BedrockMenuOcrResult>(text);
   } catch (error) {
-    console.warn(
-      `[bedrock] Multimodal OCR failed for ${params.restaurantName}:`,
-      (error as Error).message,
-    );
+    if (!params.signal?.aborted) {
+      console.warn(
+        `[bedrock] Multimodal OCR failed for ${params.restaurantName}:`,
+        (error as Error).message,
+      );
+    }
     return null;
+  } finally {
+    cleanup();
   }
 }
 
@@ -177,6 +235,12 @@ export interface GroundedVerificationMatch {
   modifierMatch: boolean;
 }
 
+export interface GroundedBatchResult {
+  matches: Map<string, GroundedVerificationMatch>;
+  respondedPlaceIds: Set<string>;
+  succeeded: boolean;
+}
+
 interface RawGroundingResponse {
   results: Array<{
     placeId: string;
@@ -191,19 +255,15 @@ interface RawGroundingResponse {
   }>;
 }
 
-interface NovaCitationRef {
-  url: string;
-  title: string | null;
-}
-
-function extractNovaCitations(blocks: unknown[]): NovaCitationRef[] {
-  const urls: NovaCitationRef[] = [];
+function extractNovaCitations(blocks: unknown[]): CitationCandidate[] {
+  const urls: CitationCandidate[] = [];
   const seen = new Set<string>();
 
   for (const rawBlock of blocks) {
     if (!rawBlock || typeof rawBlock !== 'object') continue;
-    const citationsContent = (rawBlock as { citationsContent?: { citations?: unknown[] } })
-      .citationsContent;
+    const citationsContent = (
+      rawBlock as { citationsContent?: { citations?: unknown[] } }
+    ).citationsContent;
     const citations = citationsContent?.citations ?? [];
     for (const c of citations) {
       if (!c || typeof c !== 'object') continue;
@@ -230,9 +290,9 @@ function extractNovaCitations(blocks: unknown[]): NovaCitationRef[] {
 }
 
 /**
- * Batched live Web Grounding via AWS Bedrock Amazon Nova 2 Lite (`nova_grounding` systemTool).
- * Searches Yelp menus, DoorDash/UberEats/Fantuan listings, reviews, and Bay Area Reddit threads
- * using AWS credits — removing the need for a separate Gemini API key.
+ * Live Web Grounding via AWS Bedrock Amazon Nova 2 Lite (`nova_grounding` systemTool).
+ * Enforces hard per-call timeout, AbortSignal cancellation, deterministic variant/cousin
+ * classification, and stop-word-filtered `citationsContent`-only URL attribution.
  */
 export async function verifyBatchWithBedrockGrounding(params: {
   candidates: GroundedCandidateInput[];
@@ -240,13 +300,17 @@ export async function verifyBatchWithBedrockGrounding(params: {
   variants: string[];
   modifiers: string[];
   relatedCousins: string[];
-}): Promise<{
-  matches: Map<string, GroundedVerificationMatch>;
-  succeeded: boolean;
-}> {
+  signal?: AbortSignal;
+}): Promise<GroundedBatchResult> {
   const matches = new Map<string, GroundedVerificationMatch>();
-  if (!isBedrockConfigured() || params.candidates.length === 0) {
-    return { matches, succeeded: false };
+  const respondedPlaceIds = new Set<string>();
+
+  if (
+    !isBedrockConfigured() ||
+    params.candidates.length === 0 ||
+    params.signal?.aborted
+  ) {
+    return { matches, respondedPlaceIds, succeeded: false };
   }
 
   const listText = params.candidates
@@ -257,7 +321,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
     .join('\n');
 
   const prompt = [
-    `Use live web search to verify which of these Bay Area restaurants serve "${params.canonicalDish}".`,
+    `Use live web search to verify whether ${params.candidates.length === 1 ? 'this Bay Area restaurant serves' : 'these Bay Area restaurants serve'} "${params.canonicalDish}".`,
     `Accepted exact dish names/translations: ${params.variants.join(', ')}.`,
     params.modifiers.length > 0
       ? `User modifiers to check if mentioned: ${params.modifiers.join(', ')}.`
@@ -266,23 +330,28 @@ export async function verifyBatchWithBedrockGrounding(params: {
       ? `Close cousins from other traditions (classify ONLY as "similar_dish", never "confirmed_menu"): ${params.relatedCousins.join(', ')}.`
       : '',
     '',
-    'Check online menus (official sites, Toast, Square, Yelp menu, DoorDash, Uber Eats, Fantuan) AND diner mentions (Yelp reviews, Google reviews, r/bayarea, r/SanJose, r/FoodSanFrancisco, food blogs) for each restaurant:',
+    'Check online menus (official sites, Toast, Square, Yelp menu, DoorDash, Uber Eats, Fantuan) AND diner mentions (Yelp reviews, Google reviews, r/bayarea, r/SanJose, r/FoodSanFrancisco, food blogs):',
     listText,
     '',
     'Return ONLY a JSON object with shape:',
     '{"results":[{"placeId":"...","tier":"confirmed_menu"|"mentioned"|"similar_dish"|"cuisine_only","matchedItemName":string|null,"price":string|null,"snippet":string|null,"sourceUrl":string|null,"sourceLabel":string|null,"sourceType":"official_menu"|"delivery_menu"|"web_review"|"reddit"|"none","modifierMatch":boolean}]}',
     '',
     'Strict anti-hallucination rules:',
-    '- Use "confirmed_menu" ONLY if you found an actual menu listing for the exact dish (include exact menu item name & price if shown).',
-    '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving the exact dish.',
+    '- Include one entry in "results" for every listed placeId.',
+    '- Use "confirmed_menu" ONLY if you found an actual menu listing for an accepted exact dish (include exact menu item name & price if shown).',
+    '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving an accepted exact dish.',
     '- Do NOT match a different dish category just because it shares an ingredient (for example, do NOT match crab noodle soups like "mì tôm cua", "bánh canh cua", or "bún riêu" as "súp cua").',
-    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than the exact dish.',
+    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
   ]
     .filter(Boolean)
     .join('\n');
 
+  const { signal, cleanup } = createTimedSignal(
+    config.bedrockTimeoutMs,
+    params.signal,
+  );
   try {
     const novaGroundingTool = {
       systemTool: { name: 'nova_grounding' },
@@ -300,12 +369,32 @@ export async function verifyBatchWithBedrockGrounding(params: {
         tools: [novaGroundingTool],
       },
       inferenceConfig: {
-        maxTokens: 1600,
+        maxTokens: 1400,
         temperature: 0.1,
       },
     });
 
-    const response = await getClient().send(command);
+    let response;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      try {
+        response = await getClient().send(command, { abortSignal: signal });
+        break;
+      } catch (err) {
+        const msg = String((err as Error)?.message ?? '');
+        const isThrottle =
+          msg.includes('Too many requests') ||
+          String((err as Error)?.name ?? '').includes('Throttling');
+        if (!isThrottle || attempt === 1 || signal.aborted) {
+          throw err;
+        }
+        await new Promise((r) =>
+          setTimeout(r, 900 + Math.floor(Math.random() * 500)),
+        );
+      }
+    }
+    if (!response) {
+      return { matches, respondedPlaceIds, succeeded: false };
+    }
     const blocks = (response.output?.message?.content ?? []) as unknown[];
     const text = blocks
       .map((block) =>
@@ -316,28 +405,24 @@ export async function verifyBatchWithBedrockGrounding(params: {
       .join('\n');
 
     const citations = extractNovaCitations(blocks);
+    const verifiedUrlSet = new Set(citations.map((c) => c.url));
     const parsed = extractJsonFromText<RawGroundingResponse>(text);
 
     if (!parsed?.results || !Array.isArray(parsed.results)) {
-      return { matches, succeeded: true };
+      return { matches, respondedPlaceIds, succeeded: false };
     }
 
     for (const item of parsed.results) {
       if (!item.placeId) continue;
+      respondedPlaceIds.add(item.placeId);
 
-      let tier = item.tier ?? 'cuisine_only';
-      const combinedText = `${item.matchedItemName ?? ''} ${item.snippet ?? ''}`.trim();
-
-      // Deterministic anti-hallucination guard: reject false positives like "Bún Riêu Cua" or "Nem Cua Bể"
-      if (tier === 'confirmed_menu' || tier === 'mentioned') {
-        const matchesExact = findVariantInText(combinedText, params.variants);
-        if (!matchesExact) {
-          const matchesCousin =
-            params.relatedCousins.length > 0 &&
-            findVariantInText(combinedText, params.relatedCousins);
-          tier = matchesCousin ? 'similar_dish' : 'cuisine_only';
-        }
-      }
+      const tier = classifyGroundedDishMatch({
+        proposedTier: item.tier ?? 'cuisine_only',
+        matchedItemName: item.matchedItemName ?? null,
+        snippet: item.snippet ?? null,
+        variants: params.variants,
+        relatedCousins: params.relatedCousins,
+      });
 
       if (tier === 'cuisine_only') {
         matches.set(item.placeId, {
@@ -355,7 +440,6 @@ export async function verifyBatchWithBedrockGrounding(params: {
       }
 
       // Only trust URLs actually returned in AWS Bedrock citationsContent (never model-invented URLs)
-      const verifiedUrlSet = new Set(citations.map((c) => c.url));
       let sourceUrl: string | null =
         item.sourceUrl && verifiedUrlSet.has(item.sourceUrl)
           ? item.sourceUrl
@@ -364,16 +448,8 @@ export async function verifyBatchWithBedrockGrounding(params: {
 
       if (!sourceUrl && citations.length > 0) {
         const candidateName =
-          params.candidates
-            .find((c) => c.placeId === item.placeId)
-            ?.name.toLowerCase() ?? '';
-        const tokens = candidateName
-          .split(/\s+/)
-          .filter((t) => t.length >= 3);
-        const matchingCitation = citations.find((g) => {
-          const hay = `${g.title ?? ''} ${g.url}`.toLowerCase();
-          return tokens.some((tok) => hay.includes(tok));
-        });
+          params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
+        const matchingCitation = findMatchingCitation(candidateName, citations);
         if (matchingCitation) {
           sourceUrl = matchingCitation.url;
           sourceLabel = sourceLabel ?? matchingCitation.title ?? 'Web source';
@@ -387,18 +463,24 @@ export async function verifyBatchWithBedrockGrounding(params: {
         price: item.price ?? null,
         snippet: item.snippet ?? null,
         sourceUrl,
-        sourceLabel: sourceUrl ? sourceLabel ?? 'Web Menu / Reviews' : 'Web Verification',
+        sourceLabel: sourceUrl
+          ? sourceLabel ?? 'Web Menu / Reviews'
+          : 'Web Verification',
         sourceType: item.sourceType ?? 'none',
         modifierMatch: Boolean(item.modifierMatch),
       });
     }
 
-    return { matches, succeeded: true };
+    return { matches, respondedPlaceIds, succeeded: true };
   } catch (error) {
-    console.warn(
-      '[bedrock] Nova Web Grounding batch failed:',
-      (error as Error).message,
-    );
-    return { matches, succeeded: false };
+    if (!params.signal?.aborted) {
+      console.warn(
+        '[bedrock] Nova Web Grounding batch failed:',
+        (error as Error).message,
+      );
+    }
+    return { matches, respondedPlaceIds, succeeded: false };
+  } finally {
+    cleanup();
   }
 }

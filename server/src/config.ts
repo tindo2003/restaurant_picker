@@ -55,9 +55,16 @@ export const config = {
   geminiApiKey,
   geminiModelId: (process.env.GEMINI_MODEL_ID ?? 'gemini-2.5-flash').trim(),
   awsRegion: (process.env.AWS_REGION ?? 'us-west-2').trim(),
-  bedrockFastModelId: (
-    process.env.BEDROCK_FAST_MODEL_ID ?? 'us.amazon.nova-micro-v1:0'
+  // Primary Stage 1 query/vibe expander (Claude Haiku 4.5 scored 4.72/5 overall, 4.88/5 vibes; falls back to Nova 2 Lite)
+  bedrockExpandModelId: (
+    process.env.BEDROCK_EXPAND_MODEL_ID ??
+    'us.anthropic.claude-haiku-4-5-20251001-v1:0'
   ).trim(),
+  // Fast text model for light snippet parsing
+  bedrockFastModelId: (
+    process.env.BEDROCK_FAST_MODEL_ID ?? 'us.amazon.nova-2-lite-v1:0'
+  ).trim(),
+  // Multimodal OCR + live Web Grounding model (requires IAM bedrock:InvokeTool on amazon.nova_grounding)
   bedrockModelId: (
     process.env.BEDROCK_MODEL_ID ?? 'us.amazon.nova-2-lite-v1:0'
   ).trim(),
@@ -71,6 +78,12 @@ export const config = {
     5,
     30,
   ),
+  groundingBatchSize: parseIntClamped(
+    process.env.GROUNDING_BATCH_SIZE,
+    2,
+    1,
+    3,
+  ),
   autoWidenMaxMiles: parseIntClamped(
     process.env.AUTO_WIDEN_MAX_MILES,
     15,
@@ -81,7 +94,11 @@ export const config = {
   get cacheTtlMs(): number {
     return this.cacheTtlDays * 24 * 60 * 60 * 1000;
   },
+  negativeCacheTtlMs: 24 * 60 * 60 * 1000, // 24h TTL for genuine cuisine_only misses
+  candidatePoolTtlMs: 15 * 60 * 1000, // 15m TTL for Places candidate pools (stable pagination)
   dbPath: path.join(repoRoot, 'data', 'cache.db'),
   clientDistDir: path.join(repoRoot, 'client', 'dist'),
   fetchTimeoutMs: 4500,
+  placesTimeoutMs: 10_000,
+  bedrockTimeoutMs: 14_000,
 };

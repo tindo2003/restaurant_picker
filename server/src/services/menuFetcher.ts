@@ -1,3 +1,5 @@
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import * as cheerio from 'cheerio';
 import pdfParse from 'pdf-parse';
 import { config } from '../config.js';
@@ -16,53 +18,214 @@ export interface FetchedMenuBundle {
 }
 
 const MENU_LINK_HINT =
-  /\b(menu|food|order|dishes|specials|lunch|dinner|toasttab|squareup|clover|chownow|beyondmenu|popmenu)\b/i;
+  /\b(menu|food|order|dishes|specials|lunch|dinner|beyondmenu)\b/i;
 
-const IMAGE_MENU_HINT = /\b(menu|food|dish|special|soup|noodle)\b/i;
+// Stricter menu-image heuristic so decorative food/hero photos don't waste OCR calls
+const IMAGE_MENU_HINT =
+  /\b(menu[-_\s]?page|menu[-_\s]?scan|full[-_\s]?menu|lunch[-_\s]?menu|dinner[-_\s]?menu|food[-_\s]?menu|menu[-_]?\d+|menu\.(jpe?g|png|webp))\b/i;
 
 const MAX_HTML_BYTES = 1_500_000;
 const MAX_MEDIA_BYTES = 4_500_000;
+const MAX_REDIRECTS = 3;
 
-async function fetchWithTimeout(
-  url: string,
-  maxBytes: number,
-): Promise<{ contentType: string; buffer: Buffer; finalUrl: string } | null> {
+/**
+ * Known JS-only SPAs, social profiles, and walled-garden delivery aggregators
+ * where static HTML scraping yields empty shells or blocks bots.
+ * Skipping them saves seconds per restaurant and routes them straight to
+ * free Places reviews + live web grounding.
+ */
+const SKIP_SCRAPE_HOSTS = [
+  'instagram.com',
+  'facebook.com',
+  'fb.com',
+  'yelp.com',
+  'tiktok.com',
+  'twitter.com',
+  'x.com',
+  'linktr.ee',
+  'doordash.com',
+  'ubereats.com',
+  'grubhub.com',
+  'order.online',
+  'toasttab.com',
+  'squareup.com',
+  'square.site',
+  'clover.com',
+  'popmenu.com',
+  'wixsite.com',
+  'google.com',
+  'goo.gl',
+  'maps.app.goo.gl',
+];
+
+export function shouldSkipStaticScrape(rawUrl: string): boolean {
   try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), config.fetchTimeoutMs);
-    const res = await fetch(url, {
-      signal: controller.signal,
-      redirect: 'follow',
-      headers: {
-        'User-Agent':
-          'Mozilla/5.0 (compatible; BayAreaDishFinder/1.0; +http://localhost)',
-        Accept: 'text/html,application/pdf,image/png,image/jpeg,image/webp,*/*;q=0.8',
-      },
-    });
-    clearTimeout(timer);
-
-    if (!res.ok) return null;
-
-    const contentLength = Number.parseInt(
-      res.headers.get('content-length') ?? '0',
-      10,
+    const hostname = new URL(rawUrl).hostname.toLowerCase();
+    return SKIP_SCRAPE_HOSTS.some(
+      (domain) => hostname === domain || hostname.endsWith(`.${domain}`),
     );
-    if (contentLength > maxBytes) return null;
-
-    const arrayBuffer = await res.arrayBuffer();
-    if (arrayBuffer.byteLength > maxBytes) return null;
-
-    return {
-      contentType: (res.headers.get('content-type') ?? '').toLowerCase(),
-      buffer: Buffer.from(arrayBuffer),
-      finalUrl: res.url || url,
-    };
   } catch {
+    return true;
+  }
+}
+
+function isPrivateOrReservedIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const parts = ip.split('.').map((n) => Number.parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n))) return true;
+    const [a, b] = parts;
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // link-local / AWS IMDS
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true; // CGNAT
+    if (a >= 224) return true; // multicast / reserved
+    return false;
+  }
+  if (family === 6) {
+    const lower = ip.toLowerCase();
+    if (lower === '::1' || lower === '::') return true;
+    if (lower.startsWith('fe80:') || lower.startsWith('fc') || lower.startsWith('fd')) {
+      return true;
+    }
+    const v4Mapped = lower.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/);
+    if (v4Mapped) return isPrivateOrReservedIp(v4Mapped[1]);
+    return false;
+  }
+  return true;
+}
+
+export async function isSafePublicUrl(rawUrl: string): Promise<boolean> {
+  try {
+    const parsed = new URL(rawUrl);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+    if (
+      !hostname ||
+      hostname === 'localhost' ||
+      hostname.endsWith('.local') ||
+      hostname.endsWith('.internal')
+    ) {
+      return false;
+    }
+    if (net.isIP(hostname) !== 0) {
+      return !isPrivateOrReservedIp(hostname);
+    }
+    const records = await dns.lookup(hostname, { all: true });
+    if (records.length === 0) return false;
+    return records.every((rec) => !isPrivateOrReservedIp(rec.address));
+  } catch {
+    return false;
+  }
+}
+
+async function readStreamCapped(
+  res: Response,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<Buffer | null> {
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  try {
+    while (true) {
+      if (signal.aborted) {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return null;
+        }
+        chunks.push(value);
+      }
+    }
+    return Buffer.concat(chunks.map((c) => Buffer.from(c)));
+  } catch {
+    await reader.cancel().catch(() => {});
     return null;
   }
 }
 
-function htmlToCleanText(html: string): {
+async function fetchWithTimeout(
+  url: string,
+  maxBytes: number,
+  externalSignal?: AbortSignal,
+): Promise<{ contentType: string; buffer: Buffer; finalUrl: string } | null> {
+  if (externalSignal?.aborted) return null;
+
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), config.fetchTimeoutMs);
+  const onAbort = () => controller.abort(externalSignal?.reason);
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
+
+  try {
+    let currentUrl = url;
+    for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
+      if (controller.signal.aborted) return null;
+      if (!(await isSafePublicUrl(currentUrl))) return null;
+
+      const res = await fetch(currentUrl, {
+        signal: controller.signal,
+        redirect: 'manual',
+        headers: {
+          'User-Agent':
+            'Mozilla/5.0 (compatible; BayAreaDishFinder/1.0; +https://dishmap.app)',
+          Accept:
+            'text/html,application/pdf,image/png,image/jpeg,image/webp,*/*;q=0.8',
+        },
+      });
+
+      if (res.status >= 300 && res.status < 400) {
+        const location = res.headers.get('location');
+        await res.body?.cancel().catch(() => {});
+        if (!location || hop === MAX_REDIRECTS) return null;
+        const nextUrl = resolveUrl(currentUrl, location);
+        if (!nextUrl || shouldSkipStaticScrape(nextUrl)) return null;
+        currentUrl = nextUrl;
+        continue;
+      }
+
+      if (!res.ok) return null;
+
+      const contentLength = Number.parseInt(
+        res.headers.get('content-length') ?? '0',
+        10,
+      );
+      if (contentLength > maxBytes) {
+        await res.body?.cancel().catch(() => {});
+        return null;
+      }
+
+      // Timeout stays active throughout the entire stream read
+      const buffer = await readStreamCapped(res, maxBytes, controller.signal);
+      if (!buffer) return null;
+
+      return {
+        contentType: (res.headers.get('content-type') ?? '').toLowerCase(),
+        buffer,
+        finalUrl: currentUrl,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onAbort);
+  }
+}
+
+export function htmlToCleanText(html: string): {
   text: string;
   menuLinks: string[];
   menuImages: string[];
@@ -74,7 +237,12 @@ function htmlToCleanText(html: string): {
   $('a[href]').each((_, el) => {
     const href = ($(el).attr('href') ?? '').trim();
     const label = $(el).text().trim();
-    if (!href || href.startsWith('#') || href.startsWith('mailto:') || href.startsWith('tel:')) {
+    if (
+      !href ||
+      href.startsWith('#') ||
+      href.startsWith('mailto:') ||
+      href.startsWith('tel:')
+    ) {
       return;
     }
     if (
@@ -96,9 +264,22 @@ function htmlToCleanText(html: string): {
   });
 
   $('script, style, noscript, svg, iframe, footer').remove();
+
+  // Preserve whitespace/newlines between block & table elements so adjacent menu items/prices never glue together
+  $('br').replaceWith('\n');
+  $('p, div, li, tr, h1, h2, h3, h4, h5, h6, section, article, dt, dd').each(
+    (_, el) => {
+      $(el).append('\n');
+    },
+  );
+  $('td, th, span').each((_, el) => {
+    $(el).append(' ');
+  });
+
   const text = $('body')
     .text()
     .replace(/[ \t]+/g, ' ')
+    .replace(/\n[ \t]+/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
@@ -122,7 +303,6 @@ function detectImageKindFromBytes(
 ): 'png' | 'jpeg' | 'webp' | null {
   // Sniff actual file magic bytes first (CDNs frequently serve WebP at .png/.jpg URLs)
   if (buffer.length >= 12) {
-    // WEBP: "RIFF" .... "WEBP"
     if (
       buffer[0] === 0x52 &&
       buffer[1] === 0x49 &&
@@ -135,7 +315,6 @@ function detectImageKindFromBytes(
     ) {
       return 'webp';
     }
-    // PNG: 89 50 4E 47 0D 0A 1A 0A
     if (
       buffer[0] === 0x89 &&
       buffer[1] === 0x50 &&
@@ -144,7 +323,6 @@ function detectImageKindFromBytes(
     ) {
       return 'png';
     }
-    // JPEG: FF D8 FF
     if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
       return 'jpeg';
     }
@@ -152,7 +330,8 @@ function detectImageKindFromBytes(
 
   if (contentType.includes('image/webp')) return 'webp';
   if (contentType.includes('image/png')) return 'png';
-  if (contentType.includes('image/jpeg') || contentType.includes('image/jpg')) return 'jpeg';
+  if (contentType.includes('image/jpeg') || contentType.includes('image/jpg'))
+    return 'jpeg';
   if (/\.webp($|\?)/i.test(url)) return 'webp';
   if (/\.png($|\?)/i.test(url)) return 'png';
   if (/\.jpe?g($|\?)/i.test(url)) return 'jpeg';
@@ -160,18 +339,23 @@ function detectImageKindFromBytes(
 }
 
 /**
- * Fetches a restaurant's website and up to 2 discovered menu pages (HTML or PDF).
- * Extracts text for free; if a PDF has negligible selectable text or a menu image is found,
- * captures raw bytes for AWS Bedrock Amazon Nova 2 Lite multimodal OCR.
+ * Fetches a restaurant's website and up to 2 discovered menu pages (HTML or PDF) in parallel.
+ * Skips known JS-SPA/social domains, enforces SSRF IP validation and stream-capped reads,
+ * and captures scanned PDF/image bytes for Bedrock Nova 2 Lite multimodal OCR.
  */
 export async function fetchRestaurantMenu(
   websiteUri: string,
+  signal?: AbortSignal,
 ): Promise<FetchedMenuBundle | null> {
-  const root = await fetchWithTimeout(websiteUri, MAX_HTML_BYTES);
-  if (!root) return null;
+  if (signal?.aborted || shouldSkipStaticScrape(websiteUri)) return null;
 
-  // Direct PDF website link
-  if (root.contentType.includes('application/pdf') || root.finalUrl.toLowerCase().endsWith('.pdf')) {
+  const root = await fetchWithTimeout(websiteUri, MAX_HTML_BYTES, signal);
+  if (!root || signal?.aborted) return null;
+
+  if (
+    root.contentType.includes('application/pdf') ||
+    root.finalUrl.toLowerCase().endsWith('.pdf')
+  ) {
     return handlePdfBuffer(root.buffer, root.finalUrl);
   }
 
@@ -185,28 +369,37 @@ export async function fetchRestaurantMenu(
   let sourceType: 'official_menu' | 'pdf_menu' = 'official_menu';
   let scannedMedia: DiscoveredMenuMedia | null = null;
 
-  // Deduplicate and prioritize PDF / Toast / Square / /menu links
   const uniqueResolvedLinks = Array.from(
     new Set(
       menuLinks
         .map((l) => resolveUrl(root.finalUrl, l))
-        .filter((u): u is string => Boolean(u) && u !== root.finalUrl),
+        .filter(
+          (u): u is string =>
+            u !== null && u !== root.finalUrl && !shouldSkipStaticScrape(u),
+        ),
     ),
   )
     .sort((a, b) => {
       const score = (u: string) =>
-        (u.toLowerCase().endsWith('.pdf') ? 3 : 0) +
-        (/toasttab|squareup|clover|chownow/i.test(u) ? 2 : 0) +
-        (/\/menu/i.test(u) ? 2 : 0);
+        (u.toLowerCase().endsWith('.pdf') ? 3 : 0) + (/\/menu/i.test(u) ? 2 : 0);
       return score(b) - score(a);
     })
     .slice(0, 2);
 
-  for (const link of uniqueResolvedLinks) {
-    const sub = await fetchWithTimeout(link, MAX_MEDIA_BYTES);
-    if (!sub) continue;
+  // Fetch discovered menu sub-links in parallel instead of sequentially
+  const subResponses = await Promise.all(
+    uniqueResolvedLinks.map((link) =>
+      fetchWithTimeout(link, MAX_MEDIA_BYTES, signal),
+    ),
+  );
 
-    if (sub.contentType.includes('application/pdf') || sub.finalUrl.toLowerCase().endsWith('.pdf')) {
+  for (const sub of subResponses) {
+    if (!sub || signal?.aborted) continue;
+
+    if (
+      sub.contentType.includes('application/pdf') ||
+      sub.finalUrl.toLowerCase().endsWith('.pdf')
+    ) {
       const pdfBundle = await handlePdfBuffer(sub.buffer, sub.finalUrl);
       if (pdfBundle) {
         if (pdfBundle.extractedText.length > 100) {
@@ -225,14 +418,21 @@ export async function fetchRestaurantMenu(
         bestUrl = sub.finalUrl;
       }
       if (!scannedMedia && parsed.menuImages.length > 0) {
-        scannedMedia = await tryFetchMenuImage(sub.finalUrl, parsed.menuImages[0]);
+        scannedMedia = await tryFetchMenuImage(
+          sub.finalUrl,
+          parsed.menuImages[0],
+          signal,
+        );
       }
     }
   }
 
-  // Fallback: check if homepage itself had an obvious menu image
-  if (!scannedMedia && menuImages.length > 0) {
-    scannedMedia = await tryFetchMenuImage(root.finalUrl, menuImages[0]);
+  if (!scannedMedia && menuImages.length > 0 && !signal?.aborted) {
+    scannedMedia = await tryFetchMenuImage(
+      root.finalUrl,
+      menuImages[0],
+      signal,
+    );
   }
 
   return {
@@ -260,7 +460,6 @@ async function handlePdfBuffer(
         : null,
     };
   } catch {
-    // If pdf-parse fails, still hand raw PDF bytes to Bedrock Nova 2 Lite OCR
     return {
       sourceUrl: url,
       sourceType: 'pdf_menu',
@@ -273,15 +472,20 @@ async function handlePdfBuffer(
 async function tryFetchMenuImage(
   baseUrl: string,
   imgSrc: string,
+  signal?: AbortSignal,
 ): Promise<DiscoveredMenuMedia | null> {
   const resolved = resolveUrl(baseUrl, imgSrc);
   if (!resolved) return null;
-  const res = await fetchWithTimeout(resolved, MAX_MEDIA_BYTES);
+  const res = await fetchWithTimeout(resolved, MAX_MEDIA_BYTES, signal);
   if (!res) return null;
-  const kind = detectImageKindFromBytes(res.buffer, res.contentType, res.finalUrl);
+  const kind = detectImageKindFromBytes(
+    res.buffer,
+    res.contentType,
+    res.finalUrl,
+  );
   if (!kind) return null;
-  // Ignore tiny icons/logos (< 25 KB)
-  if (res.buffer.byteLength < 25_000) return null;
+  // Ignore tiny icons/logos (< 35 KB)
+  if (res.buffer.byteLength < 35_000) return null;
   return {
     url: res.finalUrl,
     bytes: new Uint8Array(res.buffer),

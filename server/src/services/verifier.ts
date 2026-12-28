@@ -3,13 +3,19 @@ import type {
   DishExpansion,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
-import { findVariantInText, normalizeText } from '../utils/text.js';
+import {
+  classifyGroundedDishMatch,
+  findVariantInText,
+  normalizeText,
+} from '../utils/text.js';
 import {
   extractDishFromMenuMedia,
   invokeBedrockJson,
   isBedrockConfigured,
   verifyBatchWithBedrockGrounding,
+  type GroundedBatchResult,
 } from './bedrock.js';
 import {
   invokeGeminiTextJson,
@@ -30,7 +36,13 @@ function hasModifierInText(text: string, modifiers: string[]): boolean {
   const norm = normalizeText(text);
   return modifiers.some((m) => {
     const nm = normalizeText(m);
-    return nm.length > 0 && nm !== 'open late' && norm.includes(nm);
+    return (
+      nm.length > 0 &&
+      nm !== 'open late' &&
+      nm !== 'late night' &&
+      nm !== 'after midnight' &&
+      norm.includes(nm)
+    );
   });
 }
 
@@ -85,6 +97,7 @@ async function refineMenuSnippetWithLlm(params: {
   canonicalDish: string;
   modifiers: string[];
   rawSnippet: string;
+  signal?: AbortSignal;
 }): Promise<{ result: ExtractedMenuSnippet | null; usedBedrock: boolean }> {
   const systemPrompt =
     'Extract exact menu dish name and price from a restaurant menu excerpt. Return valid JSON only.';
@@ -103,10 +116,15 @@ async function refineMenuSnippetWithLlm(params: {
       systemPrompt,
       userPrompt,
       250,
+      {
+        modelOrder: [config.bedrockFastModelId, config.bedrockModelId],
+        signal: params.signal,
+        timeoutMs: 8_000,
+      },
     );
     if (res) return { result: res, usedBedrock: true };
   }
-  if (isGeminiConfigured()) {
+  if (!params.signal?.aborted && isGeminiConfigured()) {
     const res = await invokeGeminiTextJson<ExtractedMenuSnippet>(
       systemPrompt,
       userPrompt,
@@ -116,12 +134,20 @@ async function refineMenuSnippetWithLlm(params: {
   return { result: null, usedBedrock: false };
 }
 
+interface GroundingQueueItem {
+  candidate: CandidatePlace;
+  fallbackEvidence: DishEvidence | null;
+}
+
 /**
- * Verifies a wave of candidate restaurants against the expanded dish query:
+ * Verifies a wave of candidate restaurants against the expanded dish query with
+ * NO global waterfall barrier between Stage 3 and Stage 4:
  * 1. SQLite cache (unless refresh=true)
- * 2. Free checks: Places API review snippets + Direct website HTML/text-PDF scrape
- * 3. AWS Bedrock Amazon Nova 2 Lite multimodal OCR for scanned PDFs / menu photos
- * 4. Batched Gemini Google Search Grounding for remaining unconfirmed candidates
+ * 2. Smart website check (skips JS-SPAs/social; parallel HTML/PDF scrape + Nova 2 Lite OCR)
+ * 3. Free Places API review snippets (always checked even if website found similar_dish)
+ * 4. Streaming live Web Grounding queue (batch size = config.groundingBatchSize, concurrency = 4)
+ *    that fires immediately as candidates finish Stage 3, preserves verified similar_dish fallbacks,
+ *    and never caches grounding failures/omissions as cuisine_only.
  */
 export async function verifyCandidateWave(params: {
   candidates: CandidatePlace[];
@@ -129,16 +155,26 @@ export async function verifyCandidateWave(params: {
   cache: DishCacheStore;
   refresh: boolean;
   counters: VerificationRunCounters;
+  signal?: AbortSignal;
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
 }): Promise<VerifiedRestaurant[]> {
-  const { candidates, expansion, cache, refresh, counters, onResult, onProgress } =
-    params;
+  const {
+    candidates,
+    expansion,
+    cache,
+    refresh,
+    counters,
+    signal,
+    onResult,
+    onProgress,
+  } = params;
 
   // Broad cuisine search skips dish-level verification completely
   if (expansion.queryType === 'cuisine') {
     const results: VerifiedRestaurant[] = [];
     for (const c of candidates) {
+      if (signal?.aborted) break;
       const restaurant = toVerifiedRestaurant(c, {
         tier: 'confirmed_menu',
         matchedItemName: `${expansion.canonicalName} Cuisine`,
@@ -159,18 +195,157 @@ export async function verifyCandidateWave(params: {
   }
 
   const emitted: VerifiedRestaurant[] = [];
-  const needsGrounding: CandidatePlace[] = [];
+  const hasGroundingProvider = isBedrockConfigured() || isGeminiConfigured();
 
-  // Run Tier 1 (Cache) + Tier 2 (Free review & website fetch + Bedrock OCR) with bounded concurrency
+  // Streaming Stage 4 grounding queue (dispatches immediately without waiting for slow websites)
+  const BATCH_SIZE = config.groundingBatchSize;
+  const GROUNDING_CONCURRENCY = BATCH_SIZE === 1 ? 2 : 3;
+  const pendingItems: GroundingQueueItem[] = [];
+  const readyBatches: GroundingQueueItem[][] = [];
+  let activeGroundingWorkers = 0;
+  let stage3Done = false;
+  let bedrockGroundingHealthy = isBedrockConfigured();
+  let resolveAllGrounding: (() => void) | null = null;
+  const allGroundingDone = new Promise<void>((resolve) => {
+    resolveAllGrounding = resolve;
+  });
+
+  function maybeFinishGrounding() {
+    if (
+      stage3Done &&
+      pendingItems.length === 0 &&
+      readyBatches.length === 0 &&
+      activeGroundingWorkers === 0
+    ) {
+      resolveAllGrounding?.();
+    }
+  }
+
+  async function processGroundingBatch(slice: GroundingQueueItem[]): Promise<void> {
+    if (signal?.aborted || slice.length === 0) return;
+
+    const batchInput = {
+      candidates: slice.map((item) => ({
+        placeId: item.candidate.placeId,
+        name: item.candidate.name,
+        city: item.candidate.city,
+        address: item.candidate.address,
+      })),
+      canonicalDish: expansion.canonicalName,
+      variants: expansion.variants,
+      modifiers: expansion.modifiers,
+      relatedCousins: expansion.relatedCousins,
+      signal,
+    };
+
+    let batchResult: GroundedBatchResult = {
+      matches: new Map(),
+      respondedPlaceIds: new Set(),
+      succeeded: false,
+    };
+
+    if (bedrockGroundingHealthy && !signal?.aborted) {
+      counters.bedrockCalls += 1;
+      const bedrockRes = await verifyBatchWithBedrockGrounding(batchInput);
+      if (bedrockRes.succeeded) {
+        batchResult = bedrockRes;
+      } else if (!signal?.aborted && isGeminiConfigured()) {
+        // Fall back to Gemini for this batch; keep Bedrock enabled for transient timeouts unless Gemini is configured
+        bedrockGroundingHealthy = false;
+      }
+    }
+
+    if (!batchResult.succeeded && !signal?.aborted && isGeminiConfigured()) {
+      counters.geminiGroundingCalls += 1;
+      batchResult = await verifyBatchWithGeminiGrounding(batchInput);
+    }
+
+    if (signal?.aborted) return;
+
+    for (const { candidate, fallbackEvidence } of slice) {
+      if (signal?.aborted) break;
+
+      const hit = batchResult.matches.get(candidate.placeId);
+      const gotExplicitResponse =
+        batchResult.succeeded &&
+        batchResult.respondedPlaceIds.has(candidate.placeId);
+
+      let finalEvidence: DishEvidence;
+      let shouldCache = true;
+
+      if (hit && hit.tier !== 'cuisine_only') {
+        finalEvidence = {
+          tier: hit.tier,
+          matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
+          price: hit.price,
+          snippet: hit.snippet,
+          sourceUrl: hit.sourceUrl ?? candidate.googleMapsUri,
+          sourceLabel: hit.sourceLabel ?? 'Web Menu / Reviews',
+          sourceType: hit.sourceType,
+          modifierMatch: hit.modifierMatch,
+          verifiedAt: Date.now(),
+          fromCache: false,
+        };
+      } else if (fallbackEvidence) {
+        // Preserve verified similar_dish evidence from website/OCR instead of losing it
+        finalEvidence = fallbackEvidence;
+      } else {
+        finalEvidence = makeCuisineOnlyEvidence(false);
+        // Never poison SQLite cache if grounding failed, timed out, or omitted this placeId
+        shouldCache = gotExplicitResponse;
+      }
+
+      if (shouldCache) {
+        await cache.setVerification(
+          candidate.placeId,
+          expansion.canonicalName,
+          finalEvidence,
+          expansion.modifiers,
+        );
+      }
+
+      const verified = toVerifiedRestaurant(candidate, finalEvidence);
+      emitted.push(verified);
+      onResult(verified);
+      onProgress(1, `Checked web menus & reviews for ${candidate.name}`);
+    }
+  }
+
+  function pumpGroundingWorkers() {
+    while (
+      !signal?.aborted &&
+      activeGroundingWorkers < GROUNDING_CONCURRENCY &&
+      readyBatches.length > 0
+    ) {
+      const nextBatch = readyBatches.shift()!;
+      activeGroundingWorkers += 1;
+      void processGroundingBatch(nextBatch).finally(() => {
+        activeGroundingWorkers -= 1;
+        pumpGroundingWorkers();
+        maybeFinishGrounding();
+      });
+    }
+  }
+
+  function enqueueForGrounding(item: GroundingQueueItem) {
+    if (signal?.aborted) return;
+    pendingItems.push(item);
+    while (pendingItems.length >= BATCH_SIZE) {
+      readyBatches.push(pendingItems.splice(0, BATCH_SIZE));
+    }
+    pumpGroundingWorkers();
+  }
+
+  // Stage 3: Cache + Smart Website Scrape/OCR + Free Reviews (Concurrency = 5)
   const CONCURRENCY = 5;
   let cursor = 0;
 
-  async function worker(): Promise<void> {
-    while (cursor < candidates.length) {
+  async function stage3Worker(): Promise<void> {
+    while (cursor < candidates.length && !signal?.aborted) {
       const idx = cursor++;
       const candidate = candidates[idx];
 
-      // 1. Check silent cache
+      // 1. Check silent SQLite cache
       if (!refresh) {
         const cachedEvidence = await cache.getVerification(
           candidate.placeId,
@@ -187,12 +362,13 @@ export async function verifyCandidateWave(params: {
         }
       }
 
-      // 2. Check direct restaurant website (HTML + text PDF + Bedrock OCR for scanned PDFs/images)
-      let evidence: DishEvidence | null = null;
+      let exactEvidence: DishEvidence | null = null;
+      let similarFallback: DishEvidence | null = null;
 
-      if (candidate.websiteUri) {
-        const menuBundle = await fetchRestaurantMenu(candidate.websiteUri);
-        if (menuBundle) {
+      // 2. Check direct restaurant website (skips JS-SPAs/social; parallel sub-links; OCR for scanned PDFs/images)
+      if (candidate.websiteUri && !signal?.aborted) {
+        const menuBundle = await fetchRestaurantMenu(candidate.websiteUri, signal);
+        if (menuBundle && !signal?.aborted) {
           // 2A. Exact dish match in extracted HTML / PDF text
           const exactHit = findVariantInText(
             menuBundle.extractedText,
@@ -207,37 +383,57 @@ export async function verifyCandidateWave(params: {
               expansion.modifiers,
             );
 
-            // Light LLM cleanup to pull exact title & price from surrounding line
-            const refined = await refineMenuSnippetWithLlm({
-              restaurantName: candidate.name,
-              canonicalDish: expansion.canonicalName,
-              modifiers: expansion.modifiers,
-              rawSnippet: exactHit.snippet,
-            });
-            if (refined.usedBedrock) counters.bedrockCalls += 1;
-            if (refined.result) {
-              matchedItemName = refined.result.matchedItemName || matchedItemName;
-              price = refined.result.price || price;
-              snippet = refined.result.snippet || snippet;
-              modifierMatch = modifierMatch || refined.result.modifierMatch;
+            // Only run LLM snippet cleanup if price is missing or excerpt is noisy/long
+            const needsCleanup =
+              price === null || snippet.length > 140 || expansion.modifiers.length > 0;
+            if (needsCleanup && !signal?.aborted) {
+              const refined = await refineMenuSnippetWithLlm({
+                restaurantName: candidate.name,
+                canonicalDish: expansion.canonicalName,
+                modifiers: expansion.modifiers,
+                rawSnippet: exactHit.snippet,
+                signal,
+              });
+              if (refined.usedBedrock) counters.bedrockCalls += 1;
+              if (refined.result) {
+                matchedItemName =
+                  refined.result.matchedItemName || matchedItemName;
+                price = refined.result.price || price;
+                snippet = refined.result.snippet || snippet;
+                modifierMatch = modifierMatch || refined.result.modifierMatch;
+              }
             }
 
-            evidence = {
-              tier: 'confirmed_menu',
+            // Guard against false-positive category mismatches (e.g. "Bánh Canh Cua — crab meat soup" for "Súp Cua")
+            const validatedTier = classifyGroundedDishMatch({
+              proposedTier: 'confirmed_menu',
               matchedItemName,
-              price,
               snippet,
-              sourceUrl: menuBundle.sourceUrl,
-              sourceLabel:
-                menuBundle.sourceType === 'pdf_menu'
-                  ? 'PDF Menu'
-                  : 'Official Menu',
-              sourceType: menuBundle.sourceType,
-              modifierMatch,
-              verifiedAt: Date.now(),
-              fromCache: false,
-            };
-          } else if (menuBundle.scannedMedia && isBedrockConfigured()) {
+              variants: expansion.variants,
+              relatedCousins: expansion.relatedCousins,
+            });
+            if (validatedTier === 'confirmed_menu') {
+              exactEvidence = {
+                tier: 'confirmed_menu',
+                matchedItemName,
+                price,
+                snippet,
+                sourceUrl: menuBundle.sourceUrl,
+                sourceLabel:
+                  menuBundle.sourceType === 'pdf_menu'
+                    ? 'PDF Menu'
+                    : 'Official Menu',
+                sourceType: menuBundle.sourceType,
+                modifierMatch,
+                verifiedAt: Date.now(),
+                fromCache: false,
+              };
+            }
+          } else if (
+            menuBundle.scannedMedia &&
+            isBedrockConfigured() &&
+            !signal?.aborted
+          ) {
             // 2B. Scanned PDF or menu photo -> AWS Bedrock Amazon Nova 2 Lite multimodal OCR
             counters.bedrockCalls += 1;
             const ocr = await extractDishFromMenuMedia({
@@ -248,9 +444,10 @@ export async function verifyCandidateWave(params: {
               relatedCousins: expansion.relatedCousins,
               bytes: menuBundle.scannedMedia.bytes,
               mediaKind: menuBundle.scannedMedia.mediaKind,
+              signal,
             });
             if (ocr?.found) {
-              evidence = {
+              const ocrEvidence: DishEvidence = {
                 tier: ocr.isSimilarCousin ? 'similar_dish' : 'confirmed_menu',
                 matchedItemName:
                   ocr.matchedItemName ?? expansion.canonicalName,
@@ -263,17 +460,26 @@ export async function verifyCandidateWave(params: {
                 verifiedAt: Date.now(),
                 fromCache: false,
               };
+              if (ocrEvidence.tier === 'confirmed_menu') {
+                exactEvidence = ocrEvidence;
+              } else {
+                similarFallback = ocrEvidence;
+              }
             }
           }
 
-          // 2C. Close cousin match in text if no exact match
-          if (!evidence && expansion.relatedCousins.length > 0) {
+          // 2C. Close cousin match in text if no exact match yet
+          if (
+            !exactEvidence &&
+            !similarFallback &&
+            expansion.relatedCousins.length > 0
+          ) {
             const cousinHit = findVariantInText(
               menuBundle.extractedText,
               expansion.relatedCousins,
             );
             if (cousinHit) {
-              evidence = {
+              similarFallback = {
                 tier: 'similar_dish',
                 matchedItemName: cousinHit.variant,
                 price: cousinHit.price,
@@ -290,167 +496,94 @@ export async function verifyCandidateWave(params: {
         }
       }
 
-      // 3. Scan Places API review snippets (free — already returned by Text Search)
-      if (!evidence && candidate.reviews.length > 0) {
+      if (signal?.aborted) break;
+
+      // 3. Always scan free Places API review snippets if no exact menu confirmation yet
+      // (even if 2B/2C found a similar_dish!)
+      if (!exactEvidence && candidate.reviews.length > 0) {
         const allReviews = candidate.reviews.map((r) => r.text).join('\n');
         const reviewHit = findVariantInText(allReviews, expansion.variants);
         if (reviewHit) {
-          evidence = {
-            tier: 'mentioned',
-            matchedItemName:
-              expansion.queryType === 'vibe'
-                ? reviewHit.variant
-                : expansion.canonicalName,
-            price: reviewHit.price,
+          const isMultiDish = Boolean(
+            expansion.selectedDishes && expansion.selectedDishes.length > 1,
+          );
+          const candidateItemName =
+            expansion.queryType === 'vibe' || isMultiDish
+              ? reviewHit.variant
+              : expansion.canonicalName;
+          const validatedReviewTier = classifyGroundedDishMatch({
+            proposedTier: 'mentioned',
+            matchedItemName: reviewHit.variant,
             snippet: reviewHit.snippet,
-            sourceUrl: candidate.googleMapsUri,
-            sourceLabel: 'Google Reviews',
-            sourceType: 'google_review',
-            modifierMatch: hasModifierInText(
-              reviewHit.snippet,
-              expansion.modifiers,
-            ),
-            verifiedAt: Date.now(),
-            fromCache: false,
-          };
+            variants: expansion.variants,
+            relatedCousins: expansion.relatedCousins,
+          });
+          if (validatedReviewTier === 'mentioned') {
+            exactEvidence = {
+              tier: 'mentioned',
+              matchedItemName: candidateItemName,
+              price: reviewHit.price,
+              snippet: reviewHit.snippet,
+              sourceUrl: candidate.googleMapsUri,
+              sourceLabel: 'Google Reviews',
+              sourceType: 'google_review',
+              modifierMatch: hasModifierInText(
+                reviewHit.snippet,
+                expansion.modifiers,
+              ),
+              verifiedAt: Date.now(),
+              fromCache: false,
+            };
+          }
         }
       }
 
-      if (evidence && evidence.tier !== 'similar_dish') {
+      if (exactEvidence) {
         await cache.setVerification(
           candidate.placeId,
           expansion.canonicalName,
-          evidence,
+          exactEvidence,
           expansion.modifiers,
         );
-        const verified = toVerifiedRestaurant(candidate, evidence);
+        const verified = toVerifiedRestaurant(candidate, exactEvidence);
         emitted.push(verified);
         onResult(verified);
         onProgress(1, `Verified ${candidate.name}`);
+      } else if (hasGroundingProvider) {
+        // Push immediately into streaming Stage 4 grounding queue (carrying any similarFallback)
+        enqueueForGrounding({ candidate, fallbackEvidence: similarFallback });
       } else {
-        // Queue for batched live web grounding (Bedrock Nova 2 Lite preferred, Gemini fallback)
-        if (isBedrockConfigured() || isGeminiConfigured()) {
-          needsGrounding.push(candidate);
-        } else {
-          const finalEvidence = evidence ?? makeCuisineOnlyEvidence(false);
-          await cache.setVerification(
-            candidate.placeId,
-            expansion.canonicalName,
-            finalEvidence,
-            expansion.modifiers,
-          );
-          const verified = toVerifiedRestaurant(candidate, finalEvidence);
-          emitted.push(verified);
-          onResult(verified);
-          onProgress(1, `Checked ${candidate.name}`);
-        }
+        const finalEvidence = similarFallback ?? makeCuisineOnlyEvidence(false);
+        await cache.setVerification(
+          candidate.placeId,
+          expansion.canonicalName,
+          finalEvidence,
+          expansion.modifiers,
+        );
+        const verified = toVerifiedRestaurant(candidate, finalEvidence);
+        emitted.push(verified);
+        onResult(verified);
+        onProgress(1, `Checked ${candidate.name}`);
       }
     }
   }
 
   await Promise.all(
     Array.from({ length: Math.min(CONCURRENCY, candidates.length) }, () =>
-      worker(),
+      stage3Worker(),
     ),
   );
 
-  // 4. Batched live Web Grounding fallback (5 restaurants per call, up to 3 batches in parallel)
-  // Prefers AWS Bedrock Nova 2 Lite (`nova_grounding`) on AWS credits; falls back to Gemini Search Grounding.
-  if (needsGrounding.length > 0 && (isBedrockConfigured() || isGeminiConfigured())) {
-    const BATCH_SIZE = 3;
-    const GROUNDING_CONCURRENCY = 4;
-    const batches: CandidatePlace[][] = [];
-    for (let i = 0; i < needsGrounding.length; i += BATCH_SIZE) {
-      batches.push(needsGrounding.slice(i, i + BATCH_SIZE));
-    }
+  // Flush any remaining partial grounding batch and wait for active grounding workers
+  stage3Done = true;
+  if (!signal?.aborted && pendingItems.length > 0) {
+    readyBatches.push(pendingItems.splice(0, pendingItems.length));
+    pumpGroundingWorkers();
+  }
+  maybeFinishGrounding();
 
-    let bedrockGroundingHealthy = isBedrockConfigured();
-    let batchCursor = 0;
-
-    async function groundingWorker(): Promise<void> {
-      while (batchCursor < batches.length) {
-        const slice = batches[batchCursor++];
-        const batchInput = {
-          candidates: slice.map((c) => ({
-            placeId: c.placeId,
-            name: c.name,
-            city: c.city,
-            address: c.address,
-          })),
-          canonicalDish: expansion.canonicalName,
-          variants: expansion.variants,
-          modifiers: expansion.modifiers,
-          relatedCousins: expansion.relatedCousins,
-        };
-
-        let groundedMap = new Map<
-          string,
-          {
-            placeId: string;
-            tier: 'confirmed_menu' | 'mentioned' | 'similar_dish' | 'cuisine_only';
-            matchedItemName: string | null;
-            price: string | null;
-            snippet: string | null;
-            sourceUrl: string | null;
-            sourceLabel: string | null;
-            sourceType: DishEvidence['sourceType'];
-            modifierMatch: boolean;
-          }
-        >();
-
-        if (bedrockGroundingHealthy) {
-          counters.bedrockCalls += 1;
-          const bedrockRes = await verifyBatchWithBedrockGrounding(batchInput);
-          if (bedrockRes.succeeded) {
-            groundedMap = bedrockRes.matches;
-          } else {
-            bedrockGroundingHealthy = false;
-          }
-        }
-
-        if (!bedrockGroundingHealthy && isGeminiConfigured()) {
-          counters.geminiGroundingCalls += 1;
-          groundedMap = await verifyBatchWithGeminiGrounding(batchInput);
-        }
-
-        for (const candidate of slice) {
-          const hit = groundedMap.get(candidate.placeId);
-          const evidence: DishEvidence =
-            hit && hit.tier !== 'cuisine_only'
-              ? {
-                  tier: hit.tier,
-                  matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
-                  price: hit.price,
-                  snippet: hit.snippet,
-                  sourceUrl: hit.sourceUrl ?? candidate.googleMapsUri,
-                  sourceLabel: hit.sourceLabel ?? 'Web Menu / Reviews',
-                  sourceType: hit.sourceType,
-                  modifierMatch: hit.modifierMatch,
-                  verifiedAt: Date.now(),
-                  fromCache: false,
-                }
-              : makeCuisineOnlyEvidence(false);
-
-          await cache.setVerification(
-            candidate.placeId,
-            expansion.canonicalName,
-            evidence,
-            expansion.modifiers,
-          );
-          const verified = toVerifiedRestaurant(candidate, evidence);
-          emitted.push(verified);
-          onResult(verified);
-          onProgress(1, `Checked web menus & reviews for ${candidate.name}`);
-        }
-      }
-    }
-
-    await Promise.all(
-      Array.from(
-        { length: Math.min(GROUNDING_CONCURRENCY, batches.length) },
-        () => groundingWorker(),
-      ),
-    );
+  if (!signal?.aborted) {
+    await allGroundingDone;
   }
 
   return emitted;

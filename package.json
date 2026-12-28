@@ -12,6 +12,7 @@
     "start": "node server/dist/server/src/index.js",
     "build": "npm run build --workspace=server && npm run build --workspace=client",
     "test": "npm run test --workspace=server",
+    "eval": "npm run eval --workspace=server",
     "typecheck": "npm run typecheck --workspace=server && npm run typecheck --workspace=client"
   },
   "devDependencies": {

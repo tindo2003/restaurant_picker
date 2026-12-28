@@ -1,7 +1,17 @@
 import { GoogleGenAI } from '@google/genai';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
-import { extractJsonFromText } from '../utils/text.js';
+import {
+  classifyGroundedDishMatch,
+  extractJsonFromText,
+  findMatchingCitation,
+  type CitationCandidate,
+} from '../utils/text.js';
+import type {
+  GroundedBatchResult,
+  GroundedCandidateInput,
+  GroundedVerificationMatch,
+} from './bedrock.js';
 
 let geminiClient: GoogleGenAI | null = null;
 
@@ -42,25 +52,6 @@ export async function invokeGeminiTextJson<T>(
   }
 }
 
-export interface GroundedCandidateInput {
-  placeId: string;
-  name: string;
-  city: string;
-  address: string;
-}
-
-export interface GroundedVerificationMatch {
-  placeId: string;
-  tier: 'confirmed_menu' | 'mentioned' | 'similar_dish' | 'cuisine_only';
-  matchedItemName: string | null;
-  price: string | null;
-  snippet: string | null;
-  sourceUrl: string | null;
-  sourceLabel: string | null;
-  sourceType: VerificationSourceType;
-  modifierMatch: boolean;
-}
-
 interface RawGroundingResponse {
   results: Array<{
     placeId: string;
@@ -76,9 +67,9 @@ interface RawGroundingResponse {
 }
 
 /**
- * Batched Google Search Grounding verification via Gemini API.
- * Checks Yelp menus, DoorDash/UberEats/Fantuan listings, reviews, and Bay Area Reddit threads
- * for up to 5-6 restaurants per call to keep grounding quota minimal.
+ * Live Google Search Grounding verification via Gemini API (optional fallback).
+ * Mirrors Bedrock's deterministic anti-hallucination filter, strict grounded-URL
+ * whitelisting, stop-word-filtered citation matching, and respondedPlaceIds tracking.
  */
 export async function verifyBatchWithGeminiGrounding(params: {
   candidates: GroundedCandidateInput[];
@@ -86,10 +77,14 @@ export async function verifyBatchWithGeminiGrounding(params: {
   variants: string[];
   modifiers: string[];
   relatedCousins: string[];
-}): Promise<Map<string, GroundedVerificationMatch>> {
-  const output = new Map<string, GroundedVerificationMatch>();
+  signal?: AbortSignal;
+}): Promise<GroundedBatchResult> {
+  const matches = new Map<string, GroundedVerificationMatch>();
+  const respondedPlaceIds = new Set<string>();
   const client = getClient();
-  if (!client || params.candidates.length === 0) return output;
+  if (!client || params.candidates.length === 0 || params.signal?.aborted) {
+    return { matches, respondedPlaceIds, succeeded: false };
+  }
 
   const listText = params.candidates
     .map(
@@ -99,7 +94,7 @@ export async function verifyBatchWithGeminiGrounding(params: {
     .join('\n');
 
   const prompt = [
-    `You are verifying which specific Bay Area restaurants actually serve "${params.canonicalDish}".`,
+    `You are verifying whether ${params.candidates.length === 1 ? 'this Bay Area restaurant serves' : 'these Bay Area restaurants serve'} "${params.canonicalDish}".`,
     `Accepted exact dish names/translations: ${params.variants.join(', ')}.`,
     params.modifiers.length > 0
       ? `User modifiers to check if mentioned: ${params.modifiers.join(', ')}.`
@@ -108,16 +103,17 @@ export async function verifyBatchWithGeminiGrounding(params: {
       ? `Close cousins from other traditions (classify ONLY as "similar_dish", never "confirmed_menu"): ${params.relatedCousins.join(', ')}.`
       : '',
     '',
-    'Search menus (official sites, Toast, Square, Yelp menu, DoorDash, Uber Eats, Fantuan) AND customer mentions (Yelp reviews, Google reviews, r/bayarea, r/SanJose, r/FoodSanFrancisco, food blogs) for each restaurant below:',
+    'Search menus (official sites, Toast, Square, Yelp menu, DoorDash, Uber Eats, Fantuan) AND customer mentions (Yelp reviews, Google reviews, r/bayarea, r/SanJose, r/FoodSanFrancisco, food blogs):',
     listText,
     '',
     'Return ONLY a JSON object with shape:',
     '{"results":[{"placeId":"...","tier":"confirmed_menu"|"mentioned"|"similar_dish"|"cuisine_only","matchedItemName":string|null,"price":string|null,"snippet":string|null,"sourceUrl":string|null,"sourceLabel":string|null,"sourceType":"official_menu"|"delivery_menu"|"web_review"|"reddit"|"none","modifierMatch":boolean}]}',
     '',
     'Strict anti-hallucination rules:',
-    '- Use "confirmed_menu" ONLY if you found an actual menu listing for the dish (include exact menu item name & price if shown).',
-    '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving the dish.',
-    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than the exact dish.',
+    '- Include one entry in "results" for every listed placeId.',
+    '- Use "confirmed_menu" ONLY if you found an actual menu listing for an accepted exact dish (include exact menu item name & price if shown).',
+    '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving an accepted exact dish.',
+    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
   ]
@@ -134,65 +130,98 @@ export async function verifyBatchWithGeminiGrounding(params: {
       },
     });
 
-    // Extract verified grounding URLs returned by Google Search tool
+    if (params.signal?.aborted) {
+      return { matches, respondedPlaceIds, succeeded: false };
+    }
+
     const groundingChunks =
       response.candidates?.[0]?.groundingMetadata?.groundingChunks ?? [];
-    const groundedUrls = groundingChunks
+    const groundedCitations: CitationCandidate[] = groundingChunks
       .map((chunk) => ({
-        uri: chunk.web?.uri ?? null,
+        url: chunk.web?.uri?.trim() ?? '',
         title: chunk.web?.title ?? null,
       }))
-      .filter((u): u is { uri: string; title: string | null } => Boolean(u.uri));
+      .filter((u) => u.url.length > 0);
+    const verifiedUrlSet = new Set(groundedCitations.map((c) => c.url));
 
     const parsed = extractJsonFromText<RawGroundingResponse>(
       response.text ?? '',
     );
 
     if (!parsed?.results || !Array.isArray(parsed.results)) {
-      return output;
+      return { matches, respondedPlaceIds, succeeded: false };
     }
 
     for (const item of parsed.results) {
       if (!item.placeId) continue;
+      respondedPlaceIds.add(item.placeId);
 
-      let sourceUrl = item.sourceUrl;
+      const tier = classifyGroundedDishMatch({
+        proposedTier: item.tier ?? 'cuisine_only',
+        matchedItemName: item.matchedItemName ?? null,
+        snippet: item.snippet ?? null,
+        variants: params.variants,
+        relatedCousins: params.relatedCousins,
+      });
+
+      if (tier === 'cuisine_only') {
+        matches.set(item.placeId, {
+          placeId: item.placeId,
+          tier: 'cuisine_only',
+          matchedItemName: null,
+          price: null,
+          snippet: null,
+          sourceUrl: null,
+          sourceLabel: null,
+          sourceType: 'none',
+          modifierMatch: false,
+        });
+        continue;
+      }
+
+      // Strictly whitelist URLs against groundingMetadata chunks
+      let sourceUrl: string | null =
+        item.sourceUrl && verifiedUrlSet.has(item.sourceUrl)
+          ? item.sourceUrl
+          : null;
       let sourceLabel = item.sourceLabel;
 
-      // Prefer a real URL from grounding metadata if the model omitted one
-      if (!sourceUrl && groundedUrls.length > 0 && item.tier !== 'cuisine_only') {
-        const nameLower =
-          params.candidates
-            .find((c) => c.placeId === item.placeId)
-            ?.name.toLowerCase() ?? '';
-        const matchingChunk = groundedUrls.find(
-          (g) =>
-            (g.title && g.title.toLowerCase().includes(nameLower.split(' ')[0])) ||
-            g.uri.toLowerCase().includes(nameLower.split(' ')[0]),
+      if (!sourceUrl && groundedCitations.length > 0) {
+        const candidateName =
+          params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
+        const matchingChunk = findMatchingCitation(
+          candidateName,
+          groundedCitations,
         );
         if (matchingChunk) {
-          sourceUrl = matchingChunk.uri;
+          sourceUrl = matchingChunk.url;
           sourceLabel = sourceLabel ?? matchingChunk.title ?? 'Web source';
         }
       }
 
-      output.set(item.placeId, {
+      matches.set(item.placeId, {
         placeId: item.placeId,
-        tier: item.tier ?? 'cuisine_only',
+        tier,
         matchedItemName: item.matchedItemName ?? null,
         price: item.price ?? null,
         snippet: item.snippet ?? null,
-        sourceUrl: sourceUrl ?? null,
-        sourceLabel: sourceLabel ?? null,
+        sourceUrl,
+        sourceLabel: sourceUrl
+          ? sourceLabel ?? 'Web Menu / Reviews'
+          : 'Web Verification',
         sourceType: item.sourceType ?? 'none',
         modifierMatch: Boolean(item.modifierMatch),
       });
     }
-  } catch (error) {
-    console.warn(
-      '[gemini] Search grounding batch failed:',
-      (error as Error).message,
-    );
-  }
 
-  return output;
+    return { matches, respondedPlaceIds, succeeded: true };
+  } catch (error) {
+    if (!params.signal?.aborted) {
+      console.warn(
+        '[gemini] Search grounding batch failed:',
+        (error as Error).message,
+      );
+    }
+    return { matches, respondedPlaceIds, succeeded: false };
+  }
 }

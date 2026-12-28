@@ -639,24 +639,32 @@ export function getMockRestaurantsForQuery(params: {
       continue;
     }
 
-    // Vibe query: match any dish on the restaurant's mock menu matching the vibe's variants/suggestedDishes
-    if (expansion.queryType === 'vibe') {
-      const vibeTokens = new Set(
-        [...expansion.variants, ...(expansion.suggestedDishes ?? [])].map((v) =>
-          normalizeText(v),
-        ),
+    // Vibe or multi-dish query: match any dish on the restaurant's mock menu matching selectedDishes/variants
+    if (
+      expansion.queryType === 'vibe' ||
+      (expansion.selectedDishes && expansion.selectedDishes.length > 1)
+    ) {
+      const targetTokens = new Set(
+        [
+          ...expansion.variants,
+          ...(expansion.suggestedDishes ?? []),
+          ...(expansion.selectedDishes ?? []),
+        ].map((v) => normalizeText(v)),
       );
 
       let matchedEntry: Omit<DishEvidence, 'verifiedAt' | 'fromCache'> | null =
         null;
       for (const [mockDishKey, evidence] of Object.entries(place.dishes)) {
-        if (evidence.tier === 'similar_dish' || evidence.tier === 'cuisine_only') {
+        if (
+          evidence.tier === 'similar_dish' ||
+          evidence.tier === 'cuisine_only'
+        ) {
           continue;
         }
         const normItem = normalizeText(evidence.matchedItemName ?? '');
         const normSnippet = normalizeText(evidence.snippet ?? '');
-        const matchesKey = vibeTokens.has(mockDishKey);
-        const matchesText = Array.from(vibeTokens).some(
+        const matchesKey = targetTokens.has(mockDishKey);
+        const matchesText = Array.from(targetTokens).some(
           (tok) =>
             tok.length >= 4 &&
             (normItem.includes(tok) || normSnippet.includes(tok)),

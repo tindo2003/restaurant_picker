@@ -6,7 +6,7 @@ import type {
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { buildAutoWidenSteps } from '../utils/geo.js';
-import { expandDishQuery } from './dishExpander.js';
+import { expandDishQuery, expandMultipleDishes } from './dishExpander.js';
 import { getMockRestaurantsForQuery } from './mockData.js';
 import {
   discoverCandidatesFromPlaces,
@@ -16,6 +16,8 @@ import { verifyCandidateWave } from './verifier.js';
 
 export interface SearchEngineRequest {
   query: string;
+  dishes?: string[];
+  literal?: boolean;
   lat: number;
   lng: number;
   radiusMiles: number;
@@ -31,16 +33,18 @@ function sleep(ms: number): Promise<void> {
 }
 
 /**
- * Streams dish-verified Bay Area restaurants via SSE.
- * Automatically widens step-by-step up to `config.autoWidenMaxMiles` (15 mi)
- * if fewer than 3 verified matches are found inside the requested radius.
+ * Streams dish-verified Bay Area restaurants via SSE with end-to-end AbortSignal
+ * cancellation, multi-dish selection support, candidate-pool caching for stable loadMore,
+ * and automatic radius widening up to `config.autoWidenMaxMiles` (15 mi).
  */
 export async function runDishSearchStream(
   req: SearchEngineRequest,
   cache: DishCacheStore,
   emit: (event: SearchSSEEvent) => void,
   isAborted: () => boolean,
+  signal?: AbortSignal,
 ): Promise<void> {
+  const aborted = () => isAborted() || Boolean(signal?.aborted);
   const requestedRadius = Math.max(1, Math.min(25, Math.round(req.radiusMiles)));
   const waveSize = config.maxCandidatesPerWave;
   const mockMode = req.forceMock ?? config.useMockData;
@@ -60,19 +64,31 @@ export async function runDishSearchStream(
     geminiGroundingCalls: 0,
   };
 
-  // Stage 1: Dish Query Expansion
-  const { expansion, usedBedrock } = await expandDishQuery(req.query, cache, {
-    skipLlm: mockMode,
-  });
+  // Stage 1: Dish / Multi-Dish Query Expansion (honors refresh=true cache bypass)
+  const expandResult =
+    req.dishes && req.dishes.length > 0
+      ? await expandMultipleDishes(req.query, req.dishes, cache, {
+          skipLlm: mockMode,
+          skipCache: req.refresh,
+          signal,
+        })
+      : await expandDishQuery(req.query, cache, {
+          skipLlm: mockMode,
+          skipCache: req.refresh,
+          forceLiteral: req.literal,
+          signal,
+        });
+
+  const { expansion, usedBedrock } = expandResult;
   if (usedBedrock) stats.bedrockCalls += 1;
+
+  if (aborted()) return;
 
   emit({
     type: 'expansion',
     expansion,
     mockMode,
   });
-
-  if (isAborted()) return;
 
   // Auto-widen only applies on initial search (offset === 0)
   const radiusSteps =
@@ -85,6 +101,7 @@ export async function runDishSearchStream(
   let totalCandidatesAtEffectiveRadius = 0;
 
   const tallyAndEmit = (r: VerifiedRestaurant) => {
+    if (aborted()) return;
     if (r.evidence.tier === 'confirmed_menu') stats.confirmedCount += 1;
     else if (r.evidence.tier === 'mentioned') stats.mentionedCount += 1;
     else if (r.evidence.tier === 'similar_dish') stats.similarCount += 1;
@@ -93,7 +110,7 @@ export async function runDishSearchStream(
   };
 
   for (let stepIdx = 0; stepIdx < radiusSteps.length; stepIdx++) {
-    if (isAborted()) return;
+    if (aborted()) return;
 
     const currentRadius = radiusSteps[stepIdx];
     if (stepIdx > 0) {
@@ -129,12 +146,15 @@ export async function runDishSearchStream(
       const slice =
         req.offset > 0
           ? mockAll.slice(req.offset, req.offset + waveSize)
-          : mockAll.filter((r) => !seenPlaceIds.has(r.placeId)).slice(0, waveSize);
+          : mockAll
+              .filter((r) => !seenPlaceIds.has(r.placeId))
+              .slice(0, waveSize);
+
+      const stepTotal = req.offset > 0 ? slice.length : Math.min(totalCandidatesAtEffectiveRadius, waveSize);
 
       for (const item of slice) {
-        if (isAborted()) return;
+        if (aborted()) return;
         seenPlaceIds.add(item.placeId);
-        // Subtle pacing so the user sees live streaming progress in demo mode
         await sleep(85);
         stats.checkedCount += 1;
         tallyAndEmit(item);
@@ -142,7 +162,7 @@ export async function runDishSearchStream(
           type: 'status',
           message: `Checked ${item.name} (${item.distanceMiles} mi)`,
           checked: stats.checkedCount,
-          total: Math.min(totalCandidatesAtEffectiveRadius, req.offset + waveSize),
+          total: Math.max(stepTotal, stats.checkedCount),
           currentRadiusMiles: currentRadius,
         });
       }
@@ -153,7 +173,12 @@ export async function runDishSearchStream(
         lng: req.lng,
         radiusMiles: currentRadius,
         cache,
+        // On loadMore (offset > 0), reuse the 15-min candidate pool for deterministic pagination
+        refresh: req.refresh && req.offset === 0,
+        signal,
       });
+      if (aborted()) return;
+
       stats.placesApiCalls += discovered.placesApiCalls;
       totalCandidatesAtEffectiveRadius = discovered.candidates.length;
 
@@ -176,10 +201,11 @@ export async function runDishSearchStream(
         geminiGroundingCalls: stats.geminiGroundingCalls,
       };
 
-      const targetTotal = Math.min(
-        totalCandidatesAtEffectiveRadius,
-        req.offset + seenPlaceIds.size,
-      );
+      // Accurate progress total for both initial wave and loadMore (offset > 0)
+      const targetTotal =
+        req.offset > 0
+          ? batch.length
+          : Math.min(totalCandidatesAtEffectiveRadius, seenPlaceIds.size);
 
       await verifyCandidateWave({
         candidates: batch,
@@ -187,12 +213,13 @@ export async function runDishSearchStream(
         cache,
         refresh: req.refresh,
         counters,
+        signal,
         onResult: (restaurant) => {
-          if (!isAborted()) tallyAndEmit(restaurant);
+          if (!aborted()) tallyAndEmit(restaurant);
         },
         onProgress: (delta, message) => {
           stats.checkedCount += delta;
-          if (!isAborted()) {
+          if (!aborted()) {
             emit({
               type: 'status',
               message,
@@ -209,6 +236,8 @@ export async function runDishSearchStream(
       stats.geminiGroundingCalls = counters.geminiGroundingCalls;
     }
 
+    if (aborted()) return;
+
     const verifiedCount = stats.confirmedCount + stats.mentionedCount;
     if (
       verifiedCount >= MIN_VERIFIED_BEFORE_WIDEN ||
@@ -217,6 +246,8 @@ export async function runDishSearchStream(
       break;
     }
   }
+
+  if (aborted()) return;
 
   stats.totalCandidatesInRadius = totalCandidatesAtEffectiveRadius;
   const totalProcessed = req.offset + seenPlaceIds.size;

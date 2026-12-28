@@ -45,7 +45,16 @@ export function App() {
     sortBy: 'best',
   });
 
-  const { state, search, refreshLive, loadMore } = useDishSearch();
+  const {
+    state,
+    search,
+    toggleVibeDish,
+    confirmVibeSelection,
+    searchVibeAsLiteral,
+    refreshVibeIdeas,
+    refreshLive,
+    loadMore,
+  } = useDishSearch();
 
   useEffect(() => {
     fetch('/api/presets')
@@ -243,8 +252,8 @@ export function App() {
         onSubmit={(overrideQ) => {
           void executeSearch(overrideQ);
         }}
-        loading={state.loading}
-        mockMode={state.hasSearched ? state.mockMode : serverMockMode}
+        loading={state.expanding || state.loading}
+        mockMode={state.hasSearched || Boolean(state.vibePicker) ? state.mockMode : serverMockMode}
         expansion={state.expansion}
         hasSearched={state.hasSearched}
       />
@@ -282,20 +291,22 @@ export function App() {
         <section className="clippings-side" aria-label="Verified dish matches">
           <ProgressBanner
             expansion={state.expansion}
+            vibePicker={state.vibePicker}
             widenNotice={state.widenNotice}
+            expanding={state.expanding}
             loading={state.loading}
             loadingMore={state.loadingMore}
             statusMessage={state.statusMessage}
             checked={state.checked}
             total={state.total}
             error={geoError || state.error}
-            onSelectSuggestedDish={(dish) => {
-              setQuery(dish);
-              void executeSearch(dish);
-            }}
+            onToggleVibeDish={toggleVibeDish}
+            onConfirmVibeSelection={confirmVibeSelection}
+            onSearchVibeAsLiteral={searchVibeAsLiteral}
+            onRefreshVibeIdeas={refreshVibeIdeas}
           />
 
-          {state.hasSearched && (
+          {state.hasSearched && !state.vibePicker && (
             <FilterBar
               filters={filters}
               onChange={setFilters}
@@ -307,22 +318,24 @@ export function App() {
             />
           )}
 
-          <ResultList
-            verified={verified}
-            similar={similar}
-            unverified={unverified}
-            expansion={state.expansion}
-            selectedPlaceId={selectedPlaceId}
-            onSelectPlace={handleSelectPlace}
-            showUnverified={showUnverified}
-            onToggleUnverified={() => setShowUnverified((v) => !v)}
-            hasMore={state.hasMore}
-            remainingUnchecked={state.stats?.remainingUnchecked ?? 0}
-            loading={state.loading}
-            loadingMore={state.loadingMore}
-            hasSearched={state.hasSearched}
-            onLoadMore={loadMore}
-          />
+          {!state.vibePicker && (
+            <ResultList
+              verified={verified}
+              similar={similar}
+              unverified={unverified}
+              expansion={state.expansion}
+              selectedPlaceId={selectedPlaceId}
+              onSelectPlace={handleSelectPlace}
+              showUnverified={showUnverified}
+              onToggleUnverified={() => setShowUnverified((v) => !v)}
+              hasMore={state.hasMore}
+              remainingUnchecked={state.stats?.remainingUnchecked ?? 0}
+              loading={state.loading}
+              loadingMore={state.loadingMore}
+              hasSearched={state.hasSearched}
+              onLoadMore={loadMore}
+            />
+          )}
         </section>
       </main>
     </div>
