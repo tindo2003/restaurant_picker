@@ -1,6 +1,7 @@
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import type { BudgetTracker } from '../utils/budget.js';
+import { isSantaClaraCountyZip } from '../seed/filters.js';
 import { normalizeText, sha256, tokenSimilarity } from '../utils/text.js';
 import { DomainRateLimiter, RobotsCache, safeFetchBuffer } from './robots.js';
 import { detectMediaKind, saveBinaryToCache } from './staticFetcher.js';
@@ -147,7 +148,8 @@ function isMatchingKnowledgeGraph(
     return false;
   }
 
-  // If KG address has a 5-digit ZIP and restaurant has a ZIP, reject completely different cities
+  // If KG address has a 5-digit ZIP and restaurant has a ZIP, reject out-of-county mismatches
+  // while allowing adjacent Santa Clara County border ZIPs (e.g. San Jose 95129 vs Cupertino 95014).
   if (kgAddress && restaurant.city) {
     const kgNormAddr = normalizeText(kgAddress);
     const cityNorm = normalizeText(restaurant.city);
@@ -156,7 +158,12 @@ function isMatchingKnowledgeGraph(
       zipMatch && restaurant.postal_code && zipMatch[1] === restaurant.postal_code.slice(0, 5),
     );
     const sameCity = cityNorm.length >= 3 && kgNormAddr.includes(cityNorm);
-    if (zipMatch && !sameZip && !sameCity) {
+    const bothInScc = Boolean(
+      zipMatch &&
+        isSantaClaraCountyZip(zipMatch[1]) &&
+        (!restaurant.postal_code || isSantaClaraCountyZip(restaurant.postal_code.slice(0, 5))),
+    );
+    if (zipMatch && !sameZip && !sameCity && !bothInScc) {
       return false;
     }
   }
