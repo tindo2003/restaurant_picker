@@ -42,7 +42,7 @@ app.get('/api/health', (_req, res) => {
 app.use('/api', geocodeRouter);
 app.use('/api', searchRouter);
 
-// Serve built React SPA on Cloud Run (or when client/dist exists)
+// Serve built React SPA when client/dist exists (production / EC2)
 if (fs.existsSync(config.clientDistDir)) {
   app.use(express.static(config.clientDistDir));
   app.get('*', (req, res, next) => {
@@ -54,9 +54,8 @@ if (fs.existsSync(config.clientDistDir)) {
   });
 }
 
-const host = config.isCloudRun ? '0.0.0.0' : '127.0.0.1';
-app.listen(config.port, host, () => {
+app.listen(config.port, config.host, () => {
   console.log(
-    `[dish-finder] Server listening on http://localhost:${config.port} | mode=${config.useMockData ? 'MOCK' : 'LIVE'} | cache=${cache.backend}`,
+    `[dish-finder] Server listening on http://${config.host}:${config.port} | mode=${config.useMockData ? 'MOCK' : 'LIVE'} | cache=${cache.backend}`,
   );
 });

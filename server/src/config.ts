@@ -1,4 +1,3 @@
-import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -28,26 +27,6 @@ function parseIntClamped(
   return Math.max(min, Math.min(max, parsed));
 }
 
-interface FirebaseAppletConfig {
-  projectId?: string;
-  firestoreDatabaseId?: string;
-}
-
-function loadFirebaseConfig(): FirebaseAppletConfig {
-  const cfgPath = path.join(repoRoot, 'firebase-applet-config.json');
-  try {
-    if (fs.existsSync(cfgPath)) {
-      return JSON.parse(fs.readFileSync(cfgPath, 'utf8')) as FirebaseAppletConfig;
-    }
-  } catch {
-    // ignore malformed config
-  }
-  return {};
-}
-
-const firebaseCfg = loadFirebaseConfig();
-const isCloudRun = Boolean(process.env.K_SERVICE);
-
 const googlePlacesApiKey = (
   process.env.GOOGLE_MAPS_API_KEY ||
   process.env.GOOGLE_PLACES_RAW_KEY ||
@@ -58,6 +37,7 @@ const geminiApiKey = (process.env.GEMINI_API_KEY ?? '').trim();
 const awsAccessKeyId = (process.env.AWS_ACCESS_KEY_ID ?? '').trim();
 const awsSecretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY ?? '').trim();
 const awsProfile = (process.env.AWS_PROFILE ?? '').trim();
+const useAwsIamRole = parseBool(process.env.USE_AWS_IAM_ROLE, false);
 
 // Default to mock mode if USE_MOCK_DATA is true OR if no Places key is configured yet
 const explicitMock = process.env.USE_MOCK_DATA;
@@ -68,8 +48,8 @@ const useMockData =
 
 export const config = {
   repoRoot,
-  isCloudRun,
-  port: parseIntClamped(process.env.PORT, isCloudRun ? 8080 : 3001, 1024, 65535),
+  host: (process.env.HOST ?? '127.0.0.1').trim() || '127.0.0.1',
+  port: parseIntClamped(process.env.PORT, 3001, 1024, 65535),
   useMockData,
   googlePlacesApiKey,
   geminiApiKey,
@@ -82,18 +62,9 @@ export const config = {
     process.env.BEDROCK_MODEL_ID ?? 'us.amazon.nova-2-lite-v1:0'
   ).trim(),
   hasAwsCredentials:
+    useAwsIamRole ||
     (awsAccessKeyId.length > 0 && awsSecretAccessKey.length > 0) ||
     awsProfile.length > 0,
-  firebaseProjectId: (
-    process.env.GOOGLE_CLOUD_PROJECT ||
-    firebaseCfg.projectId ||
-    ''
-  ).trim(),
-  firestoreDatabaseId: (
-    process.env.FIRESTORE_DATABASE_ID ||
-    firebaseCfg.firestoreDatabaseId ||
-    ''
-  ).trim(),
   maxCandidatesPerWave: parseIntClamped(
     process.env.MAX_CANDIDATES_PER_WAVE,
     18,
