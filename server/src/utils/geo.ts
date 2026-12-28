@@ -69,7 +69,7 @@ export function buildAutoWidenSteps(
     return [clampedStart];
   }
 
-  const ladder = [3, 5, 8, 12, maxAutoWidenMiles];
+  const ladder = [5, 10, maxAutoWidenMiles];
   const steps = [clampedStart];
   for (const step of ladder) {
     if (step > steps[steps.length - 1] && step <= maxAutoWidenMiles) {

@@ -115,19 +115,47 @@ function resolveUrl(base: string, candidate: string): string | null {
   }
 }
 
-function detectImageKind(
+function detectImageKindFromBytes(
+  buffer: Buffer,
   contentType: string,
   url: string,
 ): 'png' | 'jpeg' | 'webp' | null {
-  if (contentType.includes('image/png') || /\.png($|\?)/i.test(url)) return 'png';
-  if (
-    contentType.includes('image/jpeg') ||
-    contentType.includes('image/jpg') ||
-    /\.jpe?g($|\?)/i.test(url)
-  ) {
-    return 'jpeg';
+  // Sniff actual file magic bytes first (CDNs frequently serve WebP at .png/.jpg URLs)
+  if (buffer.length >= 12) {
+    // WEBP: "RIFF" .... "WEBP"
+    if (
+      buffer[0] === 0x52 &&
+      buffer[1] === 0x49 &&
+      buffer[2] === 0x46 &&
+      buffer[3] === 0x46 &&
+      buffer[8] === 0x57 &&
+      buffer[9] === 0x45 &&
+      buffer[10] === 0x42 &&
+      buffer[11] === 0x50
+    ) {
+      return 'webp';
+    }
+    // PNG: 89 50 4E 47 0D 0A 1A 0A
+    if (
+      buffer[0] === 0x89 &&
+      buffer[1] === 0x50 &&
+      buffer[2] === 0x4e &&
+      buffer[3] === 0x47
+    ) {
+      return 'png';
+    }
+    // JPEG: FF D8 FF
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+      return 'jpeg';
+    }
   }
-  if (contentType.includes('image/webp') || /\.webp($|\?)/i.test(url)) return 'webp';
+
+  if (contentType.includes('image/webp')) return 'webp';
+  if (contentType.includes('image/png')) return 'png';
+  if (contentType.includes('image/jpeg') || contentType.includes('image/jpg')) return 'jpeg';
+  if (/\.webp($|\?)/i.test(url)) return 'webp';
+  if (/\.png($|\?)/i.test(url)) return 'png';
+  if (/\.jpe?g($|\?)/i.test(url)) return 'jpeg';
   return null;
 }
 
@@ -250,7 +278,7 @@ async function tryFetchMenuImage(
   if (!resolved) return null;
   const res = await fetchWithTimeout(resolved, MAX_MEDIA_BYTES);
   if (!res) return null;
-  const kind = detectImageKind(res.contentType, res.finalUrl);
+  const kind = detectImageKindFromBytes(res.buffer, res.contentType, res.finalUrl);
   if (!kind) return null;
   // Ignore tiny icons/logos (< 25 KB)
   if (res.buffer.byteLength < 25_000) return null;

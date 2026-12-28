@@ -296,7 +296,10 @@ export async function verifyCandidateWave(params: {
         if (reviewHit) {
           evidence = {
             tier: 'mentioned',
-            matchedItemName: expansion.canonicalName,
+            matchedItemName:
+              expansion.queryType === 'vibe'
+                ? reviewHit.variant
+                : expansion.canonicalName,
             price: reviewHit.price,
             snippet: reviewHit.snippet,
             sourceUrl: candidate.googleMapsUri,

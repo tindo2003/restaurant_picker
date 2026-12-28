@@ -21,6 +21,7 @@ export interface SearchEngineRequest {
   radiusMiles: number;
   refresh: boolean;
   offset: number;
+  forceMock?: boolean;
 }
 
 const MIN_VERIFIED_BEFORE_WIDEN = 3;
@@ -42,7 +43,7 @@ export async function runDishSearchStream(
 ): Promise<void> {
   const requestedRadius = Math.max(1, Math.min(25, Math.round(req.radiusMiles)));
   const waveSize = config.maxCandidatesPerWave;
-  const mockMode = config.useMockData;
+  const mockMode = req.forceMock ?? config.useMockData;
 
   const stats: SearchStats = {
     totalCandidatesInRadius: 0,

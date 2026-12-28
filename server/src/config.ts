@@ -27,7 +27,11 @@ function parseIntClamped(
   return Math.max(min, Math.min(max, parsed));
 }
 
-const googlePlacesApiKey = (process.env.GOOGLE_PLACES_API_KEY ?? '').trim();
+const googlePlacesApiKey = (
+  process.env.GOOGLE_PLACES_RAW_KEY ||
+  process.env.GOOGLE_PLACES_API_KEY ||
+  ''
+).trim();
 const geminiApiKey = (process.env.GEMINI_API_KEY ?? '').trim();
 const awsAccessKeyId = (process.env.AWS_ACCESS_KEY_ID ?? '').trim();
 const awsSecretAccessKey = (process.env.AWS_SECRET_ACCESS_KEY ?? '').trim();
