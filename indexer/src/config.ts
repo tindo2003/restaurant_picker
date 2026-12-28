@@ -1,0 +1,101 @@
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import dotenv from 'dotenv';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+export const PROJECT_ROOT = path.resolve(__dirname, '..');
+
+dotenv.config({ path: path.join(PROJECT_ROOT, '.env') });
+
+function envNumber(name: string, fallback: number, min = 0): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= min ? parsed : fallback;
+}
+
+function detectChromiumPath(): string | undefined {
+  if (process.env.CHROMIUM_EXECUTABLE_PATH) {
+    return process.env.CHROMIUM_EXECUTABLE_PATH;
+  }
+  const candidates = [
+    '/usr/bin/google-chrome',
+    '/usr/bin/chromium',
+    '/usr/bin/chromium-browser',
+  ];
+  return candidates.find((p) => fs.existsSync(p));
+}
+
+export const config = {
+  projectRoot: PROJECT_ROOT,
+  dataDir: path.join(PROJECT_ROOT, 'data'),
+  dbPath: process.env.INDEXER_DB_PATH
+    ? path.resolve(process.env.INDEXER_DB_PATH)
+    : path.join(PROJECT_ROOT, 'data', 'menus.db'),
+  cacheDir: path.join(PROJECT_ROOT, 'data', 'cache'),
+  reportsDir: path.join(PROJECT_ROOT, 'reports'),
+  exportsDir: path.join(PROJECT_ROOT, 'exports'),
+
+  // AWS Bedrock
+  awsRegion: process.env.AWS_REGION || 'us-west-2',
+  bedrockModelId: process.env.BEDROCK_MODEL_ID || 'us.amazon.nova-2-lite-v1:0',
+  bedrockTimeoutMs: envNumber('BEDROCK_TIMEOUT_MS', 45_000, 5_000),
+  // Amazon Nova 2 Lite approximate on-demand pricing (USD per 1M tokens)
+  // Used for run_metrics tracking & hard budget cap enforcement.
+  novaInputUsdPer1M: envNumber('NOVA_INPUT_USD_PER_1M', 0.30, 0),
+  novaOutputUsdPer1M: envNumber('NOVA_OUTPUT_USD_PER_1M', 2.50, 0),
+  novaGroundingUsdPerRequest: envNumber('NOVA_GROUNDING_USD_PER_REQ', 0.005, 0),
+  maxBudgetUsd: envNumber('MAX_BUDGET_USD', 100, 0.1),
+
+  // Seed & Overture Maps
+  sccSocrataUrl: 'https://data.sccgov.org/resource/vuw7-jmjk.json',
+  overtureRelease: process.env.OVERTURE_RELEASE || '2026-12-16.0',
+  // San Jose bounding box for Overture Places parquet pruning
+  sanJoseBbox: {
+    minLon: -122.06,
+    maxLon: -121.65,
+    minLat: 37.18,
+    maxLat: 37.47,
+  },
+
+  // Crawl & politeness guardrails
+  userAgent:
+    process.env.CRAWLER_USER_AGENT ||
+    'BayAreaMenuIndexer/0.1 (+https://local-pilot.invalid; polite menu indexer)',
+  browserUserAgent:
+    'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  fetchTimeoutMs: envNumber('FETCH_TIMEOUT_MS', 12_000, 2_000),
+  playwrightTimeoutMs: envNumber('PLAYWRIGHT_TIMEOUT_MS', 22_000, 5_000),
+  crawlConcurrency: envNumber('CRAWL_CONCURRENCY', 6, 1),
+  playwrightConcurrency: envNumber('PLAYWRIGHT_CONCURRENCY', 2, 1),
+  domainMinDelayMs: envNumber('DOMAIN_MIN_DELAY_MS', 1500, 0),
+  maxHtmlBytes: envNumber('MAX_HTML_BYTES', 2_500_000, 100_000),
+  maxMediaBytes: envNumber('MAX_MEDIA_BYTES', 25_000_000, 500_000),
+  bedrockInlineMediaCapBytes: 4_200_000, // Stay safely below 4.5MB Bedrock inline limit
+  minMenuImageBytes: 35_000,
+
+  // Exhaustive multi-page & OCR caps (per settled spec)
+  maxMenuPagesPerRestaurant: envNumber('MAX_MENU_PAGES_PER_RESTAURANT', 10, 1),
+  maxOcrPagesPerRestaurant: envNumber('MAX_OCR_PAGES_PER_RESTAURANT', 25, 1),
+  chromiumExecutablePath: detectChromiumPath(),
+} as const;
+
+export function ensureRuntimeDirs(): void {
+  fs.mkdirSync(config.dataDir, { recursive: true });
+  fs.mkdirSync(config.cacheDir, { recursive: true });
+  fs.mkdirSync(config.reportsDir, { recursive: true });
+  fs.mkdirSync(config.exportsDir, { recursive: true });
+}
+
+export function estimateBedrockCostUsd(
+  inputTokens: number,
+  outputTokens: number,
+  groundingCalls = 0,
+): number {
+  const tokenCost =
+    (inputTokens / 1_000_000) * config.novaInputUsdPer1M +
+    (outputTokens / 1_000_000) * config.novaOutputUsdPer1M;
+  return tokenCost + groundingCalls * config.novaGroundingUsdPerRequest;
+}
