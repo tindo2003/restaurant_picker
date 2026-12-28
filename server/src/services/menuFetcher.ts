@@ -338,8 +338,72 @@ function detectImageKindFromBytes(
   return null;
 }
 
+const SECONDARY_MENU_PENALTY =
+  /\b(drink|drinks|beverage|beverages|cocktail|cocktails|wine|beer|bar[-_]?menu|dessert|desserts|catering|gift[-_]?card)\b/i;
+
+const FOOD_MENU_BOOST =
+  /\b(food[-_]?menu|main[-_]?menu|dinner[-_]?menu|lunch[-_]?menu|full[-_]?menu)\b/i;
+
+function isPdfUrl(url: string): boolean {
+  try {
+    return new URL(url).pathname.toLowerCase().endsWith('.pdf');
+  } catch {
+    return url.toLowerCase().split('?')[0].endsWith('.pdf');
+  }
+}
+
+function getRegistrableHost(rawUrl: string): string {
+  try {
+    const parts = new URL(rawUrl).hostname.toLowerCase().split('.').filter(Boolean);
+    if (parts.length <= 2) return parts.join('.');
+    return parts.slice(-2).join('.');
+  } catch {
+    return '';
+  }
+}
+
 /**
- * Fetches a restaurant's website and up to 2 discovered menu pages (HTML or PDF) in parallel.
+ * Selects up to 2 highest-value menu sub-links from a restaurant homepage:
+ * - Restricts HTML links to the same site so external press articles (e.g. NewsBreak) never hijack crawling
+ * - Allows external CDN-hosted `.pdf` menu links
+ * - Boosts food/PDF menus and deprioritizes drink/wine/dessert/catering pages
+ */
+export function selectMenuSubLinks(
+  rootUrl: string,
+  rawLinks: string[],
+): string[] {
+  const rootSite = getRegistrableHost(rootUrl);
+
+  const score = (u: string): number => {
+    let s = 0;
+    if (isPdfUrl(u)) s += 4;
+    if (FOOD_MENU_BOOST.test(u)) s += 3;
+    if (/\/menu\b/i.test(u)) s += 2;
+    else if (/menu/i.test(u)) s += 1;
+    if (SECONDARY_MENU_PENALTY.test(u)) s -= 4;
+    return s;
+  };
+
+  return Array.from(
+    new Set(
+      rawLinks
+        .map((l) => resolveUrl(rootUrl, l))
+        .filter((u): u is string => {
+          if (u === null || u === rootUrl || shouldSkipStaticScrape(u)) {
+            return false;
+          }
+          if (isPdfUrl(u)) return true;
+          return rootSite.length > 0 && getRegistrableHost(u) === rootSite;
+        }),
+    ),
+  )
+    .sort((a, b) => score(b) - score(a))
+    .slice(0, 2);
+}
+
+/**
+ * Fetches a restaurant's website, up to 2 discovered menu pages (HTML or PDF) in parallel,
+ * and up to 1 hop-2 PDF link discovered inside a `/Menu` sub-page.
  * Skips known JS-SPA/social domains, enforces SSRF IP validation and stream-capped reads,
  * and captures scanned PDF/image bytes for Bedrock Nova 2 Lite multimodal OCR.
  */
@@ -352,10 +416,7 @@ export async function fetchRestaurantMenu(
   const root = await fetchWithTimeout(websiteUri, MAX_HTML_BYTES, signal);
   if (!root || signal?.aborted) return null;
 
-  if (
-    root.contentType.includes('application/pdf') ||
-    root.finalUrl.toLowerCase().endsWith('.pdf')
-  ) {
+  if (root.contentType.includes('application/pdf') || isPdfUrl(root.finalUrl)) {
     return handlePdfBuffer(root.buffer, root.finalUrl);
   }
 
@@ -366,27 +427,14 @@ export async function fetchRestaurantMenu(
   if (homeText) combinedTextParts.push(homeText.slice(0, 20000));
 
   let bestUrl = root.finalUrl;
+  let hasSubPageUrl = false;
   let sourceType: 'official_menu' | 'pdf_menu' = 'official_menu';
   let scannedMedia: DiscoveredMenuMedia | null = null;
+  const hop2PdfLinks: string[] = [];
 
-  const uniqueResolvedLinks = Array.from(
-    new Set(
-      menuLinks
-        .map((l) => resolveUrl(root.finalUrl, l))
-        .filter(
-          (u): u is string =>
-            u !== null && u !== root.finalUrl && !shouldSkipStaticScrape(u),
-        ),
-    ),
-  )
-    .sort((a, b) => {
-      const score = (u: string) =>
-        (u.toLowerCase().endsWith('.pdf') ? 3 : 0) + (/\/menu/i.test(u) ? 2 : 0);
-      return score(b) - score(a);
-    })
-    .slice(0, 2);
+  const uniqueResolvedLinks = selectMenuSubLinks(root.finalUrl, menuLinks);
 
-  // Fetch discovered menu sub-links in parallel instead of sequentially
+  // Fetch discovered menu sub-links in parallel
   const subResponses = await Promise.all(
     uniqueResolvedLinks.map((link) =>
       fetchWithTimeout(link, MAX_MEDIA_BYTES, signal),
@@ -396,15 +444,13 @@ export async function fetchRestaurantMenu(
   for (const sub of subResponses) {
     if (!sub || signal?.aborted) continue;
 
-    if (
-      sub.contentType.includes('application/pdf') ||
-      sub.finalUrl.toLowerCase().endsWith('.pdf')
-    ) {
+    if (sub.contentType.includes('application/pdf') || isPdfUrl(sub.finalUrl)) {
       const pdfBundle = await handlePdfBuffer(sub.buffer, sub.finalUrl);
       if (pdfBundle) {
         if (pdfBundle.extractedText.length > 100) {
           combinedTextParts.push(pdfBundle.extractedText.slice(0, 25000));
           bestUrl = pdfBundle.sourceUrl;
+          hasSubPageUrl = true;
           sourceType = 'pdf_menu';
         }
         if (pdfBundle.scannedMedia && !scannedMedia) {
@@ -415,7 +461,22 @@ export async function fetchRestaurantMenu(
       const parsed = htmlToCleanText(sub.buffer.toString('utf8'));
       if (parsed.text.length > 80) {
         combinedTextParts.push(parsed.text.slice(0, 25000));
-        bestUrl = sub.finalUrl;
+        if (!hasSubPageUrl) {
+          bestUrl = sub.finalUrl;
+          hasSubPageUrl = true;
+        }
+      }
+      // Collect hop-2 PDF links discovered inside a /Menu page (e.g. CDN-hosted menu PDFs)
+      for (const link of parsed.menuLinks) {
+        const resolved = resolveUrl(sub.finalUrl, link);
+        if (
+          resolved &&
+          isPdfUrl(resolved) &&
+          !uniqueResolvedLinks.includes(resolved) &&
+          !hop2PdfLinks.includes(resolved)
+        ) {
+          hop2PdfLinks.push(resolved);
+        }
       }
       if (!scannedMedia && parsed.menuImages.length > 0) {
         scannedMedia = await tryFetchMenuImage(
@@ -423,6 +484,32 @@ export async function fetchRestaurantMenu(
           parsed.menuImages[0],
           signal,
         );
+      }
+    }
+  }
+
+  // Hop 2: follow at most 1 PDF menu discovered inside a /Menu HTML sub-page
+  if (
+    hop2PdfLinks.length > 0 &&
+    sourceType !== 'pdf_menu' &&
+    !signal?.aborted
+  ) {
+    const hop2Pdf = await fetchWithTimeout(
+      hop2PdfLinks[0],
+      MAX_MEDIA_BYTES,
+      signal,
+    );
+    if (hop2Pdf && !signal?.aborted) {
+      const pdfBundle = await handlePdfBuffer(hop2Pdf.buffer, hop2Pdf.finalUrl);
+      if (pdfBundle) {
+        if (pdfBundle.extractedText.length > 100) {
+          combinedTextParts.push(pdfBundle.extractedText.slice(0, 25000));
+          bestUrl = pdfBundle.sourceUrl;
+          sourceType = 'pdf_menu';
+        }
+        if (pdfBundle.scannedMedia && !scannedMedia) {
+          scannedMedia = pdfBundle.scannedMedia;
+        }
       }
     }
   }

@@ -2,7 +2,11 @@ import { afterEach, describe, expect, it } from 'vitest';
 import type { SearchSSEEvent } from '../../shared/types.js';
 import { buildDishKey, DishCacheDb } from './db/cache.js';
 import { expandDishQuery, expandMultipleDishes } from './services/dishExpander.js';
-import { htmlToCleanText, shouldSkipStaticScrape } from './services/menuFetcher.js';
+import {
+  htmlToCleanText,
+  selectMenuSubLinks,
+  shouldSkipStaticScrape,
+} from './services/menuFetcher.js';
 import {
   extractCityFromAddress,
   rankCandidates,
@@ -163,6 +167,22 @@ describe('Menu fetcher domain routing & Cheerio spacing', () => {
     const hit = findVariantInText(text, ['sup cua']);
     expect(hit).not.toBeNull();
     expect(hit?.price).toBe('$12.95');
+  });
+
+  it('filters out off-domain press links, prioritizes food/PDF menus over drink menus, and allows CDN PDFs', () => {
+    const selected = selectMenuSubLinks('https://comtamthienhuong.net/', [
+      'https://www.newsbreak.com/news/123-vietnamese-dishes',
+      '/san-jose-com-tam-thien-huong-drink-menu',
+      '/san-jose-com-tam-thien-huong-food-menu',
+      'https://cdn.example-files.net/menus/full-menu.pdf',
+    ]);
+    expect(selected).not.toContain(
+      'https://www.newsbreak.com/news/123-vietnamese-dishes',
+    );
+    expect(selected[0]).toBe('https://cdn.example-files.net/menus/full-menu.pdf');
+    expect(selected[1]).toBe(
+      'https://comtamthienhuong.net/san-jose-com-tam-thien-huong-food-menu',
+    );
   });
 });
 

@@ -429,7 +429,10 @@ export async function verifyCandidateWave(params: {
                 fromCache: false,
               };
             }
-          } else if (
+          }
+
+          if (
+            !exactEvidence &&
             menuBundle.scannedMedia &&
             isBedrockConfigured() &&
             !signal?.aborted
