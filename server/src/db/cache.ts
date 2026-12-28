@@ -1,0 +1,227 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import type {
+  DishEvidence,
+  DishExpansion,
+  GeocodeResult,
+  PriceLevel,
+} from '../../../shared/types.js';
+import { config } from '../config.js';
+import { canonicalKey, normalizeText } from '../utils/text.js';
+
+export interface CachedPlaceReview {
+  text: string;
+  publishTime: string | null;
+  authorName: string | null;
+}
+
+export interface CachedPlace {
+  placeId: string;
+  name: string;
+  address: string;
+  city: string;
+  lat: number;
+  lng: number;
+  rating: number | null;
+  ratingCount: number;
+  priceLevel: PriceLevel;
+  isOpenNow: boolean | null;
+  todayHours: string | null;
+  websiteUri: string | null;
+  googleMapsUri: string;
+  cuisineLabel: string;
+  reviews: CachedPlaceReview[];
+  updatedAt: number;
+}
+
+export class DishCacheDb {
+  private db: DatabaseSync;
+  private ttlMs: number;
+
+  constructor(dbPath = config.dbPath, ttlMs = config.cacheTtlMs) {
+    if (dbPath !== ':memory:') {
+      fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    }
+    this.db = new DatabaseSync(dbPath);
+    this.ttlMs = ttlMs;
+    if (dbPath !== ':memory:') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
+    this.initSchema();
+  }
+
+  private initSchema(): void {
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS dish_expansions (
+        query_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS places_cache (
+        place_id TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS verifications (
+        place_id TEXT NOT NULL,
+        dish_key TEXT NOT NULL,
+        payload_json TEXT NOT NULL,
+        verified_at INTEGER NOT NULL,
+        PRIMARY KEY (place_id, dish_key)
+      );
+
+      CREATE TABLE IF NOT EXISTS geocode_cache (
+        query_key TEXT PRIMARY KEY,
+        payload_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+    `);
+  }
+
+  getDishExpansion(rawQuery: string): DishExpansion | null {
+    const key = normalizeText(rawQuery);
+    const row = this.db
+      .prepare('SELECT payload_json FROM dish_expansions WHERE query_key = ?')
+      .get(key) as { payload_json: string } | undefined;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.payload_json) as DishExpansion;
+    } catch {
+      return null;
+    }
+  }
+
+  setDishExpansion(rawQuery: string, expansion: DishExpansion): void {
+    const key = normalizeText(rawQuery);
+    this.db
+      .prepare(
+        `INSERT INTO dish_expansions (query_key, payload_json, created_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(query_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           created_at = excluded.created_at`,
+      )
+      .run(key, JSON.stringify(expansion), Date.now());
+  }
+
+  getPlace(placeId: string, ignoreTtl = false): CachedPlace | null {
+    const row = this.db
+      .prepare('SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?')
+      .get(placeId) as { payload_json: string; updated_at: number } | undefined;
+    if (!row) return null;
+    if (!ignoreTtl && Date.now() - row.updated_at > this.ttlMs) return null;
+    try {
+      return JSON.parse(row.payload_json) as CachedPlace;
+    } catch {
+      return null;
+    }
+  }
+
+  upsertPlace(place: CachedPlace): void {
+    this.db
+      .prepare(
+        `INSERT INTO places_cache (place_id, payload_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(place_id) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(place.placeId, JSON.stringify(place), place.updatedAt);
+  }
+
+  getVerification(
+    placeId: string,
+    canonicalDish: string,
+    modifiers: string[] = [],
+  ): DishEvidence | null {
+    const dishKey = this.buildDishKey(canonicalDish, modifiers);
+    const row = this.db
+      .prepare(
+        'SELECT payload_json, verified_at FROM verifications WHERE place_id = ? AND dish_key = ?',
+      )
+      .get(placeId, dishKey) as
+      | { payload_json: string; verified_at: number }
+      | undefined;
+    if (!row) return null;
+    if (Date.now() - row.verified_at > this.ttlMs) return null;
+    try {
+      const parsed = JSON.parse(row.payload_json) as DishEvidence;
+      return { ...parsed, fromCache: true };
+    } catch {
+      return null;
+    }
+  }
+
+  setVerification(
+    placeId: string,
+    canonicalDish: string,
+    evidence: DishEvidence,
+    modifiers: string[] = [],
+  ): void {
+    const dishKey = this.buildDishKey(canonicalDish, modifiers);
+    this.db
+      .prepare(
+        `INSERT INTO verifications (place_id, dish_key, payload_json, verified_at)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(place_id, dish_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           verified_at = excluded.verified_at`,
+      )
+      .run(placeId, dishKey, JSON.stringify(evidence), evidence.verifiedAt);
+  }
+
+  getGeocode(query: string): GeocodeResult | null {
+    const key = normalizeText(query);
+    const row = this.db
+      .prepare('SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?')
+      .get(key) as { payload_json: string; updated_at: number } | undefined;
+    if (!row) return null;
+    // Geocode entries are long-lived (30 days)
+    if (Date.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
+    try {
+      return JSON.parse(row.payload_json) as GeocodeResult;
+    } catch {
+      return null;
+    }
+  }
+
+  setGeocode(query: string, result: GeocodeResult): void {
+    const key = normalizeText(query);
+    this.db
+      .prepare(
+        `INSERT INTO geocode_cache (query_key, payload_json, updated_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(query_key) DO UPDATE SET
+           payload_json = excluded.payload_json,
+           updated_at = excluded.updated_at`,
+      )
+      .run(key, JSON.stringify(result), Date.now());
+  }
+
+  private buildDishKey(canonicalDish: string, modifiers: string[]): string {
+    const base = canonicalKey(canonicalDish);
+    if (modifiers.length === 0) return base;
+    const modKey = [...modifiers]
+      .map((m) => canonicalKey(m))
+      .filter(Boolean)
+      .sort()
+      .join('+');
+    return modKey ? `${base}__${modKey}` : base;
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
+let singletonCache: DishCacheDb | null = null;
+
+export function getCacheDb(): DishCacheDb {
+  if (!singletonCache) {
+    singletonCache = new DishCacheDb();
+  }
+  return singletonCache;
+}
