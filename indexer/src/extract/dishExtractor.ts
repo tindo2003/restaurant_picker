@@ -417,8 +417,8 @@ async function extractDishesFromChunk(
     throw new Error('Bedrock extract call failed after retries');
   }
 
-  // Gentle pacing to stay cleanly inside Bedrock Nova 2 Lite RPM/TPM quotas
-  await new Promise((r) => setTimeout(r, 1_100));
+  // Gentle pacing to smooth burst rate while relying on exponential backoff on 429
+  await new Promise((r) => setTimeout(r, 250));
 
   budget.recordUsage(
     response.usage?.inputTokens ?? 0,
@@ -451,6 +451,56 @@ async function extractDishesFromChunk(
   return results;
 }
 
+const NON_MENU_BOILERPLATE_LINE =
+  /^(home|about|about us|contact|contact us|careers|jobs|privacy|privacy policy|terms|terms of service|cookies?|accept all|manage preferences|sign in|log in|login|register|cart|checkout|gift cards?|catering|reservations?|book a table|hours|location|locations|directions|instagram|facebook|twitter|tiktok|yelp|copyright|all rights reserved|skip to (main )?content|menu|order online|order now)$/i;
+
+/**
+ * $0 pre-extraction gate that skips obvious nav-only / cookie-banner / 404 stub
+ * snapshots before burning Bedrock tokens. Deliberately conservative so real
+ * menus without dollar signs (e.g., CJK or fine dining) still pass through.
+ */
+export function snapshotLooksExtractable(text: string): {
+  ok: boolean;
+  reason?: string;
+} {
+  const cleaned = text.trim();
+  if (cleaned.length < 80) {
+    return { ok: false, reason: 'text_too_short' };
+  }
+
+  // Price tokens ($12.95, $12, or standalone decimal menu prices like 14.50)
+  const priceHits = (
+    cleaned.match(/\$\s*\d{1,3}(?:\.\d{2})?|\b\d{1,3}\.\d{2}\b/g) ?? []
+  ).length;
+  if (priceHits >= 2) {
+    return { ok: true };
+  }
+
+  const lines = cleaned
+    .split('\n')
+    .map((l) => l.trim())
+    .filter((l) => l.length >= 3);
+
+  const nonBoilerplate = lines.filter(
+    (l) => !NON_MENU_BOILERPLATE_LINE.test(l) && !/^©/.test(l),
+  );
+
+  // Explicit menu-section or food vocabulary signal
+  const hasFoodVocab =
+    /\b(appetizer|appetizers|starter|starters|entree|entrees|noodle|soup|pho|ramen|rice|salad|taco|burger|sandwich|curry|dumpling|roll|rolls|sushi|sashimi|grill|bbq|chicken|beef|pork|shrimp|tofu|seafood|dessert|boba|tea|coffee|breakfast|lunch|dinner|combo|platter|specials?)\b/i.test(
+      cleaned,
+    );
+
+  if (nonBoilerplate.length < 5) {
+    return { ok: false, reason: 'nav_or_stub_only' };
+  }
+  if (priceHits === 0 && !hasFoodVocab && nonBoilerplate.length < 10) {
+    return { ok: false, reason: 'no_menu_signals' };
+  }
+
+  return { ok: true };
+}
+
 export function computeSnapshotsCombinedHash(
   snapshots: MenuSnapshotRecord[],
 ): string {
@@ -469,10 +519,19 @@ export async function runExtractStage(
     onlyGolden?: boolean;
     onlyFailed?: boolean;
     force?: boolean;
+    concurrency?: number;
     restaurantIds?: number[];
+    shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
 ): Promise<ExtractStageSummary> {
+  const recovered = store.recoverStuckRunningJobs('extract');
+  if (recovered > 0) {
+    options.onProgress?.(
+      `Recovered ${recovered} interrupted extract job(s) back to pending.`,
+    );
+  }
+
   const targets = store.getRestaurantsForStage('extract', {
     limit: options.limit,
     onlyGolden: options.onlyGolden,
@@ -492,13 +551,16 @@ export async function runExtractStage(
   if (targets.length === 0) return summary;
 
   const client = new BedrockRuntimeClient({ region: config.awsRegion });
-  const concurrency = 1;
+  const concurrency = Math.max(
+    1,
+    Math.min(options.concurrency ?? config.extractConcurrency, targets.length),
+  );
   let cursor = 0;
   let budgetTripped: Error | null = null;
 
   const worker = async () => {
     while (true) {
-      if (budgetTripped) return;
+      if (budgetTripped || options.shouldStop?.()) return;
       const idx = cursor++;
       if (idx >= targets.length) return;
       const r = targets[idx];
@@ -510,7 +572,12 @@ export async function runExtractStage(
       const combinedHash = computeSnapshotsCombinedHash(snapshots);
       const prevState = store.getExtractionState(r.id);
 
-      if (!options.force && prevState && prevState.combined_hash === combinedHash) {
+      if (
+        !options.force &&
+        prevState &&
+        prevState.dish_count > 0 &&
+        prevState.combined_hash === combinedHash
+      ) {
         summary.skippedUnchanged++;
         store.updateJob(r.id, 'extract', 'done');
         continue;
@@ -518,7 +585,7 @@ export async function runExtractStage(
 
       store.updateJob(r.id, 'extract', 'running');
       try {
-        const allExtracted: ExtractedDish[] = [];
+        const preparedSnapshots: Array<{ sourceUrl: string; text: string }> = [];
         const seenContentHashes = new Set<string>();
         const seenLines = new Set<string>();
         let restaurantCharsProcessed = 0;
@@ -555,13 +622,29 @@ export async function runExtractStage(
               ? uniqueText.slice(0, remainingBudget)
               : uniqueText;
           restaurantCharsProcessed += boundedText.length;
+          preparedSnapshots.push({ sourceUrl: snap.source_url, text: boundedText });
+        }
 
-          const chunks = chunkMenuText(boundedText);
+        const combinedPreview = preparedSnapshots.map((p) => p.text).join('\n');
+        const gate = snapshotLooksExtractable(combinedPreview);
+        if (!gate.ok) {
+          const reason = `empty_menu: skipped pre-extract (${gate.reason ?? 'no_menu'})`;
+          summary.failed++;
+          store.updateRestaurantCrawlStatus(r.id, 'failed', reason);
+          store.updateJob(r.id, 'extract', 'failed', reason);
+          options.onProgress?.(`[extract:skip-empty] ${r.name} -> ${reason}`);
+          continue;
+        }
+
+        const allExtracted: ExtractedDish[] = [];
+        for (const snap of preparedSnapshots) {
+          const chunks = chunkMenuText(snap.text);
           for (const chunk of chunks) {
+            if (options.shouldStop?.()) break;
             const dishes = await extractDishesFromChunk(
               client,
               r.name,
-              snap.source_url,
+              snap.sourceUrl,
               chunk,
               budget,
             );
@@ -570,6 +653,17 @@ export async function runExtractStage(
         }
 
         const deduped = dedupeDishesAcrossSnapshots(allExtracted);
+        if (deduped.length === 0) {
+          // Never mark 0-dish extractions as 'extracted' — mark failed(empty_menu)
+          // so they stay visible for --only-failed retries or SerpApi Tier 4 backfill.
+          const reason = 'empty_menu: 0 dishes extracted from captured snapshots';
+          summary.failed++;
+          store.updateRestaurantCrawlStatus(r.id, 'failed', reason);
+          store.updateJob(r.id, 'extract', 'failed', reason);
+          options.onProgress?.(`[extract:empty] ${r.name} -> 0 dishes (marked failed/empty_menu)`);
+          continue;
+        }
+
         const savedCount = store.replaceDishesForRestaurant(
           r.id,
           snapshots[0].id,

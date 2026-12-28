@@ -37,28 +37,32 @@ export interface OvertureMatch {
   score: number;
 }
 
-function getCacheFilePath(): string {
+export type OvertureScope = 'scc' | 'sj';
+
+function getCacheFilePath(scope: OvertureScope): string {
   return path.join(
     config.cacheDir,
-    `overture-sj-${config.overtureRelease}.json`,
+    `overture-${scope}-${config.overtureRelease}.json`,
   );
 }
 
 /**
- * Loads San Jose food/restaurant places from Overture Maps public S3 via DuckDB
+ * Loads Santa Clara County (default) or San Jose places from Overture Maps public S3 via DuckDB
  * (bounding-box pruned) and caches the JSON slice locally under data/cache/.
  */
-export async function loadOvertureSanJosePlaces(
-  forceRefresh = false,
+export async function loadOverturePlaces(
+  options: { scope?: OvertureScope; forceRefresh?: boolean } = {},
 ): Promise<OverturePlace[]> {
-  const cachePath = getCacheFilePath();
-  if (!forceRefresh && fs.existsSync(cachePath)) {
+  const scope = options.scope ?? 'scc';
+  const cachePath = getCacheFilePath(scope);
+  if (!options.forceRefresh && fs.existsSync(cachePath)) {
     const raw = fs.readFileSync(cachePath, 'utf8');
     return JSON.parse(raw) as OverturePlace[];
   }
 
   fs.mkdirSync(config.cacheDir, { recursive: true });
-  const { minLon, maxLon, minLat, maxLat } = config.sanJoseBbox;
+  const { minLon, maxLon, minLat, maxLat } =
+    scope === 'sj' ? config.sanJoseBbox : config.santaClaraBbox;
   const s3Glob = `s3://overturemaps-us-west-2/release/${config.overtureRelease}/theme=places/type=place/*`;
 
   const instance = await DuckDBInstance.create(':memory:');
@@ -252,19 +256,121 @@ export function isNonFoodOvertureCategory(category: string | null): boolean {
   return NON_FOOD_OVERTURE_CATEGORIES.some((bad) => lower.includes(bad));
 }
 
+export async function loadOvertureSanJosePlaces(
+  forceRefresh = false,
+): Promise<OverturePlace[]> {
+  return loadOverturePlaces({ scope: 'sj', forceRefresh });
+}
+
+const GRID_DEG = 0.01; // ~1.1km lat / ~0.88km lon at Bay Area latitude
+
+function gridCellKey(latIdx: number, lngIdx: number): string {
+  return `${latIdx}:${lngIdx}`;
+}
+
+export interface OvertureSpatialIndex {
+  readonly totalPlaces: number;
+  readonly grid: Map<string, OverturePlace[]>;
+  readonly byPhone: Map<string, OverturePlace[]>;
+  readonly all: OverturePlace[];
+}
+
+/**
+ * Indexes Overture places into 0.01-degree lat/lng cells and by 10-digit phone
+ * so matching thousands of restaurants against 50k+ county-wide places runs in O(1) per lookup.
+ */
+export function buildOvertureSpatialIndex(
+  places: OverturePlace[],
+): OvertureSpatialIndex {
+  const grid = new Map<string, OverturePlace[]>();
+  const byPhone = new Map<string, OverturePlace[]>();
+
+  for (const place of places) {
+    if (isNonFoodOvertureCategory(place.category)) continue;
+
+    const latIdx = Math.floor(place.lat / GRID_DEG);
+    const lngIdx = Math.floor(place.lng / GRID_DEG);
+    const key = gridCellKey(latIdx, lngIdx);
+    let cell = grid.get(key);
+    if (!cell) {
+      cell = [];
+      grid.set(key, cell);
+    }
+    cell.push(place);
+
+    for (const phone of place.phones) {
+      if (phone.length === 10) {
+        let list = byPhone.get(phone);
+        if (!list) {
+          list = [];
+          byPhone.set(phone, list);
+        }
+        list.push(place);
+      }
+    }
+  }
+
+  return {
+    totalPlaces: places.length,
+    grid,
+    byPhone,
+    all: places,
+  };
+}
+
+function getCandidatePlaces(
+  restaurant: Pick<RestaurantRecord, 'lat' | 'lng' | 'phone'>,
+  source: OverturePlace[] | OvertureSpatialIndex,
+): OverturePlace[] {
+  if (Array.isArray(source)) return source;
+
+  const targetPhone = normalizePhone(restaurant.phone);
+  const seen = new Set<string>();
+  const out: OverturePlace[] = [];
+
+  const pushUnique = (list?: OverturePlace[]) => {
+    if (!list) return;
+    for (const p of list) {
+      if (!seen.has(p.id)) {
+        seen.add(p.id);
+        out.push(p);
+      }
+    }
+  };
+
+  if (targetPhone.length === 10) {
+    pushUnique(source.byPhone.get(targetPhone));
+  }
+
+  if (restaurant.lat !== null && restaurant.lng !== null) {
+    const baseLat = Math.floor(restaurant.lat / GRID_DEG);
+    const baseLng = Math.floor(restaurant.lng / GRID_DEG);
+    for (let dLat = -1; dLat <= 1; dLat++) {
+      for (let dLng = -1; dLng <= 1; dLng++) {
+        pushUnique(source.grid.get(gridCellKey(baseLat + dLat, baseLng + dLng)));
+      }
+    }
+    return out;
+  }
+
+  // No coordinates available: fall back to phone hits only (or full scan if tiny dataset)
+  return out.length > 0 ? out : source.all.length <= 2000 ? source.all : [];
+}
+
 export function matchRestaurantToOverture(
   restaurant: Pick<
     RestaurantRecord,
     'name' | 'normalized_name' | 'lat' | 'lng' | 'phone'
   >,
-  places: OverturePlace[],
+  placesOrIndex: OverturePlace[] | OvertureSpatialIndex,
 ): OvertureMatch | null {
   const targetPhone = normalizePhone(restaurant.phone);
   const targetNorm = restaurant.normalized_name || normalizeText(restaurant.name);
+  const candidates = getCandidatePlaces(restaurant, placesOrIndex);
 
   let best: OvertureMatch | null = null;
 
-  for (const place of places) {
+  for (const place of candidates) {
     if (isNonFoodOvertureCategory(place.category)) continue;
 
     let dist = 9999;

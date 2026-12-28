@@ -39,7 +39,8 @@ export type FetchTier =
   | 'static_pdf'
   | 'playwright'
   | 'playwright_json'
-  | 'vision_ocr';
+  | 'vision_ocr'
+  | 'serpapi_google';
 
 export type JobStage = 'resolve' | 'crawl' | 'extract';
 export type JobStatus = 'pending' | 'running' | 'done' | 'failed';
@@ -135,6 +136,7 @@ export interface RunMetricsInput {
   input_tokens: number;
   output_tokens: number;
   grounding_calls?: number;
+  serpapi_calls?: number;
   estimated_cost_usd: number;
   duration_ms: number;
 }

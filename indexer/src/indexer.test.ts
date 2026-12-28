@@ -14,17 +14,27 @@ import {
 } from './discover/hostPolicy.js';
 import { extractPdfLinks, selectMenuSubLinks } from './discover/menuLinks.js';
 import {
+  buildOvertureSpatialIndex,
   isNonFoodOvertureCategory,
   matchRestaurantToOverture,
   type OverturePlace,
 } from './discover/overture.js';
+import { AsyncSemaphore } from './fetch/playwrightFetcher.js';
 import { isPrivateIp, looksLikeWafChallenge } from './fetch/robots.js';
+import {
+  asHttpUrl,
+  parseSerpApiMenuPayload,
+  runSerpApiBackfillStage,
+  type FetchLike,
+} from './fetch/serpapiFallback.js';
 import { detectMediaKind, extractTextFromHtml } from './fetch/staticFetcher.js';
 import {
   chunkMenuText,
   dedupeDishesAcrossSnapshots,
   normalizeRawExtractedItem,
+  runExtractStage,
   salvageTruncatedDishObjects,
+  snapshotLooksExtractable,
 } from './extract/dishExtractor.js';
 import { BudgetCapError, BudgetTracker } from './utils/budget.js';
 import { normalizeText, sha256 } from './utils/text.js';
@@ -422,5 +432,281 @@ describe('Stage 4 & 5 — Dish dedupe, Dual FTS5 (Vietnamese + CJK), and Budget 
     assert.equal(recovered.length, 2);
     assert.equal(recovered[0].raw_name, 'Súp Cua');
     assert.equal(recovered[1].raw_name, 'Bánh Cuốn');
+  });
+});
+
+describe('County-scale hardening — spatial index, semaphore, pre-extract gate, recovery & SerpApi Tier 4', () => {
+  it('filters county-wide tech campuses and universities while keeping real restaurants', () => {
+    assert.equal(isNonRestaurantName('NVIDIA ENDEAVOR CAFE'), true);
+    assert.equal(isNonRestaurantName('INTEL SC12 DINING'), true);
+    assert.equal(isNonRestaurantName('STANFORD UNIVERSITY DINING'), true);
+    assert.equal(isNonRestaurantName('EUREST DINING SERVICES'), true);
+    assert.equal(isNonRestaurantName('SILVER CREEK VALLEY COUNTRY CLUB'), true);
+    assert.equal(isNonRestaurantName('Pho Ha Noi'), false);
+    assert.equal(isNonRestaurantName('Taiwan Porridge Kingdom'), false);
+  });
+
+  it('matches Overture places identically via O(1) spatial grid + phone index', () => {
+    const places: OverturePlace[] = [
+      {
+        id: 'ov-far',
+        name: 'Pho Ha Noi',
+        normalized_name: 'pho ha noi',
+        lat: 37.39,
+        lng: -122.08,
+        websites: ['https://phohanoi-mtv.example.com'],
+        socials: [],
+        phones: ['6505551234'],
+        category: 'vietnamese_restaurant',
+      },
+      {
+        id: 'ov-near',
+        name: 'Pho Ha Noi San Jose',
+        normalized_name: 'pho ha noi san jose',
+        lat: 37.3319,
+        lng: -121.8569,
+        websites: ['https://phohanoi.com'],
+        socials: [],
+        phones: ['4085559999'],
+        category: 'vietnamese_restaurant',
+      },
+    ];
+    const index = buildOvertureSpatialIndex(places);
+    const match = matchRestaurantToOverture(
+      {
+        name: 'Pho Ha Noi',
+        normalized_name: 'pho ha noi',
+        lat: 37.3316,
+        lng: -121.8568,
+        phone: '(408) 555-9999',
+      },
+      index,
+    );
+    assert.ok(match);
+    assert.equal(match.overture_id, 'ov-near');
+    assert.equal(match.website_url, 'https://phohanoi.com/');
+  });
+
+  it('strictly bounds concurrent access with AsyncSemaphore', async () => {
+    const sem = new AsyncSemaphore(2);
+    let active = 0;
+    let peak = 0;
+
+    const runTask = async () => {
+      await sem.acquire();
+      try {
+        active++;
+        peak = Math.max(peak, active);
+        await new Promise((r) => setTimeout(r, 20));
+      } finally {
+        active--;
+        sem.release();
+      }
+    };
+
+    await Promise.all([runTask(), runTask(), runTask(), runTask(), runTask()]);
+    assert.equal(peak, 2);
+    assert.equal(sem.inFlight, 0);
+  });
+
+  it('blocks nav-only stub pages at $0 in pre-extract gate and marks failed/empty_menu instead of extracted', async () => {
+    const navStub = [
+      'Home',
+      'About Us',
+      'Contact',
+      'Privacy Policy',
+      'Terms of Service',
+      'Accept All',
+      'Instagram',
+      'Facebook',
+      '© 2026 Example Restaurant LLC. All rights reserved. Visit us soon!',
+    ].join('\n');
+    assert.equal(snapshotLooksExtractable(navStub).ok, false);
+
+    const realMenu = [
+      '## Appetizers',
+      'Súp Cua Măng Tây — Crab & Asparagus Soup $12.95',
+      'Gỏi Cuốn — Shrimp & Pork Spring Rolls $9.50',
+    ].join('\n');
+    assert.equal(snapshotLooksExtractable(realMenu).ok, true);
+
+    const store = new MenuStore(':memory:');
+    try {
+      const rid = store.upsertRestaurant({
+        external_id: 'stub-1',
+        name: 'Nav Only Cafe',
+        postal_code: '95112',
+        website_url: 'https://navonly.example.com',
+      });
+      store.upsertSnapshot({
+        restaurant_id: rid,
+        source_url: 'https://navonly.example.com',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: navStub,
+        content_hash: sha256(navStub),
+      });
+      store.updateRestaurantCrawlStatus(rid, 'crawled', null);
+
+      const budget = new BudgetTracker(10, 0);
+      const res = await runExtractStage(store, budget);
+      assert.equal(res.failed, 1);
+      assert.equal(res.extracted, 0);
+      assert.equal(budget.sessionCostUsd, 0);
+
+      const updated = store.getRestaurantById(rid);
+      assert.equal(updated?.crawl_status, 'failed');
+      assert.ok(updated?.error_reason?.startsWith('empty_menu:'));
+
+      // Default stage queries must NOT re-select failed jobs (prevents run-all infinite batch loops)
+      assert.equal(store.getRestaurantsForStage('extract').length, 0);
+      assert.equal(store.getRestaurantsForStage('extract', { onlyFailed: true }).length, 1);
+
+      // Travel/directory aggregators must never be classified as official_site
+      assert.equal(
+        classifyHostSourceType('https://wanderlog.com/place/details/437131/back-a-yard-caribbean-grill'),
+        'unknown',
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('recovers stuck running jobs on startup and respects serpapi_calls metrics', () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const rid = store.upsertRestaurant({
+        external_id: 'stuck-1',
+        name: 'Interrupted Bistro',
+        postal_code: '95122',
+        website_url: 'https://bistro.example.com',
+      });
+      store.updateJob(rid, 'crawl', 'running');
+      assert.equal(store.getRestaurantsForStage('crawl').length, 0);
+
+      const recovered = store.recoverStuckRunningJobs('crawl');
+      assert.equal(recovered, 1);
+      assert.equal(store.getRestaurantsForStage('crawl').length, 1);
+
+      store.recordRunMetrics({
+        run_id: 'r1',
+        stage: 'backfill_serpapi',
+        restaurants_processed: 3,
+        input_tokens: 0,
+        output_tokens: 0,
+        serpapi_calls: 6,
+        estimated_cost_usd: 0,
+        duration_ms: 1200,
+      });
+      assert.equal(store.getTotalSerpApiCalls(), 6);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('runs quota-capped SerpApi Tier 4 backfill, prioritizes golden spots, and rejects bare domain URLs', async () => {
+    assert.equal(asHttpUrl('order.online'), null);
+    assert.equal(asHttpUrl('https://order.online/store/123'), 'https://order.online/store/123');
+
+    const parsedBare = parseSerpApiMenuPayload(
+      {
+        name: 'Da Lat',
+        address: '408 E William St',
+        city: 'SAN JOSE',
+        postal_code: '95112',
+      },
+      { title: 'Đà Lạt', menu: 'order.online' },
+      {
+        menu: {
+          categories: [
+            {
+              title: 'Soups',
+              items: [{ title: 'Súp Cua', price: '$12.50', description: 'Crab meat soup' }],
+            },
+          ],
+        },
+      },
+    );
+    assert.ok(parsedBare);
+    assert.ok(parsedBare.sourceUrl.startsWith('https://www.google.com/maps/search/'));
+
+    const store = new MenuStore(':memory:');
+    try {
+      const gId = store.upsertRestaurant({
+        external_id: 'golden-missed-1',
+        name: 'Bun Bo Hue An Nam',
+        address: '740 Story Rd Ste 3',
+        city: 'SAN JOSE',
+        postal_code: '95122',
+        is_golden: true,
+      });
+      store.updateRestaurantCrawlStatus(gId, 'failed', 'blocked_waf: 403');
+
+      const pId = store.upsertRestaurant({
+        external_id: 'pilot-missed-2',
+        name: 'Another Spot',
+        address: '100 Main St',
+        city: 'SAN JOSE',
+        postal_code: '95112',
+        is_golden: false,
+      });
+      store.updateRestaurantCrawlStatus(pId, 'no_website', 'no_website');
+
+      const mockFetch: FetchLike = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        if (url.searchParams.get('engine') === 'google') {
+          return new Response(
+            JSON.stringify({
+              knowledge_graph: {
+                title: 'Bun Bo Hue An Nam',
+                address: '740 Story Rd, San Jose, CA 95122',
+                place_menu_token: 'tok_bbh',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            place: { name: 'Bun Bo Hue An Nam' },
+            menu: {
+              provider: { name: 'DoorDash' },
+              categories: [
+                {
+                  title: 'Noodle Soups',
+                  items: [
+                    { title: 'Bún Bò Huế Đặc Biệt', price: '$16.95', description: 'Spicy Hue beef noodle soup with pork knuckle' },
+                    { title: 'Bún Riêu Cua', price: '$15.95', description: 'Crab paste tomato vermicelli soup' },
+                  ],
+                },
+              ],
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+
+      // Cap at 2 calls -> only processes golden restaurant (2 calls) and stops before pilot restaurant
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runSerpApiBackfillStage(store, budget, {
+        apiKey: 'test-serp-key',
+        maxCalls: 2,
+        fetchImpl: mockFetch,
+      });
+
+      assert.equal(summary.processed, 1);
+      assert.equal(summary.recoveredStructured, 1);
+      assert.equal(summary.serpApiCalls, 2);
+      assert.equal(summary.stoppedAtCallCap, true);
+
+      const goldenAfter = store.getRestaurantById(gId);
+      assert.equal(goldenAfter?.crawl_status, 'crawled');
+      const snaps = store.getSnapshotsForRestaurant(gId);
+      assert.equal(snaps.length, 1);
+      assert.equal(snaps[0].fetch_tier, 'serpapi_google');
+      assert.ok(snaps[0].raw_text.includes('Bún Bò Huế Đặc Biệt'));
+    } finally {
+      store.close();
+    }
   });
 });

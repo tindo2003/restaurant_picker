@@ -258,7 +258,7 @@ export class MenuStore {
         if (options.onlyFailed) {
           clauses.push(`j.status = 'failed'`);
         } else {
-          clauses.push(`(r.website_url IS NULL AND j.status IN ('pending', 'failed'))`);
+          clauses.push(`(r.website_url IS NULL AND COALESCE(j.status, 'pending') = 'pending')`);
         }
       }
     } else if (stage === 'crawl') {
@@ -269,7 +269,7 @@ export class MenuStore {
         if (options.onlyFailed) {
           clauses.push(`j.status = 'failed'`);
         } else {
-          clauses.push(`j.status IN ('pending', 'failed')`);
+          clauses.push(`COALESCE(j.status, 'pending') = 'pending'`);
         }
       }
     } else if (stage === 'extract') {
@@ -280,7 +280,7 @@ export class MenuStore {
         if (options.onlyFailed) {
           clauses.push(`j.status = 'failed'`);
         } else {
-          clauses.push(`j.status IN ('pending', 'failed')`);
+          clauses.push(`COALESCE(j.status, 'pending') = 'pending'`);
         }
       }
     }
@@ -301,6 +301,101 @@ export class MenuStore {
     return this.db
       .prepare(sql)
       .all(stage, ...params) as unknown as RestaurantRecord[];
+  }
+
+  /**
+   * Resets any jobs left in `running` from a crashed/interrupted prior process
+   * back to `pending` so resumable batch runs never silently skip in-flight rows.
+   */
+  public recoverStuckRunningJobs(stage?: JobStage): number {
+    if (stage) {
+      const res = this.db
+        .prepare(
+          `UPDATE crawl_jobs
+           SET status = 'pending',
+               last_error = COALESCE(last_error, 'recovered_from_interrupted_run'),
+               updated_at = datetime('now')
+           WHERE stage = ? AND status = 'running'`,
+        )
+        .run(stage);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db
+      .prepare(
+        `UPDATE crawl_jobs
+         SET status = 'pending',
+             last_error = COALESCE(last_error, 'recovered_from_interrupted_run'),
+             updated_at = datetime('now')
+         WHERE status = 'running'`,
+      )
+      .run();
+    return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Selects restaurants eligible for opt-in Tier 4 SerpApi Google Place Menu backfill:
+   * prioritizes golden edge cases first, then no_website / marketplace_only / failed / empty_menu spots
+   * that do not already have extracted dishes (or a prior serpapi_google snapshot).
+   */
+  public getRestaurantsForSerpApiBackfill(
+    options: {
+      limit?: number;
+      onlyGolden?: boolean;
+      force?: boolean;
+      restaurantIds?: number[];
+    } = {},
+  ): RestaurantRecord[] {
+    const clauses: string[] = [
+      `COALESCE(r.error_reason, '') NOT LIKE 'permanently_closed%'`,
+    ];
+    const params: Array<string | number> = [];
+
+    if (options.restaurantIds && options.restaurantIds.length > 0) {
+      clauses.push(
+        `r.id IN (${options.restaurantIds.map(() => '?').join(',')})`,
+      );
+      params.push(...options.restaurantIds);
+    }
+    if (options.onlyGolden) {
+      clauses.push('r.is_golden = 1');
+    }
+    if (!options.force) {
+      clauses.push(`r.crawl_status IN ('no_website', 'failed')`);
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = r.id)`,
+      );
+      clauses.push(
+        `NOT EXISTS (SELECT 1 FROM menu_snapshots ms WHERE ms.restaurant_id = r.id AND ms.fetch_tier = 'serpapi_google')`,
+      );
+      clauses.push(
+        `COALESCE(r.error_reason, '') NOT LIKE 'serpapi_miss%'`,
+      );
+    }
+
+    const whereSql = `WHERE ${clauses.join(' AND ')}`;
+    const limitSql = options.limit ? `LIMIT ?` : '';
+    if (options.limit) params.push(options.limit);
+
+    const sql = `
+      SELECT r.*
+      FROM restaurants r
+      ${whereSql}
+      ORDER BY
+        r.is_golden DESC,
+        CASE
+          WHEN r.crawl_status = 'no_website' THEN 1
+          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%' THEN 2
+          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_robots%' THEN 3
+          WHEN COALESCE(r.error_reason, '') LIKE 'empty_menu%' THEN 4
+          ELSE 5
+        END ASC,
+        r.id ASC
+      ${limitSql}
+    `;
+
+    return this.db
+      .prepare(sql)
+      .all(...params) as unknown as RestaurantRecord[];
   }
 
   public getAllRestaurants(): RestaurantRecord[] {
@@ -661,9 +756,9 @@ export class MenuStore {
       .prepare(
         `INSERT INTO run_metrics (
            run_id, stage, restaurants_processed,
-           input_tokens, output_tokens, grounding_calls,
+           input_tokens, output_tokens, grounding_calls, serpapi_calls,
            estimated_cost_usd, duration_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.run_id,
@@ -672,6 +767,7 @@ export class MenuStore {
         input.input_tokens,
         input.output_tokens,
         input.grounding_calls ?? 0,
+        input.serpapi_calls ?? 0,
         input.estimated_cost_usd,
         input.duration_ms,
       );
@@ -680,6 +776,13 @@ export class MenuStore {
   public getTotalSpendUsd(): number {
     const row = this.db
       .prepare(`SELECT COALESCE(SUM(estimated_cost_usd), 0) AS total FROM run_metrics`)
+      .get() as { total: number };
+    return row.total ?? 0;
+  }
+
+  public getTotalSerpApiCalls(): number {
+    const row = this.db
+      .prepare(`SELECT COALESCE(SUM(serpapi_calls), 0) AS total FROM run_metrics`)
       .get() as { total: number };
     return row.total ?? 0;
   }

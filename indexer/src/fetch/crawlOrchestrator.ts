@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import {
@@ -79,6 +80,7 @@ async function crawlSingleRestaurant(
   rateLimiter: DomainRateLimiter,
   robots: RobotsCache,
   budget: BudgetTracker,
+  keepMedia: boolean,
   onProgress?: (msg: string) => void,
 ): Promise<SingleRestaurantCrawlResult> {
   // Never crawl third-party marketplaces (DoorDash/UberEats/Grubhub/Yelp/Facebook)
@@ -203,9 +205,12 @@ async function crawlSingleRestaurant(
               sourceType: currentSourceType,
               tier: 'static_pdf',
               text: staticRes.text,
-              cachePath: staticRes.cachePath,
+              cachePath: keepMedia ? staticRes.cachePath : undefined,
               pageCount: staticRes.pageCount,
             });
+            if (!keepMedia && staticRes.cachePath) {
+              fs.rmSync(staticRes.cachePath, { force: true });
+            }
             capturedCleanText = true;
           } else if (staticRes.cachePath && ocrBudgetRemaining > 0) {
             onProgress?.(
@@ -216,6 +221,7 @@ async function crawlSingleRestaurant(
               staticRes.cachePath,
               ocrBudgetRemaining,
               budget,
+              { keepMedia },
             );
             ocrBudgetRemaining -= ocrRes.pagesProcessed;
             ocrPagesProcessed += ocrRes.pagesProcessed;
@@ -225,11 +231,13 @@ async function crawlSingleRestaurant(
                 sourceType: currentSourceType,
                 tier: 'vision_ocr',
                 text: ocrRes.transcript,
-                cachePath: staticRes.cachePath,
+                cachePath: keepMedia ? staticRes.cachePath : undefined,
                 pageCount: ocrRes.pagesProcessed,
               });
               capturedCleanText = true;
             }
+          } else if (!keepMedia && staticRes.cachePath) {
+            fs.rmSync(staticRes.cachePath, { force: true });
           }
           continue;
         }
@@ -246,6 +254,7 @@ async function crawlSingleRestaurant(
               staticRes.cachePath,
               staticRes.kind,
               budget,
+              { keepMedia },
             );
             ocrBudgetRemaining -= ocrRes.pagesProcessed;
             ocrPagesProcessed += ocrRes.pagesProcessed;
@@ -255,10 +264,12 @@ async function crawlSingleRestaurant(
                 sourceType: currentSourceType,
                 tier: 'vision_ocr',
                 text: ocrRes.transcript,
-                cachePath: staticRes.cachePath,
+                cachePath: keepMedia ? staticRes.cachePath : undefined,
                 pageCount: 1,
               });
             }
+          } else if (!keepMedia && staticRes.cachePath) {
+            fs.rmSync(staticRes.cachePath, { force: true });
           }
           continue;
         }
@@ -473,10 +484,19 @@ export async function runCrawlStage(
     onlyFailed?: boolean;
     force?: boolean;
     concurrency?: number;
+    keepMedia?: boolean;
     restaurantIds?: number[];
+    shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
 ): Promise<CrawlStageSummary> {
+  const recovered = store.recoverStuckRunningJobs('crawl');
+  if (recovered > 0) {
+    options.onProgress?.(
+      `Recovered ${recovered} interrupted crawl job(s) back to pending.`,
+    );
+  }
+
   const targets = store.getRestaurantsForStage('crawl', {
     limit: options.limit,
     onlyGolden: options.onlyGolden,
@@ -499,6 +519,7 @@ export async function runCrawlStage(
 
   const rateLimiter = new DomainRateLimiter();
   const robots = new RobotsCache();
+  const keepMedia = options.keepMedia ?? config.keepMediaCache;
   const concurrency = Math.max(
     1,
     Math.min(options.concurrency ?? config.crawlConcurrency, targets.length),
@@ -509,7 +530,7 @@ export async function runCrawlStage(
 
   const worker = async () => {
     while (true) {
-      if (budgetTripped) return;
+      if (budgetTripped || options.shouldStop?.()) return;
       const idx = cursor++;
       if (idx >= targets.length) return;
 
@@ -524,6 +545,7 @@ export async function runCrawlStage(
           rateLimiter,
           robots,
           budget,
+          keepMedia,
           options.onProgress,
         );
         summary.snapshotsSaved += res.snapshotsSaved;

@@ -135,6 +135,35 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\bqueen\s+of\s+apostles\b/i,
   /\bkiosk\b/i,
   /\b6\s+to\s+late\b/i,
+  // County-wide SCC tech campuses, universities, clubs & corporate foodservice
+  /\bnvidia\b/i,
+  /\bintel\b/i,
+  /\blinkedin\b/i,
+  /\bnetflix\b/i,
+  /\bapplied\s*materials\b/i,
+  /\blockheed\s*martin\b/i,
+  /\bsalesforce\b/i,
+  /\bstanford\s*(university|hospital|health|dining|athletics|faculty)\b/i,
+  /\bsjsu\b/i,
+  /\bsan\s*jose\s*state\b/i,
+  /\bsanta\s*clara\s*univ/i,
+  /\beurest\b/i,
+  /\bguckenheimer\b/i,
+  /\bflik\s*(international|hospitality)\b/i,
+  /\bcanteen\s*(vending|dining)\b/i,
+  /\bcountry\s*club\b/i,
+  /\bgolf\s*(club|course|links)\b/i,
+  /\bswim\s*club\b/i,
+  /\bymca\b/i,
+  /\bchild\s*care\b/i,
+  /\bchildcare\b/i,
+  /\bmontessori\b/i,
+  /\bbowling\b/i,
+  /\bmarina\b/i,
+  /\bfairgrounds?\b/i,
+  /\bshell\s*station\b/i,
+  /\bquick\s*stop\b/i,
+  /\bquik\s*stop\b/i,
 ];
 
 /**
@@ -165,6 +194,7 @@ export function parseCoord(raw: string | undefined): number | null {
 /**
  * Normalize raw SCC DEH rows, remove non-restaurants, and collapse duplicate
  * permits at the same address (normalized name overlap + <= 75m proximity).
+ * Uses postal_code buckets so full-county deduplication runs in O(N) instead of O(N^2).
  */
 export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
   accepted: CleanSeedRestaurant[];
@@ -203,23 +233,31 @@ export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
   candidates.sort((a, b) => a.external_id.localeCompare(b.external_id));
 
   const accepted: CleanSeedRestaurant[] = [];
+  const byZip = new Map<string, Array<{ record: CleanSeedRestaurant; normAddr: string }>>();
+
   for (const cand of candidates) {
     const candAddr = normalizeText(cand.address);
+    const zipKey = cand.postal_code || '__no_zip__';
+    let bucket = byZip.get(zipKey);
+    if (!bucket) {
+      bucket = [];
+      byZip.set(zipKey, bucket);
+    }
+
     let isDuplicate = false;
 
-    for (const existing of accepted) {
-      const sameZip = cand.postal_code === existing.postal_code;
-      if (!sameZip) continue;
-
+    for (const entry of bucket) {
+      const existing = entry.record;
       const closeByGeo =
         cand.lat !== null &&
         cand.lng !== null &&
         existing.lat !== null &&
         existing.lng !== null &&
+        Math.abs(cand.lat - existing.lat) <= 0.001 &&
+        Math.abs(cand.lng - existing.lng) <= 0.001 &&
         haversineMeters(cand.lat, cand.lng, existing.lat, existing.lng) <= 75;
 
-      const sameAddress =
-        candAddr.length > 0 && candAddr === normalizeText(existing.address);
+      const sameAddress = candAddr.length > 0 && candAddr === entry.normAddr;
 
       if (!closeByGeo && !sameAddress) continue;
 
@@ -244,6 +282,7 @@ export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
       dedupedCount++;
     } else {
       accepted.push(cand);
+      bucket.push({ record: cand, normAddr: candAddr });
     }
   }
 

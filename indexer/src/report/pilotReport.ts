@@ -108,6 +108,7 @@ export function generatePilotReports(
               SUM(input_tokens) AS input_tokens,
               SUM(output_tokens) AS output_tokens,
               SUM(grounding_calls) AS grounding_calls,
+              SUM(serpapi_calls) AS serpapi_calls,
               SUM(estimated_cost_usd) AS cost_usd,
               SUM(duration_ms) AS duration_ms
        FROM run_metrics
@@ -119,6 +120,7 @@ export function generatePilotReports(
     input_tokens: number;
     output_tokens: number;
     grounding_calls: number;
+    serpapi_calls: number;
     cost_usd: number;
     duration_ms: number;
   }>;
@@ -126,6 +128,7 @@ export function generatePilotReports(
   const totalCostUsd = metricsRows.reduce((s, r) => s + (r.cost_usd ?? 0), 0);
   const totalInputTokens = metricsRows.reduce((s, r) => s + (r.input_tokens ?? 0), 0);
   const totalOutputTokens = metricsRows.reduce((s, r) => s + (r.output_tokens ?? 0), 0);
+  const totalSerpApiCalls = metricsRows.reduce((s, r) => s + (r.serpapi_calls ?? 0), 0);
   const totalDurationMs = metricsRows.reduce((s, r) => s + (r.duration_ms ?? 0), 0);
 
   const denominator = Math.max(1, extracted.length || crawled.length || withWebsite.length);
@@ -144,10 +147,10 @@ export function generatePilotReports(
     '',
     '| Stage | Count | % of Seeded |',
     '|---|---:|---:|',
-    `| Total Seeded Restaurants (${pilotList.length} pilot + ${goldenList.length} golden) | ${totalRestaurants} | 100.0% |`,
+    `| Total Seeded Restaurants (${pilotList.length} seeded + ${goldenList.length} golden) | ${totalRestaurants} | 100.0% |`,
     `| Website / Menu URL Resolved | ${withWebsite.length} | ${pct(withWebsite.length, totalRestaurants)} |`,
-    `| Menu Snapshot Captured (Tier 1–3) | ${crawled.length} | ${pct(crawled.length, totalRestaurants)} |`,
-    `| Structured Dishes Extracted | ${extracted.length} | ${pct(extracted.length, totalRestaurants)} |`,
+    `| Menu Snapshot Captured (Tier 1–4) | ${crawled.length} | ${pct(crawled.length, totalRestaurants)} |`,
+    `| Structured Dishes Extracted (>0 dishes) | ${extracted.length} | ${pct(extracted.length, totalRestaurants)} |`,
     `| Total Dishes Indexed (Main / All) | ${dishStats.main_dishes ?? 0} / ${dishStats.total_dishes ?? 0} | — |`,
     `| Dishes with Native Script / Diacritics | ${dishStats.with_native ?? 0} | ${pct(dishStats.with_native ?? 0, dishStats.total_dishes ?? 0)} |`,
     `| Dishes with Parsed Numeric Price | ${dishStats.with_price ?? 0} | ${pct(dishStats.with_price ?? 0, dishStats.total_dishes ?? 0)} |`,
@@ -188,16 +191,16 @@ export function generatePilotReports(
     '',
     '## 5. Bedrock Usage, Cost & 30k Scale Projection',
     '',
-    '| Stage | Processed | Input Tokens | Output Tokens | Grounding Calls | Est. Cost (USD) | Duration (s) |',
-    '|---|---:|---:|---:|---:|---:|---:|',
+    '| Stage | Processed | Input Tokens | Output Tokens | Grounding Calls | SerpApi Calls | Est. Cost (USD) | Duration (s) |',
+    '|---|---:|---:|---:|---:|---:|---:|---:|',
     ...(metricsRows.length > 0
       ? metricsRows.map(
           (m) =>
-            `| \`${m.stage}\` | ${m.processed} | ${m.input_tokens.toLocaleString()} | ${m.output_tokens.toLocaleString()} | ${m.grounding_calls} | \$${(m.cost_usd ?? 0).toFixed(4)} | ${((m.duration_ms ?? 0) / 1000).toFixed(1)} |`,
+            `| \`${m.stage}\` | ${m.processed} | ${m.input_tokens.toLocaleString()} | ${m.output_tokens.toLocaleString()} | ${m.grounding_calls} | ${m.serpapi_calls ?? 0} | \$${(m.cost_usd ?? 0).toFixed(4)} | ${((m.duration_ms ?? 0) / 1000).toFixed(1)} |`,
         )
-      : ['| *(no LLM runs recorded yet)* | 0 | 0 | 0 | 0 | \$0.0000 | 0.0 |']),
+      : ['| *(no LLM runs recorded yet)* | 0 | 0 | 0 | 0 | 0 | \$0.0000 | 0.0 |']),
     '',
-    `- **Total Recorded Spend:** \$${totalCostUsd.toFixed(4)} (${totalInputTokens.toLocaleString()} in / ${totalOutputTokens.toLocaleString()} out, ${(totalDurationMs / 1000).toFixed(1)} s)`,
+    `- **Total Recorded Spend:** \$${totalCostUsd.toFixed(4)} (${totalInputTokens.toLocaleString()} in / ${totalOutputTokens.toLocaleString()} out, ${totalSerpApiCalls} SerpApi calls, ${(totalDurationMs / 1000).toFixed(1)} s)`,
     `- **Budget Cap Configured:** \$${config.maxBudgetUsd.toFixed(2)}`,
     `- **Implied Cost per Indexed Restaurant:** \$${costPerRestaurant.toFixed(4)}`,
     `- **Projected 30,000-Restaurant Bay Area Scale Cost:** ~\$${projected30kUsd.toFixed(2)}`,

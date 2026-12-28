@@ -29,29 +29,78 @@ export interface PlaywrightFetchOutcome {
   discoveredMenuUrls: string[];
 }
 
+/**
+ * Simple FIFO async semaphore used to strictly cap concurrent Playwright pages
+ * (independent of higher static-HTTP crawl concurrency) so headless Chromium
+ * cannot OOM during multi-thousand restaurant runs.
+ */
+export class AsyncSemaphore {
+  private active = 0;
+  private readonly queue: Array<() => void> = [];
+
+  constructor(private readonly maxConcurrent: number) {}
+
+  public get inFlight(): number {
+    return this.active;
+  }
+
+  public async acquire(): Promise<void> {
+    if (this.active < this.maxConcurrent) {
+      this.active++;
+      return;
+    }
+    await new Promise<void>((resolve) => this.queue.push(resolve));
+    this.active++;
+  }
+
+  public release(): void {
+    this.active = Math.max(0, this.active - 1);
+    const next = this.queue.shift();
+    if (next) next();
+  }
+}
+
 let sharedBrowser: Browser | null = null;
+let browserPagesServed = 0;
+let browserLaunchPromise: Promise<Browser> | null = null;
+const playwrightSemaphore = new AsyncSemaphore(config.playwrightConcurrency);
 
 async function getBrowser(): Promise<Browser> {
   if (sharedBrowser && sharedBrowser.isConnected()) {
     return sharedBrowser;
   }
-  sharedBrowser = await chromium.launch({
-    headless: true,
-    executablePath: config.chromiumExecutablePath,
-    args: [
-      '--no-sandbox',
-      '--disable-setuid-sandbox',
-      '--disable-dev-shm-usage',
-      '--disable-gpu',
-    ],
-  });
-  return sharedBrowser;
+  if (!browserLaunchPromise) {
+    browserLaunchPromise = chromium
+      .launch({
+        headless: true,
+        executablePath: config.chromiumExecutablePath,
+        args: [
+          '--no-sandbox',
+          '--disable-setuid-sandbox',
+          '--disable-dev-shm-usage',
+          '--disable-gpu',
+        ],
+      })
+      .then((b) => {
+        sharedBrowser = b;
+        browserPagesServed = 0;
+        browserLaunchPromise = null;
+        return b;
+      })
+      .catch((err) => {
+        browserLaunchPromise = null;
+        throw err;
+      });
+  }
+  return browserLaunchPromise;
 }
 
 export async function closePlaywrightBrowser(): Promise<void> {
   if (sharedBrowser) {
-    await sharedBrowser.close().catch(() => {});
+    const b = sharedBrowser;
     sharedBrowser = null;
+    browserPagesServed = 0;
+    await b.close().catch(() => {});
   }
 }
 
@@ -176,77 +225,81 @@ export async function fetchWithPlaywright(
   }
   await rateLimiter.wait(parsed.hostname);
 
-  const browser = await getBrowser();
-  const context = await browser.newContext({
-    userAgent: config.browserUserAgent,
-    viewport: { width: 1366, height: 900 },
-    locale: 'en-US',
-  });
-
-  const page = await context.newPage();
-  const jsonSnippets: string[] = [];
-  const discoveredMenuUrls = new Set<string>();
-
-  const recordDiscoveredUrl = (candidate: string) => {
-    if (!candidate || candidate === url) return;
-    try {
-      const u = new URL(candidate);
-      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-      if (isRejectedDomain(u.toString())) return;
-      const st = classifyHostSourceType(u.toString());
-      if (isCrawlableSourceType(st)) {
-        discoveredMenuUrls.add(u.toString());
-      }
-    } catch {
-      // ignore
-    }
-  };
-
-  // Capture popup tabs opened by JS "Order Online" / "Ordering" buttons (e.g. Toast/Square)
-  context.on('page', async (popup) => {
-    try {
-      await popup.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-      const popupUrl = popup.url();
-      if (popupUrl && popupUrl !== 'about:blank') {
-        recordDiscoveredUrl(popupUrl);
-      }
-    } finally {
-      await popup.close().catch(() => {});
-    }
-  });
-
-  await page.route('**/*', (route) => {
-    const rt = route.request().resourceType();
-    if (rt === 'media' || rt === 'font') {
-      return route.abort();
-    }
-    return route.continue();
-  });
-
-  page.on('response', async (response) => {
-    try {
-      const ct = (response.headers()['content-type'] ?? '').toLowerCase();
-      if (!ct.includes('application/json') && !ct.includes('+json')) return;
-      const reqUrl = response.url();
-      if (/(google-analytics|sentry|segment|facebook|doubleclick|gtag)/i.test(reqUrl)) {
-        return;
-      }
-      const len = Number(response.headers()['content-length'] ?? '0');
-      if (len > 4_000_000) return;
-      const body = await response.text();
-      if (body.length < 200 || body.length > 4_000_000) return;
-      if (!/(menu|item|dish|product|category|price|entree)/i.test(body)) return;
-      const parsedJson = JSON.parse(body);
-      const extracted = extractDishesFromJsonPayload(parsedJson);
-      if (extracted.length >= 5) {
-        jsonSnippets.push(extracted.join('\n'));
-      }
-    } catch {
-      // ignore
-    }
-  });
+  await playwrightSemaphore.acquire();
+  let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
 
   try {
+    const browser = await getBrowser();
+    browserPagesServed++;
+    context = await browser.newContext({
+      userAgent: config.browserUserAgent,
+      viewport: { width: 1366, height: 900 },
+      locale: 'en-US',
+    });
+
+    const page = await context.newPage();
+    const jsonSnippets: string[] = [];
+    const discoveredMenuUrls = new Set<string>();
+
+    const recordDiscoveredUrl = (candidate: string) => {
+      if (!candidate || candidate === url) return;
+      try {
+        const u = new URL(candidate);
+        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+        if (isRejectedDomain(u.toString())) return;
+        const st = classifyHostSourceType(u.toString());
+        if (isCrawlableSourceType(st)) {
+          discoveredMenuUrls.add(u.toString());
+        }
+      } catch {
+        // ignore
+      }
+    };
+
+    // Capture popup tabs opened by JS "Order Online" / "Ordering" buttons (e.g. Toast/Square)
+    context.on('page', async (popup) => {
+      try {
+        await popup.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        const popupUrl = popup.url();
+        if (popupUrl && popupUrl !== 'about:blank') {
+          recordDiscoveredUrl(popupUrl);
+        }
+      } finally {
+        await popup.close().catch(() => {});
+      }
+    });
+
+    await page.route('**/*', (route) => {
+      const rt = route.request().resourceType();
+      if (rt === 'media' || rt === 'font') {
+        return route.abort();
+      }
+      return route.continue();
+    });
+
+    page.on('response', async (response) => {
+      try {
+        const ct = (response.headers()['content-type'] ?? '').toLowerCase();
+        if (!ct.includes('application/json') && !ct.includes('+json')) return;
+        const reqUrl = response.url();
+        if (/(google-analytics|sentry|segment|facebook|doubleclick|gtag)/i.test(reqUrl)) {
+          return;
+        }
+        const len = Number(response.headers()['content-length'] ?? '0');
+        if (len > 4_000_000) return;
+        const body = await response.text();
+        if (body.length < 200 || body.length > 4_000_000) return;
+        if (!/(menu|item|dish|product|category|price|entree)/i.test(body)) return;
+        const parsedJson = JSON.parse(body);
+        const extracted = extractDishesFromJsonPayload(parsedJson);
+        if (extracted.length >= 5) {
+          jsonSnippets.push(extracted.join('\n'));
+        }
+      } catch {
+        // ignore
+      }
+    });
+
     const navRes = await page.goto(url, {
       waitUntil: 'domcontentloaded',
       timeout: config.playwrightTimeoutMs,
@@ -387,7 +440,16 @@ export async function fetchWithPlaywright(
       discoveredMenuUrls: Array.from(discoveredMenuUrls),
     };
   } finally {
-    await context.close().catch(() => {});
+    if (context) {
+      await context.close().catch(() => {});
+    }
+    const shouldRecycle =
+      browserPagesServed >= config.playwrightRecycleEveryPages &&
+      playwrightSemaphore.inFlight <= 1;
+    if (shouldRecycle) {
+      await closePlaywrightBrowser();
+    }
+    playwrightSemaphore.release();
   }
 }
 

@@ -6,6 +6,7 @@ import { MenuStore } from './db/store.js';
 import { runSeedStage } from './seed/sccSocrata.js';
 import { runResolveStage } from './discover/urlResolver.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
+import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
 import { runExtractStage } from './extract/dishExtractor.js';
 import { formatQueryResultsTable, queryIndex } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
@@ -22,30 +23,70 @@ function parseIntOpt(val?: string): number | undefined {
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
 }
 
+function parseNonNegIntOpt(val?: string): number | undefined {
+  if (val === undefined || val === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? Math.floor(n) : undefined;
+}
+
 function parseFloatOpt(val?: string): number | undefined {
   if (!val) return undefined;
   const n = Number(val);
   return Number.isFinite(n) && n > 0 ? n : undefined;
 }
 
+function createInterruptController(): {
+  shouldStop: () => boolean;
+  detach: () => void;
+} {
+  let stopping = false;
+  const handler = (sig: NodeJS.Signals) => {
+    if (stopping) {
+      console.error(`\nReceived second ${sig}; exiting immediately.`);
+      process.exit(130);
+    }
+    stopping = true;
+    console.warn(
+      `\nReceived ${sig} — finishing active items and checkpointing metrics before exit...`,
+    );
+  };
+  process.on('SIGINT', handler);
+  process.on('SIGTERM', handler);
+  return {
+    shouldStop: () => stopping,
+    detach: () => {
+      process.off('SIGINT', handler);
+      process.off('SIGTERM', handler);
+    },
+  };
+}
+
 const program = new Command();
 program
   .name('indexer')
   .description('Standalone Bay Area Menu Indexer CLI')
-  .version('0.1.0')
+  .version('0.2.0')
   .option('--db <path>', 'Override SQLite database path');
 
 program
   .command('seed')
-  .description('Stage 1: Seed 150 stratified San Jose restaurants from SCC DEH + 18 golden edge cases')
+  .description(
+    'Stage 1: Seed 150 stratified San Jose restaurants (default) or all Santa Clara County restaurants (--all) + 18 golden edge cases',
+  )
+  .option('--all', 'Seed all eligible Santa Clara County DEH restaurants (no 150-row pilot cap)')
+  .option('--city <city>', 'Filter SCC DEH seed to a specific city (e.g. SUNNYVALE, CUPERTINO)')
+  .option('--zip <zip>', 'Filter SCC DEH seed to a specific 5-digit ZIP code')
   .option('--skip-scc', 'Only seed the golden edge-case restaurants')
-  .option('--salt <seed>', 'Deterministic sampling salt', 'sj-pilot-v1')
+  .option('--salt <seed>', 'Deterministic sampling salt (pilot mode)', 'sj-pilot-v1')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
     const start = Date.now();
     try {
       const summary = await runSeedStage(store, {
         skipScc: Boolean(opts.skipScc),
+        all: Boolean(opts.all),
+        city: opts.city,
+        zip: opts.zip,
         seedSalt: opts.salt,
       });
       console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
@@ -71,6 +112,8 @@ program
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
     const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const interrupt = createInterruptController();
+    let processed = 0;
 
     try {
       const summary = await runResolveStage(store, budget, {
@@ -80,18 +123,10 @@ program
         force: Boolean(opts.force),
         skipOverture: Boolean(opts.skipOverture),
         skipGrounding: Boolean(opts.skipGrounding),
+        shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'resolve',
-        restaurants_processed: summary.processed,
-        input_tokens: budget.inputTokens,
-        output_tokens: budget.outputTokens,
-        grounding_calls: budget.groundingCalls,
-        estimated_cost_usd: budget.sessionCostUsd,
-        duration_ms: Date.now() - start,
-      });
+      processed = summary.processed;
       console.log('\nResolve summary:', JSON.stringify(summary, null, 2));
       console.log(
         `Session cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
@@ -104,18 +139,34 @@ program
         throw err;
       }
     } finally {
+      if (processed > 0 || budget.sessionCostUsd > 0 || budget.groundingCalls > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'resolve',
+          restaurants_processed: processed,
+          input_tokens: budget.inputTokens,
+          output_tokens: budget.outputTokens,
+          grounding_calls: budget.groundingCalls,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
       store.close();
     }
   });
 
 program
   .command('crawl')
-  .description('Stage 3: Tiered menu acquisition (Static HTML/PDF -> Playwright -> Vision OCR)')
+  .description('Stage 3: Tiered menu acquisition (Static HTML/PDF -> Playwright -> Vision OCR -> optional Tier 4 SerpApi)')
   .option('--limit <n>', 'Limit number of restaurants to crawl')
   .option('--golden-only', 'Only crawl golden edge-case restaurants')
   .option('--only-failed', 'Only retry failed crawl jobs')
   .option('--force', 'Re-crawl even if already crawled')
   .option('--concurrency <n>', 'Parallel restaurant workers')
+  .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR transcript is saved')
+  .option('--use-serpapi', 'Run quota-capped Tier 4 SerpApi backfill for failed/missed restaurants after crawl')
+  .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls when --use-serpapi is enabled')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -123,6 +174,8 @@ program
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
     const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const interrupt = createInterruptController();
+    let processed = 0;
 
     try {
       const summary = await runCrawlStage(store, budget, {
@@ -131,21 +184,49 @@ program
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
         concurrency: parseIntOpt(opts.concurrency),
+        keepMedia: opts.keepMedia ? true : undefined,
+        shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'crawl',
-        restaurants_processed: summary.processed,
-        input_tokens: budget.inputTokens,
-        output_tokens: budget.outputTokens,
-        grounding_calls: 0,
-        estimated_cost_usd: budget.sessionCostUsd,
-        duration_ms: Date.now() - start,
-      });
+      processed = summary.processed;
       console.log('\nCrawl summary:', JSON.stringify(summary, null, 2));
+
+      if (opts.useSerpapi && !interrupt.shouldStop()) {
+        const serpStart = Date.now();
+        const serpBudget = new BudgetTracker(capUsd, budget.totalSpentUsd);
+        let serpProcessed = 0;
+        let serpCalls = 0;
+        try {
+          const serpRes = await runSerpApiBackfillStage(store, serpBudget, {
+            limit: parseIntOpt(opts.limit),
+            onlyGolden: Boolean(opts.goldenOnly),
+            maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
+            keepMedia: opts.keepMedia ? true : undefined,
+            shouldStop: interrupt.shouldStop,
+            onProgress: (m) => console.log(m),
+          });
+          serpProcessed = serpRes.processed;
+          serpCalls = serpRes.serpApiCalls;
+          console.log('\nSerpApi backfill summary:', JSON.stringify(serpRes, null, 2));
+        } finally {
+          if (serpProcessed > 0 || serpCalls > 0 || serpBudget.sessionCostUsd > 0) {
+            store.recordRunMetrics({
+              run_id: runId,
+              stage: 'backfill_serpapi',
+              restaurants_processed: serpProcessed,
+              input_tokens: serpBudget.inputTokens,
+              output_tokens: serpBudget.outputTokens,
+              grounding_calls: 0,
+              serpapi_calls: serpCalls,
+              estimated_cost_usd: serpBudget.sessionCostUsd,
+              duration_ms: Date.now() - serpStart,
+            });
+          }
+        }
+      }
+
       console.log(
-        `Session cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
+        `Session crawl cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
       );
     } catch (err) {
       if (err instanceof BudgetCapError) {
@@ -155,6 +236,82 @@ program
         throw err;
       }
     } finally {
+      if (processed > 0 || budget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'crawl',
+          restaurants_processed: processed,
+          input_tokens: budget.inputTokens,
+          output_tokens: budget.outputTokens,
+          grounding_calls: 0,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
+      store.close();
+    }
+  });
+
+program
+  .command('backfill-serpapi')
+  .description(
+    'Stage 3B (Opt-in): Quota-capped Tier 4 SerpApi Google Place Menu backfill for golden/no_website/blocked/empty restaurants',
+  )
+  .option('--limit <n>', 'Max restaurants to inspect')
+  .option('--golden-only', 'Only backfill golden edge-case restaurants')
+  .option('--force', 'Re-attempt even if previously missed or already has a SerpApi snapshot')
+  .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls for this run', String(config.maxSerpApiCalls))
+  .option('--keep-media', 'Keep raw downloaded Google menu photos after OCR')
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD (for Google menu photo OCR)')
+  .action(async (opts) => {
+    const store = openStore(program.opts().db);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const start = Date.now();
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const interrupt = createInterruptController();
+    let processed = 0;
+    let serpCalls = 0;
+
+    try {
+      const summary = await runSerpApiBackfillStage(store, budget, {
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        force: Boolean(opts.force),
+        maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
+        keepMedia: opts.keepMedia ? true : undefined,
+        shouldStop: interrupt.shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = summary.processed;
+      serpCalls = summary.serpApiCalls;
+      console.log('\nSerpApi backfill summary:', JSON.stringify(summary, null, 2));
+      console.log(
+        `SerpApi calls: ${serpCalls} | Bedrock OCR cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
+      );
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      if (processed > 0 || serpCalls > 0 || budget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'backfill_serpapi',
+          restaurants_processed: processed,
+          input_tokens: budget.inputTokens,
+          output_tokens: budget.outputTokens,
+          grounding_calls: 0,
+          serpapi_calls: serpCalls,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
       store.close();
     }
   });
@@ -166,6 +323,7 @@ program
   .option('--golden-only', 'Only extract golden edge-case restaurants')
   .option('--only-failed', 'Only retry failed extract jobs')
   .option('--force', 'Re-extract even if snapshot hash is unchanged')
+  .option('--concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -173,6 +331,8 @@ program
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
     const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const interrupt = createInterruptController();
+    let processed = 0;
 
     try {
       const summary = await runExtractStage(store, budget, {
@@ -180,18 +340,11 @@ program
         onlyGolden: Boolean(opts.goldenOnly),
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
+        concurrency: parseIntOpt(opts.concurrency),
+        shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'extract',
-        restaurants_processed: summary.processed,
-        input_tokens: budget.inputTokens,
-        output_tokens: budget.outputTokens,
-        grounding_calls: 0,
-        estimated_cost_usd: budget.sessionCostUsd,
-        duration_ms: Date.now() - start,
-      });
+      processed = summary.processed;
       console.log('\nExtract summary:', JSON.stringify(summary, null, 2));
       console.log(
         `Session cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
@@ -204,85 +357,219 @@ program
         throw err;
       }
     } finally {
+      if (processed > 0 || budget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'extract',
+          restaurants_processed: processed,
+          input_tokens: budget.inputTokens,
+          output_tokens: budget.outputTokens,
+          grounding_calls: 0,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
       store.close();
     }
   });
 
+async function runSinglePipelineBatch(params: {
+  store: MenuStore;
+  runId: string;
+  capUsd: number;
+  limit?: number;
+  onlyGolden?: boolean;
+  crawlConcurrency?: number;
+  extractConcurrency?: number;
+  keepMedia?: boolean;
+  useSerpApi?: boolean;
+  serpApiRemaining?: { value: number };
+  shouldStop: () => boolean;
+}): Promise<{ workDone: number }> {
+  const {
+    store,
+    runId,
+    capUsd,
+    limit,
+    onlyGolden,
+    crawlConcurrency,
+    extractConcurrency,
+    keepMedia,
+    useSerpApi,
+    serpApiRemaining,
+    shouldStop,
+  } = params;
+  let workDone = 0;
+
+  if (!shouldStop()) {
+    console.log('\n=== Stage 2: Resolve ===');
+    const resolveStart = Date.now();
+    const resolveBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    let processed = 0;
+    try {
+      const resolveRes = await runResolveStage(store, resolveBudget, {
+        limit,
+        onlyGolden,
+        shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = resolveRes.processed;
+      workDone += processed;
+    } finally {
+      if (processed > 0 || resolveBudget.sessionCostUsd > 0 || resolveBudget.groundingCalls > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'resolve',
+          restaurants_processed: processed,
+          input_tokens: resolveBudget.inputTokens,
+          output_tokens: resolveBudget.outputTokens,
+          grounding_calls: resolveBudget.groundingCalls,
+          estimated_cost_usd: resolveBudget.sessionCostUsd,
+          duration_ms: Date.now() - resolveStart,
+        });
+      }
+    }
+  }
+
+  if (!shouldStop()) {
+    console.log('\n=== Stage 3: Crawl ===');
+    const crawlStart = Date.now();
+    const crawlBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    let processed = 0;
+    try {
+      const crawlRes = await runCrawlStage(store, crawlBudget, {
+        limit,
+        onlyGolden,
+        concurrency: crawlConcurrency,
+        keepMedia,
+        shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = crawlRes.processed;
+      workDone += processed;
+    } finally {
+      if (processed > 0 || crawlBudget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'crawl',
+          restaurants_processed: processed,
+          input_tokens: crawlBudget.inputTokens,
+          output_tokens: crawlBudget.outputTokens,
+          grounding_calls: 0,
+          estimated_cost_usd: crawlBudget.sessionCostUsd,
+          duration_ms: Date.now() - crawlStart,
+        });
+      }
+    }
+  }
+
+  if (useSerpApi && serpApiRemaining && serpApiRemaining.value >= 2 && !shouldStop()) {
+    console.log('\n=== Stage 3B: SerpApi Tier 4 Backfill ===');
+    const serpStart = Date.now();
+    const serpBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    let processed = 0;
+    let calls = 0;
+    try {
+      const serpRes = await runSerpApiBackfillStage(store, serpBudget, {
+        limit,
+        onlyGolden,
+        maxCalls: serpApiRemaining.value,
+        keepMedia,
+        shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = serpRes.processed;
+      calls = serpRes.serpApiCalls;
+      serpApiRemaining.value = Math.max(0, serpApiRemaining.value - calls);
+      workDone += serpRes.recoveredStructured + serpRes.recoveredPhotoOcr;
+    } finally {
+      if (processed > 0 || calls > 0 || serpBudget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'backfill_serpapi',
+          restaurants_processed: processed,
+          input_tokens: serpBudget.inputTokens,
+          output_tokens: serpBudget.outputTokens,
+          grounding_calls: 0,
+          serpapi_calls: calls,
+          estimated_cost_usd: serpBudget.sessionCostUsd,
+          duration_ms: Date.now() - serpStart,
+        });
+      }
+    }
+  }
+
+  if (!shouldStop()) {
+    console.log('\n=== Stage 4: Extract ===');
+    const extractStart = Date.now();
+    const extractBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    let processed = 0;
+    try {
+      const extractRes = await runExtractStage(store, extractBudget, {
+        limit,
+        onlyGolden,
+        concurrency: extractConcurrency,
+        shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = extractRes.processed;
+      workDone += processed;
+    } finally {
+      if (processed > 0 || extractBudget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'extract',
+          restaurants_processed: processed,
+          input_tokens: extractBudget.inputTokens,
+          output_tokens: extractBudget.outputTokens,
+          grounding_calls: 0,
+          estimated_cost_usd: extractBudget.sessionCostUsd,
+          duration_ms: Date.now() - extractStart,
+        });
+      }
+    }
+  }
+
+  return { workDone };
+}
+
 program
   .command('run-pilot')
-  .description('Run end-to-end pipeline: seed -> resolve -> crawl -> extract -> report -> export')
+  .description('Run end-to-end pilot pipeline: seed (150 + 18 golden) -> resolve -> crawl -> extract -> report -> export')
   .option('--limit <n>', 'Limit restaurants processed in resolve/crawl/extract (great for smoke tests)')
   .option('--golden-only', 'Run only on golden edge-case restaurants')
   .option('--concurrency <n>', 'Parallel crawl workers')
+  .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR')
+  .option('--use-serpapi', 'Enable quota-capped Tier 4 SerpApi backfill for failed/missed spots')
+  .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls', String(config.maxSerpApiCalls))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const limit = parseIntOpt(opts.limit);
-    const onlyGolden = Boolean(opts.goldenOnly);
+    const interrupt = createInterruptController();
 
     try {
-      console.log('=== Stage 1: Seed ===');
+      console.log('=== Stage 1: Seed (Pilot) ===');
       const seedRes = await runSeedStage(store);
       console.log(JSON.stringify(seedRes, null, 2));
 
-      console.log('\n=== Stage 2: Resolve ===');
-      const resolveStart = Date.now();
-      const resolveBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
-      const resolveRes = await runResolveStage(store, resolveBudget, {
-        limit,
-        onlyGolden,
-        onProgress: (m) => console.log(m),
-      });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'resolve',
-        restaurants_processed: resolveRes.processed,
-        input_tokens: resolveBudget.inputTokens,
-        output_tokens: resolveBudget.outputTokens,
-        grounding_calls: resolveBudget.groundingCalls,
-        estimated_cost_usd: resolveBudget.sessionCostUsd,
-        duration_ms: Date.now() - resolveStart,
-      });
-
-      console.log('\n=== Stage 3: Crawl ===');
-      const crawlStart = Date.now();
-      const crawlBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
-      const crawlRes = await runCrawlStage(store, crawlBudget, {
-        limit,
-        onlyGolden,
-        concurrency: parseIntOpt(opts.concurrency),
-        onProgress: (m) => console.log(m),
-      });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'crawl',
-        restaurants_processed: crawlRes.processed,
-        input_tokens: crawlBudget.inputTokens,
-        output_tokens: crawlBudget.outputTokens,
-        grounding_calls: 0,
-        estimated_cost_usd: crawlBudget.sessionCostUsd,
-        duration_ms: Date.now() - crawlStart,
-      });
-
-      console.log('\n=== Stage 4: Extract ===');
-      const extractStart = Date.now();
-      const extractBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
-      const extractRes = await runExtractStage(store, extractBudget, {
-        limit,
-        onlyGolden,
-        onProgress: (m) => console.log(m),
-      });
-      store.recordRunMetrics({
-        run_id: runId,
-        stage: 'extract',
-        restaurants_processed: extractRes.processed,
-        input_tokens: extractBudget.inputTokens,
-        output_tokens: extractBudget.outputTokens,
-        grounding_calls: 0,
-        estimated_cost_usd: extractBudget.sessionCostUsd,
-        duration_ms: Date.now() - extractStart,
+      await runSinglePipelineBatch({
+        store,
+        runId,
+        capUsd,
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        crawlConcurrency: parseIntOpt(opts.concurrency),
+        extractConcurrency: parseIntOpt(opts.extractConcurrency),
+        keepMedia: opts.keepMedia ? true : undefined,
+        useSerpApi: Boolean(opts.useSerpapi),
+        serpApiRemaining: {
+          value: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
+        },
+        shouldStop: interrupt.shouldStop,
       });
 
       console.log('\n=== Stage 5: Report & Export ===');
@@ -291,9 +578,127 @@ program
       console.log('Reports:', reportPaths);
       console.log('Exports:', exportPaths);
       console.log(
-        `Total cumulative spend: $${store.getTotalSpendUsd().toFixed(4)} / $${capUsd.toFixed(2)}`,
+        `Total cumulative spend: $${store.getTotalSpendUsd().toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getTotalSerpApiCalls()}`,
       );
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
     } finally {
+      interrupt.detach();
+      store.close();
+    }
+  });
+
+program
+  .command('run-all')
+  .description(
+    'Resumable chunked Santa Clara County pipeline: seed --all -> batched resolve/crawl/extract with SIGINT checkpointing -> report & export',
+  )
+  .option('--batch-size <n>', 'Restaurants processed per resumable batch', '500')
+  .option('--max-batches <n>', 'Optional max batches to execute in this invocation')
+  .option('--city <city>', 'Optional single-city filter for SCC seed')
+  .option('--zip <zip>', 'Optional single-ZIP filter for SCC seed')
+  .option('--skip-seed', 'Skip re-fetching SCC DEH seed (resume existing DB directly)')
+  .option('--crawl-concurrency <n>', 'Parallel crawl workers', String(config.crawlConcurrency))
+  .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR')
+  .option('--use-serpapi', 'Enable quota-capped Tier 4 SerpApi backfill for failed/missed spots')
+  .option('--max-serpapi-calls <n>', 'Hard cap on total SerpApi API calls across batches', String(config.maxSerpApiCalls))
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
+  .action(async (opts) => {
+    const store = openStore(program.opts().db);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const batchSize = parseIntOpt(opts.batchSize) ?? 500;
+    const maxBatches = parseIntOpt(opts.maxBatches);
+    const serpApiRemaining = {
+      value: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
+    };
+    const interrupt = createInterruptController();
+
+    try {
+      const recovered = store.recoverStuckRunningJobs();
+      if (recovered > 0) {
+        console.log(`Recovered ${recovered} stuck running job(s) from prior run.`);
+      }
+
+      if (!opts.skipSeed) {
+        console.log('=== Stage 1: Seed (Santa Clara County All) ===');
+        const seedRes = await runSeedStage(store, {
+          all: true,
+          city: opts.city,
+          zip: opts.zip,
+        });
+        console.log(
+          JSON.stringify(
+            {
+              mode: seedRes.mode,
+              rawFetched: seedRes.rawFetched,
+              filteredOut: seedRes.filteredOut,
+              deduped: seedRes.deduped,
+              eligiblePool: seedRes.eligiblePool,
+              goldenUpserted: seedRes.goldenUpserted,
+              citiesCount: Object.keys(seedRes.byCity).length,
+            },
+            null,
+            2,
+          ),
+        );
+      }
+
+      let batchNum = 0;
+      while (!interrupt.shouldStop()) {
+        if (maxBatches && batchNum >= maxBatches) {
+          console.log(`Reached --max-batches (${maxBatches}); checkpointing and exiting cleanly.`);
+          break;
+        }
+        batchNum++;
+        console.log(
+          `\n================ Batch ${batchNum} (size=${batchSize}, spend=$${store.getTotalSpendUsd().toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
+        );
+
+        const { workDone } = await runSinglePipelineBatch({
+          store,
+          runId: `${runId}-b${batchNum}`,
+          capUsd,
+          limit: batchSize,
+          crawlConcurrency: parseIntOpt(opts.crawlConcurrency),
+          extractConcurrency: parseIntOpt(opts.extractConcurrency),
+          keepMedia: opts.keepMedia ? true : undefined,
+          useSerpApi: Boolean(opts.useSerpapi),
+          serpApiRemaining,
+          shouldStop: interrupt.shouldStop,
+        });
+
+        generatePilotReports(store);
+        if (workDone === 0) {
+          console.log('No remaining pending jobs — full Santa Clara County run complete.');
+          break;
+        }
+      }
+
+      console.log('\n=== Final Report & Export ===');
+      const reportPaths = generatePilotReports(store);
+      const exportPaths = exportToJsonl(store);
+      console.log('Reports:', reportPaths);
+      console.log('Exports:', exportPaths);
+      console.log(
+        `Total cumulative spend: $${store.getTotalSpendUsd().toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getTotalSerpApiCalls()}`,
+      );
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        generatePilotReports(store);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      interrupt.detach();
       store.close();
     }
   });

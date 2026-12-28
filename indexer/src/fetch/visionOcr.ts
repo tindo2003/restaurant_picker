@@ -135,16 +135,26 @@ async function renderPdfToJpegPages(
     .map((f) => path.join(outDir, f));
 }
 
+function safeRemovePath(targetPath: string): void {
+  try {
+    fs.rmSync(targetPath, { recursive: true, force: true });
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
 export async function ocrPdfFile(
   restaurantId: number,
   pdfPath: string,
   remainingPageBudget: number,
   budget: BudgetTracker,
+  options: { keepMedia?: boolean } = {},
 ): Promise<VisionOcrResult> {
   if (remainingPageBudget <= 0) {
     return { transcript: '', pagesProcessed: 0, fromCache: false };
   }
 
+  const keepMedia = options.keepMedia ?? config.keepMediaCache;
   const pdfBytes = fs.readFileSync(pdfPath);
   const hash = sha256(pdfBytes.toString('base64'));
   const cacheTxt = path.join(
@@ -154,6 +164,7 @@ export async function ocrPdfFile(
   );
 
   if (fs.existsSync(cacheTxt)) {
+    if (!keepMedia) safeRemovePath(pdfPath);
     const cached = fs.readFileSync(cacheTxt, 'utf8');
     return {
       transcript: cached,
@@ -168,49 +179,69 @@ export async function ocrPdfFile(
     `pages-${hash.slice(0, 12)}`,
   );
 
-  let pageFiles = await renderPdfToJpegPages(
-    pdfPath,
-    pagesDir,
-    remainingPageBudget,
-    140,
-  );
-
-  // If any page exceeds Bedrock's 4.2MB inline cap, re-render at 95 DPI
-  if (
-    pageFiles.some(
-      (f) => fs.statSync(f).size > config.bedrockInlineMediaCapBytes,
-    )
-  ) {
-    pageFiles = await renderPdfToJpegPages(
-      pdfPath,
-      pagesDir,
-      remainingPageBudget,
-      95,
-    );
-  }
-
-  const transcripts: string[] = [];
-  let pagesProcessed = 0;
-
-  for (let i = 0; i < pageFiles.length; i++) {
-    const imgPath = pageFiles[i];
-    const imgBytes = fs.readFileSync(imgPath);
-    if (imgBytes.length > config.bedrockInlineMediaCapBytes) {
-      continue;
+  try {
+    let pageFiles: string[];
+    try {
+      pageFiles = await renderPdfToJpegPages(
+        pdfPath,
+        pagesDir,
+        remainingPageBudget,
+        140,
+      );
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code;
+      if (code === 'ENOENT') {
+        throw new Error(
+          'pdftoppm not found on PATH (install poppler-utils to enable scanned PDF OCR)',
+        );
+      }
+      throw err;
     }
-    const text = await ocrSingleImageBuffer(imgBytes, 'jpeg', budget);
-    pagesProcessed++;
-    if (text) {
-      transcripts.push(`--- PAGE ${i + 1} ---\n${text}`);
+
+    // If any page exceeds Bedrock's 4.2MB inline cap, re-render at 95 DPI
+    if (
+      pageFiles.some(
+        (f) => fs.statSync(f).size > config.bedrockInlineMediaCapBytes,
+      )
+    ) {
+      pageFiles = await renderPdfToJpegPages(
+        pdfPath,
+        pagesDir,
+        remainingPageBudget,
+        95,
+      );
+    }
+
+    const transcripts: string[] = [];
+    let pagesProcessed = 0;
+
+    for (let i = 0; i < pageFiles.length; i++) {
+      const imgPath = pageFiles[i];
+      const imgBytes = fs.readFileSync(imgPath);
+      if (imgBytes.length > config.bedrockInlineMediaCapBytes) {
+        continue;
+      }
+      const text = await ocrSingleImageBuffer(imgBytes, 'jpeg', budget);
+      pagesProcessed++;
+      if (text) {
+        transcripts.push(`--- PAGE ${i + 1} ---\n${text}`);
+      }
+    }
+
+    const joined = transcripts.join('\n\n').trim();
+    if (joined) {
+      fs.mkdirSync(path.dirname(cacheTxt), { recursive: true });
+      fs.writeFileSync(cacheTxt, joined, 'utf8');
+    }
+
+    return { transcript: joined, pagesProcessed, fromCache: false };
+  } finally {
+    // Always delete temporary rendered page JPEGs after OCR finishes
+    safeRemovePath(pagesDir);
+    if (!keepMedia) {
+      safeRemovePath(pdfPath);
     }
   }
-
-  const joined = transcripts.join('\n\n').trim();
-  if (joined) {
-    fs.writeFileSync(cacheTxt, joined, 'utf8');
-  }
-
-  return { transcript: joined, pagesProcessed, fromCache: false };
 }
 
 export async function ocrImageFile(
@@ -218,33 +249,42 @@ export async function ocrImageFile(
   imagePath: string,
   format: 'jpeg' | 'png' | 'webp',
   budget: BudgetTracker,
+  options: { keepMedia?: boolean } = {},
 ): Promise<VisionOcrResult> {
-  const bytes = fs.readFileSync(imagePath);
-  if (
-    bytes.length < config.minMenuImageBytes ||
-    bytes.length > config.bedrockInlineMediaCapBytes
-  ) {
-    return { transcript: '', pagesProcessed: 0, fromCache: false };
-  }
+  const keepMedia = options.keepMedia ?? config.keepMediaCache;
+  try {
+    const bytes = fs.readFileSync(imagePath);
+    if (
+      bytes.length < config.minMenuImageBytes ||
+      bytes.length > config.bedrockInlineMediaCapBytes
+    ) {
+      return { transcript: '', pagesProcessed: 0, fromCache: false };
+    }
 
-  const hash = sha256(bytes.toString('base64'));
-  const cacheTxt = path.join(
-    config.cacheDir,
-    `r-${restaurantId}`,
-    `ocr-img-${hash.slice(0, 16)}.txt`,
-  );
+    const hash = sha256(bytes.toString('base64'));
+    const cacheTxt = path.join(
+      config.cacheDir,
+      `r-${restaurantId}`,
+      `ocr-img-${hash.slice(0, 16)}.txt`,
+    );
 
-  if (fs.existsSync(cacheTxt)) {
-    return {
-      transcript: fs.readFileSync(cacheTxt, 'utf8'),
-      pagesProcessed: 1,
-      fromCache: true,
-    };
-  }
+    if (fs.existsSync(cacheTxt)) {
+      return {
+        transcript: fs.readFileSync(cacheTxt, 'utf8'),
+        pagesProcessed: 1,
+        fromCache: true,
+      };
+    }
 
-  const text = await ocrSingleImageBuffer(bytes, format, budget);
-  if (text) {
-    fs.writeFileSync(cacheTxt, text, 'utf8');
+    const text = await ocrSingleImageBuffer(bytes, format, budget);
+    if (text) {
+      fs.mkdirSync(path.dirname(cacheTxt), { recursive: true });
+      fs.writeFileSync(cacheTxt, text, 'utf8');
+    }
+    return { transcript: text, pagesProcessed: 1, fromCache: false };
+  } finally {
+    if (!keepMedia) {
+      safeRemovePath(imagePath);
+    }
   }
-  return { transcript: text, pagesProcessed: 1, fromCache: false };
 }

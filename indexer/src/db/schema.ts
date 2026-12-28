@@ -127,9 +127,20 @@ export function initSchema(db: DatabaseSync): void {
       input_tokens INTEGER NOT NULL DEFAULT 0,
       output_tokens INTEGER NOT NULL DEFAULT 0,
       grounding_calls INTEGER NOT NULL DEFAULT 0,
+      serpapi_calls INTEGER NOT NULL DEFAULT 0,
       estimated_cost_usd REAL NOT NULL DEFAULT 0,
       duration_ms INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
+
+  // Non-destructive migration for existing menus.db files created before serpapi_calls
+  const cols = db
+    .prepare(`PRAGMA table_info(run_metrics)`)
+    .all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === 'serpapi_calls')) {
+    db.exec(
+      `ALTER TABLE run_metrics ADD COLUMN serpapi_calls INTEGER NOT NULL DEFAULT 0;`,
+    );
+  }
 }

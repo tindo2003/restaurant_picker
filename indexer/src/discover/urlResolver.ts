@@ -13,9 +13,10 @@ import {
   normalizeUrl,
 } from './hostPolicy.js';
 import {
-  loadOvertureSanJosePlaces,
+  buildOvertureSpatialIndex,
+  loadOverturePlaces,
   matchRestaurantToOverture,
-  type OverturePlace,
+  type OvertureSpatialIndex,
 } from './overture.js';
 import { assertSafeUrl } from '../fetch/robots.js';
 import type { HostSourceType, RestaurantRecord } from '../types.js';
@@ -158,10 +159,11 @@ export async function lookupWebsiteWithNovaGrounding(
 ): Promise<GroundingUrlResult> {
   budget.assertWithinBudget();
 
+  const cityLabel = restaurant.city?.trim() || 'Santa Clara County';
   const prompt = [
-    `Find the LIVE website or first-party online menu URL for this San Jose, CA restaurant:`,
+    `Find the LIVE website or first-party online menu URL for this ${cityLabel}, CA restaurant:`,
     `Name: ${restaurant.name}`,
-    `Address: ${restaurant.address}, ${restaurant.city}, CA ${restaurant.postal_code}`,
+    `Address: ${restaurant.address}, ${cityLabel}, CA ${restaurant.postal_code}`,
     restaurant.phone ? `Phone: ${restaurant.phone}` : '',
     '',
     'Search the web and return ONLY a JSON object with these exact keys:',
@@ -273,9 +275,17 @@ export async function runResolveStage(
     skipOverture?: boolean;
     skipGrounding?: boolean;
     restaurantIds?: number[];
+    shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
 ): Promise<ResolveStageSummary> {
+  const recovered = store.recoverStuckRunningJobs('resolve');
+  if (recovered > 0) {
+    options.onProgress?.(
+      `Recovered ${recovered} interrupted resolve job(s) back to pending.`,
+    );
+  }
+
   const targets = store.getRestaurantsForStage('resolve', {
     limit: options.limit,
     onlyGolden: options.onlyGolden,
@@ -300,15 +310,16 @@ export async function runResolveStage(
     return summary;
   }
 
-  let overturePlaces: OverturePlace[] = [];
+  let overtureIndex: OvertureSpatialIndex | null = null;
   if (!options.skipOverture) {
     try {
       options.onProgress?.(
-        `Loading Overture Maps Places (${config.overtureRelease}) for San Jose...`,
+        `Loading Overture Maps Places (${config.overtureRelease}) for Santa Clara County...`,
       );
-      overturePlaces = await loadOvertureSanJosePlaces();
+      const places = await loadOverturePlaces({ scope: 'scc' });
+      overtureIndex = buildOvertureSpatialIndex(places);
       options.onProgress?.(
-        `Loaded ${overturePlaces.length} Overture San Jose places with URLs.`,
+        `Loaded & spatially indexed ${places.length} Overture Santa Clara County places with URLs.`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -331,7 +342,7 @@ export async function runResolveStage(
 
   const worker = async () => {
     while (true) {
-      if (budgetTripped) return;
+      if (budgetTripped || options.shouldStop?.()) return;
       const idx = cursor++;
       if (idx >= targets.length) return;
       const r = targets[idx];
@@ -346,11 +357,10 @@ export async function runResolveStage(
 
       store.updateJob(r.id, 'resolve', 'running');
 
-      // 1. Try Overture Maps first (free, zero ToS caching conflict)
-      const ovMatch =
-        overturePlaces.length > 0
-          ? matchRestaurantToOverture(r, overturePlaces)
-          : null;
+      // 1. Try Overture Maps first (free, zero ToS caching conflict, O(1) spatial grid lookup)
+      const ovMatch = overtureIndex
+        ? matchRestaurantToOverture(r, overtureIndex)
+        : null;
 
       if (ovMatch && ovMatch.website_url && isCrawlableSourceType(ovMatch.source_type)) {
         const verifiedOv = await pickBestLiveCandidate([

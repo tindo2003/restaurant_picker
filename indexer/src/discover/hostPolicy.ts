@@ -106,6 +106,21 @@ export const REJECTED_JUNK_DOMAINS = [
   'safeway.com',
   'walgreens.com',
   'cvs.com',
+  // Travel guides & directory aggregators that list unrelated restaurants
+  'wanderlog.com',
+  'wheree.com',
+  'menuwithprice.com',
+  'menuswithprice.com',
+  'zomato.com',
+  'sluurpy.com',
+  'eater.com',
+  'theinfatuation.com',
+  'timeout.com',
+  'michelin.com',
+  'findglocal.com',
+  'cybo.com',
+  'birdeye.com',
+  'mapcarta.com',
 ];
 
 export const SPA_LIKELY_DOMAINS = [

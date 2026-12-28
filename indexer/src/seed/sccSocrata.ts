@@ -10,6 +10,7 @@ import {
 import { GOLDEN_SEED_RESTAURANTS } from './golden.js';
 
 export interface SeedSummary {
+  mode: 'pilot' | 'all';
   rawFetched: number;
   filteredOut: number;
   deduped: number;
@@ -17,20 +18,43 @@ export interface SeedSummary {
   pilotSampled: number;
   goldenUpserted: number;
   byZip: Record<string, number>;
+  byCity: Record<string, number>;
 }
 
-export async function fetchSccSanJosePilotRows(): Promise<RawSccBusiness[]> {
-  const allZips = PILOT_ZIP_GROUPS.flatMap((g) => g.zips);
-  const zipClauses = allZips.map((z) => `postal_code like '${z}%'`).join(' OR ');
-  const where = `upper(city)='SAN JOSE' AND (${zipClauses})`;
+function escapeSoqlLiteral(val: string): string {
+  return val.replace(/'/g, "''");
+}
 
+export async function fetchSccRows(options: {
+  all?: boolean;
+  city?: string;
+  zip?: string;
+} = {}): Promise<RawSccBusiness[]> {
+  const clauses: string[] = [];
+
+  if (options.all || options.city || options.zip) {
+    if (options.city) {
+      const cleanCity = escapeSoqlLiteral(options.city.trim().toUpperCase());
+      clauses.push(`upper(city)='${cleanCity}'`);
+    }
+    if (options.zip) {
+      const cleanZip = escapeSoqlLiteral(options.zip.trim().slice(0, 5));
+      clauses.push(`postal_code like '${cleanZip}%'`);
+    }
+  } else {
+    const allZips = PILOT_ZIP_GROUPS.flatMap((g) => g.zips);
+    const zipClauses = allZips.map((z) => `postal_code like '${z}%'`).join(' OR ');
+    clauses.push(`upper(city)='SAN JOSE' AND (${zipClauses})`);
+  }
+
+  const where = clauses.length > 0 ? clauses.join(' AND ') : null;
   const results: RawSccBusiness[] = [];
   const pageSize = 1000;
   let offset = 0;
 
   while (true) {
     const url = new URL(config.sccSocrataUrl);
-    url.searchParams.set('$where', where);
+    if (where) url.searchParams.set('$where', where);
     url.searchParams.set('$limit', String(pageSize));
     url.searchParams.set('$offset', String(offset));
     url.searchParams.set('$order', 'business_id ASC');
@@ -40,7 +64,7 @@ export async function fetchSccSanJosePilotRows(): Promise<RawSccBusiness[]> {
         Accept: 'application/json',
         'User-Agent': config.userAgent,
       },
-      signal: AbortSignal.timeout(20_000),
+      signal: AbortSignal.timeout(25_000),
     });
 
     if (!res.ok) {
@@ -56,22 +80,35 @@ export async function fetchSccSanJosePilotRows(): Promise<RawSccBusiness[]> {
   return results;
 }
 
+export async function fetchSccSanJosePilotRows(): Promise<RawSccBusiness[]> {
+  return fetchSccRows({ all: false });
+}
+
 export async function runSeedStage(
   store: MenuStore,
   options: {
     skipScc?: boolean;
+    all?: boolean;
+    city?: string;
+    zip?: string;
     seedSalt?: string;
   } = {},
 ): Promise<SeedSummary> {
+  const isAllMode = Boolean(options.all || options.city || options.zip);
   let rawFetched = 0;
   let filteredOut = 0;
   let deduped = 0;
   let eligiblePool = 0;
   let pilotSampled = 0;
   const byZip: Record<string, number> = {};
+  const byCity: Record<string, number> = {};
 
   if (!options.skipScc) {
-    const rawRows = await fetchSccSanJosePilotRows();
+    const rawRows = await fetchSccRows({
+      all: options.all,
+      city: options.city,
+      zip: options.zip,
+    });
     rawFetched = rawRows.length;
 
     const { accepted, filteredOutCount, dedupedCount } =
@@ -80,14 +117,16 @@ export async function runSeedStage(
     deduped = dedupedCount;
     eligiblePool = accepted.length;
 
-    const sampled = sampleStratifiedPilot(
-      accepted,
-      PILOT_ZIP_GROUPS,
-      options.seedSalt ?? 'sj-pilot-v1',
-    );
-    pilotSampled = sampled.length;
+    const selected = isAllMode
+      ? accepted
+      : sampleStratifiedPilot(
+          accepted,
+          PILOT_ZIP_GROUPS,
+          options.seedSalt ?? 'sj-pilot-v1',
+        );
+    pilotSampled = selected.length;
 
-    for (const r of sampled) {
+    for (const r of selected) {
       store.upsertRestaurant({
         external_id: r.external_id,
         source: 'scc_deh',
@@ -100,7 +139,12 @@ export async function runSeedStage(
         phone: r.phone,
         is_golden: false,
       });
-      byZip[r.postal_code] = (byZip[r.postal_code] ?? 0) + 1;
+      if (r.postal_code) {
+        byZip[r.postal_code] = (byZip[r.postal_code] ?? 0) + 1;
+      }
+      if (r.city) {
+        byCity[r.city] = (byCity[r.city] ?? 0) + 1;
+      }
     }
   }
 
@@ -169,6 +213,7 @@ export async function runSeedStage(
   }
 
   return {
+    mode: isAllMode ? 'all' : 'pilot',
     rawFetched,
     filteredOut,
     deduped: deduped + goldenMergedIntoScc,
@@ -176,5 +221,6 @@ export async function runSeedStage(
     pilotSampled,
     goldenUpserted: goldenUpserted + goldenMergedIntoScc,
     byZip,
+    byCity,
   };
 }
