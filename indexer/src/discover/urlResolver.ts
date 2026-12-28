@@ -19,6 +19,7 @@ import {
   type OvertureSpatialIndex,
 } from './overture.js';
 import { assertSafeUrl } from '../fetch/robots.js';
+import { AsyncSemaphore } from '../fetch/playwrightFetcher.js';
 import type { HostSourceType, RestaurantRecord } from '../types.js';
 
 export interface ResolveStageSummary {
@@ -90,33 +91,43 @@ async function isUrlReachable(rawUrl: string): Promise<boolean> {
   }
 }
 
-async function pickBestLiveCandidate(rawUrls: Array<string | null | undefined>): Promise<{
+async function pickBestLiveCandidate(
+  explicitUrls: Array<string | null | undefined>,
+  citationUrls: Array<string | null | undefined> = [],
+): Promise<{
   primaryUrl: string | null;
   primaryType: HostSourceType | null;
   fallbackUrl: string | null;
 }> {
-  const crawlable: Array<{ url: string; type: HostSourceType; prio: number }> = [];
   const marketplaces: string[] = [];
   const seen = new Set<string>();
 
-  for (const raw of rawUrls) {
-    const normalized = normalizeUrl(raw);
-    if (!normalized || seen.has(normalized) || isRejectedDomain(normalized)) {
-      continue;
+  const collectGroup = (rawList: Array<string | null | undefined>) => {
+    const crawlable: Array<{ url: string; type: HostSourceType; prio: number }> = [];
+    for (const raw of rawList) {
+      const normalized = normalizeUrl(raw);
+      if (!normalized || seen.has(normalized) || isRejectedDomain(normalized)) {
+        continue;
+      }
+      seen.add(normalized);
+      const type = classifyHostSourceType(normalized);
+      if (isCrawlableSourceType(type)) {
+        crawlable.push({ url: normalized, type, prio: hostPriority(type) });
+      } else if (type === 'third_party_marketplace') {
+        marketplaces.push(normalized);
+      }
     }
-    seen.add(normalized);
-    const type = classifyHostSourceType(normalized);
-    if (isCrawlableSourceType(type)) {
-      crawlable.push({ url: normalized, type, prio: hostPriority(type) });
-    } else if (type === 'third_party_marketplace') {
-      marketplaces.push(normalized);
-    }
-  }
+    crawlable.sort((a, b) => b.prio - a.prio);
+    return crawlable;
+  };
 
-  crawlable.sort((a, b) => b.prio - a.prio);
+  // Probe explicit official/ordering/link_hub URLs first; only fall back to raw citations if none are live
+  const explicitCrawlable = collectGroup(explicitUrls);
+  const citationCrawlable = collectGroup(citationUrls);
+  const ordered = [...explicitCrawlable, ...citationCrawlable].slice(0, 4);
 
-  // Pick the highest-priority LIVE crawlable URL
-  for (const cand of crawlable) {
+  // Pick the highest-priority LIVE crawlable URL (capped at 4 probes to avoid sequential stalls)
+  for (const cand of ordered) {
     if (await isUrlReachable(cand.url)) {
       return {
         primaryUrl: cand.url,
@@ -274,6 +285,8 @@ export async function runResolveStage(
     force?: boolean;
     skipOverture?: boolean;
     skipGrounding?: boolean;
+    concurrency?: number;
+    preloadedOvertureIndex?: OvertureSpatialIndex | null;
     restaurantIds?: number[];
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
@@ -310,8 +323,9 @@ export async function runResolveStage(
     return summary;
   }
 
-  let overtureIndex: OvertureSpatialIndex | null = null;
-  if (!options.skipOverture) {
+  let overtureIndex: OvertureSpatialIndex | null =
+    options.preloadedOvertureIndex ?? null;
+  if (!options.skipOverture && !overtureIndex) {
     try {
       options.onProgress?.(
         `Loading Overture Maps Places (${config.overtureRelease}) for Santa Clara County...`,
@@ -330,13 +344,17 @@ export async function runResolveStage(
   }
 
   const bedrockClient = options.skipGrounding ? null : createBedrockClient();
+  const groundingSemaphore = new AsyncSemaphore(config.groundingConcurrency);
 
   const recordType = (t: HostSourceType | null) => {
     const key = t ?? 'none';
     summary.bySourceType[key] = (summary.bySourceType[key] ?? 0) + 1;
   };
 
-  const concurrency = Math.max(1, Math.min(2, targets.length));
+  const concurrency = Math.max(
+    1,
+    Math.min(options.concurrency ?? config.resolveConcurrency, targets.length),
+  );
   let cursor = 0;
   let budgetTripped: Error | null = null;
 
@@ -389,21 +407,21 @@ export async function runResolveStage(
       // 2. Fallback to Bedrock nova_grounding when Overture missed, was dead, or only had marketplace
       if (bedrockClient) {
         try {
-          const grounded = await lookupWebsiteWithNovaGrounding(
-            bedrockClient,
-            r,
-            budget,
+          const grounded = await groundingSemaphore.use(() =>
+            lookupWebsiteWithNovaGrounding(bedrockClient, r, budget),
           );
 
-          const picked = await pickBestLiveCandidate([
-            grounded.official_url,
-            grounded.ordering_url,
-            grounded.link_hub_url,
-            ...grounded.citation_urls,
-            grounded.fallback_url,
-            ovMatch?.website_url ?? null,
-            ovMatch?.fallback_url ?? null,
-          ]);
+          const picked = await pickBestLiveCandidate(
+            [
+              grounded.official_url,
+              grounded.ordering_url,
+              grounded.link_hub_url,
+              grounded.fallback_url,
+              ovMatch?.website_url ?? null,
+              ovMatch?.fallback_url ?? null,
+            ],
+            grounded.citation_urls,
+          );
 
           if (picked.primaryUrl) {
             store.updateRestaurantResolution(r.id, {

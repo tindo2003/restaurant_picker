@@ -164,17 +164,164 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\bshell\s*station\b/i,
   /\bquick\s*stop\b/i,
   /\bquik\s*stop\b/i,
+  // Retail stores, gyms, Stanford dorms/dining halls & stadium suites found in county profile
+  /\bross\s*dress\s*for\s*less\b/i,
+  /\bt\.?j\.?\s*maxx\b/i,
+  /\bmarshalls\b/i,
+  /\bhomegoods\b/i,
+  /\b24\s*hour\s*fitness\b/i,
+  /\bplanet\s*fitness\b/i,
+  /\bla\s*fitness\b/i,
+  /\bequinox\b/i,
+  /\bbay\s*club\b/i,
+  /\bhome\s*depot\b/i,
+  /\blowe'?s\b/i,
+  /\bbest\s*buy\b/i,
+  /\bpetco\b/i,
+  /\bpetsmart\b/i,
+  /^st[\s-]/i,
+  /\bdining\s*hall\b/i,
+  /^suites?\b/i,
+  /\bconcessions?\b/i,
+  /\bballpark\b/i,
+  /\bclubhouse\b/i,
 ];
 
 /**
- * Returns true if the facility name looks like a non-restaurant
- * (convenience store, liquor store, school, hospital, storage/commissary, corporate cafe, etc.).
+ * Top ~25 highest-frequency national fast-food & coffee chains excluded by default
+ * so crawl/Bedrock budget focuses on local/independent & regional Bay Area spots.
+ * Intentionally KEEPS California/Bay Area/Asian chains (In-N-Out, Togo's, Round Table,
+ * Mountain Mike's, Pizza My Heart, 85°C, Paris Baguette, Din Tai Fung, Meet Fresh, L&L, boba chains).
  */
-export function isNonRestaurantName(name: string): boolean {
+const NATIONAL_CHAIN_PATTERNS: RegExp[] = [
+  /\bstarbucks\b/i,
+  /\bsubway\b/i,
+  /\bmcdonald'?s\b/i,
+  /\btaco\s*bell\b/i,
+  /\bjack\s*in\s*the\s*box\b/i,
+  /\bburger\s*king\b/i,
+  /\bwendy'?s\b/i,
+  /\b(kfc|kentucky\s*fried\s*chicken)\b/i,
+  /\bcarl'?s\s*jr\b/i,
+  /\bpanda\s*express\b/i,
+  /\bchipotle\b/i,
+  /\bdomino'?s\b/i,
+  /\bpizza\s*hut\b/i,
+  /\bpapa\s*john'?s\b/i,
+  /\blittle\s*caesars?\b/i,
+  /\bwingstop\b/i,
+  /\bdunkin'?\b/i,
+  /\bpeet'?s\s*coffee\b/i,
+  /\bjamba(\s*juice)?\b/i,
+  /\bbaskin[\s-]*robbins\b/i,
+  /\bdairy\s*queen\b/i,
+  /\bpopeyes\b/i,
+  /\bchick[\s-]*fil[\s-]*a\b/i,
+  /\bpanera\s*bread\b/i,
+  /\bdenny'?s\b/i,
+  /\bihop\b/i,
+  /\barby'?s\b/i,
+  /\bdel\s*taco\b/i,
+  /\bfive\s*guys\b/i,
+  /\bjersey\s*mike'?s\b/i,
+  /\bjimmy\s*john'?s\b/i,
+  /\bkrispy\s*kreme\b/i,
+  /\bcold\s*stone\b/i,
+  /\bsee'?s\s*candies\b/i,
+];
+
+const STANFORD_GREEK_OR_DORM_RE =
+  /\b(alpha|beta|gamma|delta|epsilon|zeta|eta|theta|iota|kappa|lambda|mu|nu|xi|omicron|pi|rho|sigma|tau|upsilon|phi|chi|psi|omega|muwekma|slavianski|storey|lomita|jerry|zap|branner|wilbur|stern|florence\s*moore|lagunita|robles?|toyon|mirrielees|escondido\s*village)\b/i;
+
+const VALID_SCC_CITIES = new Set([
+  'ALVISO',
+  'CAMPBELL',
+  'COYOTE',
+  'CUPERTINO',
+  'GILROY',
+  'LOS ALTOS',
+  'LOS ALTOS HILLS',
+  'LOS GATOS',
+  'MILPITAS',
+  'MONTE SERENO',
+  'MORGAN HILL',
+  'MOUNTAIN VIEW',
+  'PALO ALTO',
+  'SAN JOSE',
+  'SAN MARTIN',
+  'SANTA CLARA',
+  'SARATOGA',
+  'STANFORD',
+  'SUNNYVALE',
+]);
+
+export function normalizeCityName(raw: string | undefined): string {
+  const upper = (raw ?? 'SAN JOSE').trim().toUpperCase().replace(/\s+/g, ' ');
+  if (upper === 'MOUNTIAN VIEW' || upper === 'MTN VIEW' || upper === 'MT VIEW') {
+    return 'MOUNTAIN VIEW';
+  }
+  if (upper === 'SAN JOSE CA') return 'SAN JOSE';
+  return upper;
+}
+
+/**
+ * Checks whether a 5-digit ZIP belongs to Santa Clara County (filters out-of-county
+ * commissaries/caterers registered in NYC/LA/Livermore/Hollister or 4-digit typos).
+ */
+export function isSantaClaraCountyZip(zip: string): boolean {
+  if (!/^\d{5}$/.test(zip)) return false;
+  const n = Number(zip);
+  if (n === 94022 || n === 94024 || n === 94028 || n === 94035) return true;
+  if (n >= 94039 && n <= 94043) return true;
+  if (n >= 94085 && n <= 94089) return true;
+  if (n >= 94301 && n <= 94309) return true;
+  if (n === 95002 || n === 95008 || n === 95009 || n === 95011) return true;
+  if (n >= 95013 && n <= 95015) return true;
+  if (n === 95020 || n === 95021 || n === 95026) return true;
+  if (n >= 95030 && n <= 95038) return true;
+  if (n === 95042 || n === 95044 || n === 95046) return true;
+  if (n >= 95050 && n <= 95056) return true;
+  if (n === 95070 || n === 95071) return true;
+  if (n >= 95101 && n <= 95196) return true;
+  return false;
+}
+
+/**
+ * Returns true if the facility matches one of the top ~25 national QSR/coffee chains
+ * excluded by default to preserve crawl/Bedrock budget for independent & regional spots.
+ */
+export function isNationalFastFoodChain(name: string): boolean {
+  const trimmed = name.trim();
+  if (!trimmed) return false;
+  return NATIONAL_CHAIN_PATTERNS.some((p) => p.test(trimmed));
+}
+
+/**
+ * Canonical brand key used for regional multi-location sibling matching:
+ * strips trailing store numbers (#123, #045), legal suffixes (LLC, Inc), and punctuation.
+ */
+export function normalizeBrandKey(name: string): string {
+  return normalizeText(name)
+    .replace(/\b(llc|inc|corp|corporation|co|ltd)\b/g, ' ')
+    .replace(/\b(no|store|unit|ste|suite|loc)\s*\d+\b/g, ' ')
+    .replace(/\s+#?\d+\s*$/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/**
+ * Returns true if the facility name looks like a non-restaurant
+ * (convenience store, liquor store, school, hospital, storage/commissary, corporate cafe,
+ * retail store, gym, Stanford dorm/frat, stadium suite, etc.).
+ */
+export function isNonRestaurantName(name: string, city?: string): boolean {
   const trimmed = name.trim();
   if (trimmed.length < 2) return true;
   for (const pattern of NON_RESTAURANT_PATTERNS) {
     if (pattern.test(trimmed)) return true;
+  }
+  if (city && normalizeCityName(city) === 'STANFORD' && STANFORD_GREEK_OR_DORM_RE.test(trimmed)) {
+    return true;
   }
   return false;
 }
@@ -191,17 +338,32 @@ export function parseCoord(raw: string | undefined): number | null {
   return Number.isFinite(n) && n !== 0 ? n : null;
 }
 
+export interface FilterSccOptions {
+  /** Keep top ~25 national fast-food/coffee chains (default: false — exclude them). */
+  includeNationalChains?: boolean;
+  /** Enforce Santa Clara County ZIP/city boundaries (default: true). */
+  enforceSccGeography?: boolean;
+}
+
 /**
- * Normalize raw SCC DEH rows, remove non-restaurants, and collapse duplicate
- * permits at the same address (normalized name overlap + <= 75m proximity).
- * Uses postal_code buckets so full-county deduplication runs in O(N) instead of O(N^2).
+ * Normalize raw SCC DEH rows, remove non-restaurants (and by default top ~25 national
+ * QSR/coffee chains + out-of-county ZIPs), and collapse duplicate permits at the same address
+ * (normalized name overlap + <= 75m proximity).
+ * Uses postal_code buckets so full-county deduplication runs in O(N).
  */
-export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
+export function filterAndDedupeSccRecords(
+  rows: RawSccBusiness[],
+  options: FilterSccOptions = {},
+): {
   accepted: CleanSeedRestaurant[];
   filteredOutCount: number;
+  nationalChainsExcluded: number;
   dedupedCount: number;
 } {
+  const includeNationalChains = options.includeNationalChains ?? false;
+  const enforceSccGeography = options.enforceSccGeography ?? true;
   let filteredOutCount = 0;
+  let nationalChainsExcluded = 0;
   let dedupedCount = 0;
   const candidates: CleanSeedRestaurant[] = [];
 
@@ -212,17 +374,43 @@ export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
       filteredOutCount++;
       continue;
     }
-    if (isNonRestaurantName(name)) {
+    const city = normalizeCityName(r.city);
+    const postalCode = cleanPostalCode(r.postal_code);
+
+    if (enforceSccGeography) {
+      if (postalCode) {
+        if (!isSantaClaraCountyZip(postalCode)) {
+          filteredOutCount++;
+          continue;
+        }
+      } else if (!VALID_SCC_CITIES.has(city)) {
+        filteredOutCount++;
+        continue;
+      }
+      if (city && !VALID_SCC_CITIES.has(city)) {
+        filteredOutCount++;
+        continue;
+      }
+    }
+
+    if (isNonRestaurantName(name, city)) {
       filteredOutCount++;
       continue;
     }
+
+    if (!includeNationalChains && isNationalFastFoodChain(name)) {
+      nationalChainsExcluded++;
+      filteredOutCount++;
+      continue;
+    }
+
     candidates.push({
       external_id: id,
       name,
       normalized_name: normalizeText(name),
       address: (r.address ?? '').trim(),
-      city: (r.city ?? 'SAN JOSE').trim().toUpperCase(),
-      postal_code: cleanPostalCode(r.postal_code),
+      city,
+      postal_code: postalCode,
       lat: parseCoord(r.latitude),
       lng: parseCoord(r.longitude),
       phone: r.phone_number?.trim() || null,
@@ -286,7 +474,7 @@ export function filterAndDedupeSccRecords(rows: RawSccBusiness[]): {
     }
   }
 
-  return { accepted, filteredOutCount, dedupedCount };
+  return { accepted, filteredOutCount, nationalChainsExcluded, dedupedCount };
 }
 
 /**
@@ -332,6 +520,73 @@ export function sampleStratifiedPilot(
           deterministicHashScore(seed, b.external_id),
       );
     picked.push(...inGroup.slice(0, group.targetCount));
+  }
+
+  return picked;
+}
+
+/**
+ * Deterministic proportional stratified sample across all Santa Clara County cities
+ * (used for Wave 0 cross-county canary validation before launching full Waves 1-3).
+ */
+export function sampleStratifiedCanary(
+  restaurants: CleanSeedRestaurant[],
+  targetCount: number,
+  seed = 'scc-canary-v1',
+): CleanSeedRestaurant[] {
+  if (targetCount <= 0 || restaurants.length <= targetCount) {
+    return [...restaurants];
+  }
+
+  const byCity = new Map<string, CleanSeedRestaurant[]>();
+  for (const r of restaurants) {
+    const city = r.city || 'UNKNOWN';
+    let arr = byCity.get(city);
+    if (!arr) {
+      arr = [];
+      byCity.set(city, arr);
+    }
+    arr.push(r);
+  }
+
+  // Deterministic order inside each city bucket
+  for (const arr of byCity.values()) {
+    arr.sort(
+      (a, b) =>
+        deterministicHashScore(seed, a.external_id) -
+        deterministicHashScore(seed, b.external_id),
+    );
+  }
+
+  const total = restaurants.length;
+  const picked: CleanSeedRestaurant[] = [];
+  const pickedIds = new Set<string>();
+  const cities = [...byCity.keys()].sort();
+
+  // First pass: proportional quota per city (at least 1 for cities with >= 5 restaurants)
+  for (const city of cities) {
+    const arr = byCity.get(city)!;
+    const rawQuota = Math.floor((arr.length / total) * targetCount);
+    const quota = Math.min(arr.length, rawQuota > 0 ? rawQuota : arr.length >= 5 ? 1 : 0);
+    for (let i = 0; i < quota && picked.length < targetCount; i++) {
+      picked.push(arr[i]);
+      pickedIds.add(arr[i].external_id);
+    }
+  }
+
+  // Second pass: fill remainder deterministically across remaining restaurants
+  if (picked.length < targetCount) {
+    const remaining = restaurants
+      .filter((r) => !pickedIds.has(r.external_id))
+      .sort(
+        (a, b) =>
+          deterministicHashScore(`${seed}:rem`, a.external_id) -
+          deterministicHashScore(`${seed}:rem`, b.external_id),
+      );
+    for (const r of remaining) {
+      if (picked.length >= targetCount) break;
+      picked.push(r);
+    }
   }
 
   return picked;

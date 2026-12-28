@@ -58,6 +58,15 @@ export class AsyncSemaphore {
     const next = this.queue.shift();
     if (next) next();
   }
+
+  public async use<T>(fn: () => Promise<T>): Promise<T> {
+    await this.acquire();
+    try {
+      return await fn();
+    } finally {
+      this.release();
+    }
+  }
 }
 
 let sharedBrowser: Browser | null = null;

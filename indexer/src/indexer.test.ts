@@ -1,9 +1,16 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { MenuStore } from './db/store.js';
 import {
   filterAndDedupeSccRecords,
+  isNationalFastFoodChain,
   isNonRestaurantName,
+  isSantaClaraCountyZip,
+  normalizeBrandKey,
+  sampleStratifiedCanary,
   sampleStratifiedPilot,
   type RawSccBusiness,
 } from './seed/filters.js';
@@ -22,6 +29,7 @@ import {
 import { AsyncSemaphore } from './fetch/playwrightFetcher.js';
 import { isPrivateIp, looksLikeWafChallenge } from './fetch/robots.js';
 import {
+  GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID,
   asHttpUrl,
   parseSerpApiMenuPayload,
   runSerpApiBackfillStage,
@@ -707,6 +715,363 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
       assert.ok(snaps[0].raw_text.includes('Bún Bò Huế Đặc Biệt'));
     } finally {
       store.close();
+    }
+  });
+
+  it('excludes top national QSR/coffee chains & retail/Stanford dorms while keeping regional Bay Area chains and sampling proportionally', () => {
+    // Excluded top national chains
+    assert.equal(isNationalFastFoodChain('STARBUCKS COFFEE #1234'), true);
+    assert.equal(isNationalFastFoodChain('SUBWAY SANDWICHES'), true);
+    assert.equal(isNationalFastFoodChain("MCDONALD'S RESTAURANT"), true);
+    assert.equal(isNationalFastFoodChain('CHIPOTLE MEXICAN GRILL'), true);
+    assert.equal(isNationalFastFoodChain('PANDA EXPRESS #452'), true);
+
+    // Kept regional / California / Asian chains
+    assert.equal(isNationalFastFoodChain('IN-N-OUT BURGER'), false);
+    assert.equal(isNationalFastFoodChain('PIZZA MY HEART'), false);
+    assert.equal(isNationalFastFoodChain('85C BAKERY CAFE'), false);
+    assert.equal(isNationalFastFoodChain('DIN TAI FUNG'), false);
+    assert.equal(isNationalFastFoodChain('MEET FRESH'), false);
+    assert.equal(isNationalFastFoodChain("TOGO'S EATERY"), false);
+
+    // County hygiene leaks
+    assert.equal(isNonRestaurantName('ROSS DRESS FOR LESS'), true);
+    assert.equal(isNonRestaurantName('24 HOUR FITNESS'), true);
+    assert.equal(isNonRestaurantName('ST-WILBUR HALL', 'STANFORD'), true);
+    assert.equal(isNonRestaurantName('SIGMA CHI', 'STANFORD'), true);
+    assert.equal(isNonRestaurantName('SUITES AVANTI'), true);
+    assert.equal(isNonRestaurantName('BUCKSHAW CONCESSIONS'), true);
+    assert.equal(isNonRestaurantName('CARAVAN LOUNGE', 'SAN JOSE'), false);
+
+    // Valid SCC ZIPs vs out-of-county/malformed
+    assert.equal(isSantaClaraCountyZip('95122'), true);
+    assert.equal(isSantaClaraCountyZip('94301'), true);
+    assert.equal(isSantaClaraCountyZip('95020'), true);
+    assert.equal(isSantaClaraCountyZip('10017'), false);
+    assert.equal(isSantaClaraCountyZip('95023'), false);
+    assert.equal(isSantaClaraCountyZip('9520'), false);
+
+    // Brand key normalization
+    assert.equal(normalizeBrandKey('Pizza My Heart #14 LLC'), 'pizza my heart');
+    assert.equal(classifyHostSourceType('https://www.groupon.com/biz/san-jose/foo'), 'unknown');
+
+    const raw: RawSccBusiness[] = [
+      { business_id: 'b1', name: 'STARBUCKS COFFEE', city: 'SAN JOSE', postal_code: '95112' },
+      { business_id: 'b2', name: 'ROSS DRESS FOR LESS', city: 'SAN JOSE', postal_code: '95122' },
+      { business_id: 'b3', name: 'NYC CATERER', city: 'NEW YORK', postal_code: '10017' },
+      { business_id: 'b4', name: 'Pho Ha Noi', city: 'SAN JOSE', postal_code: '95122' },
+      { business_id: 'b5', name: 'Din Tai Fung', city: 'SANTA CLARA', postal_code: '95050' },
+      { business_id: 'b6', name: 'Pizza My Heart', city: 'MOUNTIAN VIEW', postal_code: '94041' },
+    ];
+    const res = filterAndDedupeSccRecords(raw);
+    assert.equal(res.accepted.length, 3);
+    assert.equal(res.nationalChainsExcluded, 1);
+    assert.equal(res.accepted.find((r) => r.external_id === 'b6')?.city, 'MOUNTAIN VIEW');
+
+    // Proportional canary sampling across multiple cities
+    const bigPool = [
+      ...Array.from({ length: 60 }, (_, i) => ({
+        external_id: `sj-${i}`,
+        name: `SJ Spot ${i}`,
+        normalized_name: `sj spot ${i}`,
+        address: `${i} Main St`,
+        city: 'SAN JOSE',
+        postal_code: '95112',
+        lat: 37.33,
+        lng: -121.88,
+        phone: null,
+      })),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        external_id: `cu-${i}`,
+        name: `Cupertino Spot ${i}`,
+        normalized_name: `cupertino spot ${i}`,
+        address: `${i} Stevens Creek`,
+        city: 'CUPERTINO',
+        postal_code: '95014',
+        lat: 37.32,
+        lng: -122.03,
+        phone: null,
+      })),
+      ...Array.from({ length: 20 }, (_, i) => ({
+        external_id: `pa-${i}`,
+        name: `Palo Alto Spot ${i}`,
+        normalized_name: `palo alto spot ${i}`,
+        address: `${i} University Ave`,
+        city: 'PALO ALTO',
+        postal_code: '94301',
+        lat: 37.44,
+        lng: -122.16,
+        phone: null,
+      })),
+    ];
+    const canary = sampleStratifiedCanary(bigPool, 20);
+    assert.equal(canary.length, 20);
+    const byCity = new Map<string, number>();
+    for (const c of canary) byCity.set(c.city, (byCity.get(c.city) ?? 0) + 1);
+    assert.equal(byCity.get('SAN JOSE'), 12);
+    assert.equal(byCity.get('CUPERTINO'), 4);
+    assert.equal(byCity.get('PALO ALTO'), 4);
+  });
+
+  it('clones menus across regional siblings sharing official domain and skips cloning distinct ordering store slugs', () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const id1 = store.upsertRestaurant({
+        external_id: 'pmh-1',
+        name: 'Pizza My Heart #1',
+        city: 'SAN JOSE',
+        postal_code: '95128',
+        website_url: 'https://www.pizzamyheart.com/menu',
+        source_type: 'official_site',
+      });
+      const id2 = store.upsertRestaurant({
+        external_id: 'pmh-2',
+        name: 'Pizza My Heart #2',
+        city: 'CUPERTINO',
+        postal_code: '95014',
+        website_url: 'https://pizzamyheart.com/cupertino',
+        source_type: 'official_site',
+      });
+      const idToast = store.upsertRestaurant({
+        external_id: 'pmh-toast',
+        name: 'Pizza My Heart #3',
+        city: 'SUNNYVALE',
+        postal_code: '94086',
+        website_url: 'https://order.toasttab.com/online/pizza-my-heart-sunnyvale',
+        source_type: 'first_party_ordering',
+      });
+
+      const snapId = store.upsertSnapshot({
+        restaurant_id: id1,
+        source_url: 'https://www.pizzamyheart.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'Big Sur $24.95\nSurfer Joe $23.95\nMaui Wowie $22.95\nPesto Slice $5.50\nGarlic Knots $7.95',
+        content_hash: sha256('pmh-menu-v1'),
+      });
+      store.replaceDishesForRestaurant(
+        id1,
+        snapId,
+        sha256('pmh-combined'),
+        ['Big Sur', 'Surfer Joe', 'Maui Wowie', 'Pesto Slice', 'Garlic Knots'].map((name) => ({
+          raw_name: name,
+          canonical_name: name,
+          native_name: null,
+          category: 'Pizza',
+          description: 'Classic slice',
+          price_raw: '$10.00',
+          price_min_cents: 1000,
+          price_max_cents: 1000,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['pizza'],
+          dietary_tags: [],
+          source_url: 'https://www.pizzamyheart.com/menu',
+        })),
+      );
+      store.updateRestaurantCrawlStatus(id1, 'extracted', null);
+
+      const sib2 = store.findReusableSibling(store.getRestaurantById(id2)!);
+      assert.ok(sib2);
+      assert.equal(sib2.sourceRestaurantId, id1);
+      assert.equal(sib2.crawlStatus, 'extracted');
+
+      // Distinct first_party_ordering Toast URL must NOT match sibling reuse
+      const sibToast = store.findReusableSibling(store.getRestaurantById(idToast)!);
+      assert.equal(sibToast, null);
+
+      const clonedCount = store.cloneDishesFromRestaurant(id2, id1);
+      assert.equal(clonedCount, 5);
+      store.updateRestaurantCrawlStatus(id2, 'extracted', null);
+      const searchHits = store.searchDishes('Big Sur', { zip: '95014' });
+      assert.equal(searchHits.length, 1);
+      assert.equal(searchHits[0].restaurant_id, id2);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('reuses already-extracted dishes by combined_hash at $0 Bedrock cost in runExtractStage', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const menuText = 'Appetizers\nSúp Cua Măng Tây $13.50\nGỏi Cuốn $9.50\nPhở Đặc Biệt $17.50';
+      const url = 'https://example-chain.com/menu';
+
+      const id1 = store.upsertRestaurant({
+        external_id: 'hash-1',
+        name: 'Spot A',
+        postal_code: '95122',
+        website_url: url,
+        source_type: 'official_site',
+      });
+      const id2 = store.upsertRestaurant({
+        external_id: 'hash-2',
+        name: 'Spot B',
+        postal_code: '95129',
+        website_url: url,
+        source_type: 'official_site',
+      });
+
+      const snap1 = store.upsertSnapshot({
+        restaurant_id: id1,
+        source_url: url,
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: menuText,
+        content_hash: sha256(menuText),
+      });
+      store.upsertSnapshot({
+        restaurant_id: id2,
+        source_url: url,
+        source_type: 'official_site',
+        fetch_tier: 'chain_clone',
+        raw_text: menuText,
+        content_hash: sha256(menuText),
+      });
+
+      const combinedHash = sha256(`${url}:${sha256(menuText)}`);
+      store.replaceDishesForRestaurant(id1, snap1, combinedHash, [
+        {
+          raw_name: 'Súp Cua Măng Tây',
+          canonical_name: 'Crab Asparagus Soup',
+          native_name: 'Súp Cua Măng Tây',
+          category: 'Soups',
+          description: null,
+          price_raw: '$13.50',
+          price_min_cents: 1350,
+          price_max_cents: 1350,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['crab', 'soup'],
+          dietary_tags: [],
+          source_url: url,
+        },
+      ]);
+      store.updateRestaurantCrawlStatus(id1, 'extracted', null);
+      store.updateJob(id1, 'extract', 'done');
+      store.updateRestaurantCrawlStatus(id2, 'crawled', null);
+
+      const budget = new BudgetTracker(10, 0);
+      const res = await runExtractStage(store, budget);
+      assert.equal(res.processed, 1);
+      assert.equal(res.extracted, 1);
+      assert.equal(res.cloned, 1);
+      assert.equal(budget.sessionCostUsd, 0);
+      assert.equal(store.getRestaurantById(id2)?.crawl_status, 'extracted');
+      assert.equal(store.searchDishes('sup cua', { zip: '95129' }).length, 1);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('falls back to Tier 4B Google Maps Menu Photos OCR (category_id=CgIYIQ) when Tier 4A has no place_menu_token', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const rid = store.upsertRestaurant({
+        external_id: 'tier4b-1',
+        name: 'Taiwan Porridge Kingdom',
+        address: '10562 S De Anza Blvd',
+        city: 'CUPERTINO',
+        postal_code: '95014',
+        lat: 37.3167,
+        lng: -122.0323,
+        is_golden: true,
+      });
+      store.updateRestaurantCrawlStatus(rid, 'failed', 'blocked_waf: 403');
+
+      let sawMenuCategoryParam = false;
+      const mockFetch: FetchLike = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        const engine = url.searchParams.get('engine');
+        if (engine === 'google') {
+          return new Response(
+            JSON.stringify({
+              knowledge_graph: {
+                title: 'Taiwan Porridge Kingdom',
+                address: '10562 S De Anza Blvd, Cupertino, CA 95014',
+                // No place_menu_token -> triggers Tier 4B
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (engine === 'google_maps') {
+          return new Response(
+            JSON.stringify({
+              place_results: {
+                title: 'Taiwan Porridge Kingdom',
+                address: '10562 S De Anza Blvd, Cupertino, CA 95014',
+                data_id: '0x808fb5a1:0x123456',
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (engine === 'google_maps_photos') {
+          sawMenuCategoryParam =
+            url.searchParams.get('category_id') === GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID &&
+            url.searchParams.get('data_id') === '0x808fb5a1:0x123456';
+          return new Response(
+            JSON.stringify({
+              photos: [
+                { image: 'https://lh5.googleusercontent.com/p/menu-photo-1' },
+                { image: 'https://lh5.googleusercontent.com/p/menu-photo-2' },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      };
+
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runSerpApiBackfillStage(store, budget, {
+        apiKey: 'test-key',
+        maxCalls: 5,
+        fetchImpl: mockFetch,
+        ocrPhotoImpl: async (_id, urls) => ({
+          photosOcrd: urls.length,
+          combinedText:
+            '--- GOOGLE MENU PHOTO 1 ---\n臭豆腐 Stinky Tofu $12.95\n地瓜稀飯 Sweet Potato Porridge $3.50\n三杯雞 Three Cup Chicken $18.95',
+        }),
+      });
+
+      assert.equal(sawMenuCategoryParam, true);
+      assert.equal(summary.serpApiCalls, 3);
+      assert.equal(summary.recoveredMapsPhotosOcr, 1);
+      assert.equal(summary.ocrPhotosProcessed, 2);
+      assert.equal(store.getRestaurantById(rid)?.crawl_status, 'crawled');
+      const snaps = store.getSnapshotsForRestaurant(rid);
+      assert.equal(snaps.length, 1);
+      assert.equal(snaps[0].fetch_tier, 'vision_ocr');
+      assert.ok(snaps[0].raw_text.includes('Stinky Tofu'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('creates rotating WAL-safe SQLite backups capped at maxKeep files', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-backup-test-'));
+    const dbPath = path.join(tmpDir, 'test.db');
+    const backupDir = path.join(tmpDir, 'backups');
+    const store = new MenuStore(dbPath);
+    try {
+      store.upsertRestaurant({
+        external_id: 'bk-1',
+        name: 'Backup Test Pho',
+        postal_code: '95122',
+      });
+      const b1 = store.createRotatingBackup(backupDir, 'scc-batch', 2);
+      // Ensure distinct timestamps on fast filesystems
+      fs.writeFileSync(path.join(backupDir, 'scc-batch-2020-01-01.db'), 'old');
+      const b2 = store.createRotatingBackup(backupDir, 'scc-batch', 2);
+      assert.ok(b1 && b2);
+      const files = fs.readdirSync(backupDir).filter((f) => f.endsWith('.db'));
+      assert.ok(files.length <= 2, `expected <= 2 backups, got ${files.length}`);
+      assert.equal(files.includes('scc-batch-2020-01-01.db'), false);
+    } finally {
+      store.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

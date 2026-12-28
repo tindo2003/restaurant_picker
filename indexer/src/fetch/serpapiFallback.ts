@@ -13,6 +13,7 @@ export interface SerpApiBackfillSummary {
   processed: number;
   recoveredStructured: number;
   recoveredPhotoOcr: number;
+  recoveredMapsPhotosOcr: number;
   missed: number;
   rateLimited: number;
   errors: number;
@@ -21,15 +22,53 @@ export interface SerpApiBackfillSummary {
   stoppedAtCallCap: boolean;
 }
 
+export const GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID = 'CgIYIQ';
+
 interface SerpApiGoogleSearchPayload {
   error?: unknown;
   knowledge_graph?: {
     title?: unknown;
     address?: unknown;
     place_menu_token?: unknown;
+    data_id?: unknown;
     menu?: unknown;
     website?: unknown;
   };
+  local_results?: {
+    places?: Array<{
+      title?: unknown;
+      address?: unknown;
+      data_id?: unknown;
+    }>;
+  };
+}
+
+interface SerpApiGoogleMapsPayload {
+  error?: unknown;
+  place_results?: {
+    title?: unknown;
+    address?: unknown;
+    data_id?: unknown;
+    website?: unknown;
+  };
+  local_results?: Array<{
+    title?: unknown;
+    address?: unknown;
+    data_id?: unknown;
+    website?: unknown;
+  }>;
+}
+
+interface SerpApiGoogleMapsPhotosPayload {
+  error?: unknown;
+  photos?: Array<{
+    image?: unknown;
+    thumbnail?: unknown;
+  }>;
+  categories?: Array<{
+    id?: unknown;
+    title?: unknown;
+  }>;
 }
 
 interface SerpApiGooglePlaceMenuPayload {
@@ -259,12 +298,36 @@ async function fetchJson<T>(
 }
 
 /**
- * Opt-in, quota-capped Tier 4 SerpApi Google Place Menu backfill for restaurants
- * that had no crawlable website, WAF blocks, robots blocks, or empty extractions.
+ * Extracts a matching Google Maps data_id from a google_maps search payload.
+ */
+export function extractMatchingMapsDataId(
+  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
+  payload: SerpApiGoogleMapsPayload,
+): string | null {
+  const candidates: Array<{ title?: unknown; address?: unknown; data_id?: unknown }> = [];
+  if (payload.place_results) candidates.push(payload.place_results);
+  if (Array.isArray(payload.local_results)) candidates.push(...payload.local_results);
+
+  for (const c of candidates) {
+    const dataId = asTrimmedString(c.data_id);
+    if (!dataId) continue;
+    const title = asTrimmedString(c.title);
+    const address = asTrimmedString(c.address);
+    if (isMatchingKnowledgeGraph(restaurant, title, address)) {
+      return dataId;
+    }
+  }
+  return null;
+}
+
+/**
+ * Opt-in, quota-capped Tier 4A + 4B SerpApi backfill for restaurants that had no crawlable
+ * website, WAF blocks, robots blocks, or empty extractions:
+ *  - Tier 4A: Google Search (`place_menu_token`) -> Google Place Menu (structured items or menu.images OCR)
+ *  - Tier 4B: Google Maps (`data_id`) -> Google Maps Photos (`category_id=CgIYIQ` Menu tab) -> Bedrock Vision OCR
  *
- * Saves structured menu items as `fetch_tier = 'serpapi_google'` snapshots (or OCRs
- * Google menu photos as `'vision_ocr'` when structured items are absent) and queues
- * the restaurant for the standard `extract` stage so FTS5 and dish schema stay unified.
+ * Saves recovered menus into `menu_snapshots` and queues the restaurant for `extract`
+ * so FTS5 and dish schema stay completely unified.
  */
 export async function runSerpApiBackfillStage(
   store: MenuStore,
@@ -276,8 +339,14 @@ export async function runSerpApiBackfillStage(
     onlyGolden?: boolean;
     force?: boolean;
     keepMedia?: boolean;
+    enableMapsPhotosFallback?: boolean;
     restaurantIds?: number[];
     fetchImpl?: FetchLike;
+    ocrPhotoImpl?: (
+      restaurantId: number,
+      photoUrls: string[],
+      budget: BudgetTracker,
+    ) => Promise<{ combinedText: string; photosOcrd: number }>;
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
@@ -286,11 +355,13 @@ export async function runSerpApiBackfillStage(
   const maxCalls = options.maxCalls ?? config.maxSerpApiCalls;
   const fetchImpl = options.fetchImpl ?? fetch;
   const keepMedia = options.keepMedia ?? config.keepMediaCache;
+  const enableMapsPhotos = options.enableMapsPhotosFallback ?? true;
 
   const summary: SerpApiBackfillSummary = {
     processed: 0,
     recoveredStructured: 0,
     recoveredPhotoOcr: 0,
+    recoveredMapsPhotosOcr: 0,
     missed: 0,
     rateLimited: 0,
     errors: 0,
@@ -320,10 +391,165 @@ export async function runSerpApiBackfillStage(
   const rateLimiter = new DomainRateLimiter(500);
   const robots = new RobotsCache();
 
+  const ocrPhotosDefault = async (
+    restaurantId: number,
+    photoUrls: string[],
+    tracker: BudgetTracker,
+  ): Promise<{ combinedText: string; photosOcrd: number }> => {
+    const transcripts: string[] = [];
+    let photosOcrd = 0;
+
+    for (const photoUrl of photoUrls.slice(0, 4)) {
+      if (options.shouldStop?.()) break;
+      try {
+        const imgRes = await safeFetchBuffer(photoUrl, {
+          rateLimiter,
+          robots,
+          maxBytes: config.bedrockInlineMediaCapBytes,
+          skipRobots: true,
+        });
+        const kind = detectMediaKind(imgRes.buffer, imgRes.contentType);
+        if (kind !== 'jpeg' && kind !== 'png' && kind !== 'webp') continue;
+        const cachePath = saveBinaryToCache(
+          restaurantId,
+          photoUrl,
+          kind === 'jpeg' ? 'jpg' : kind,
+          imgRes.buffer,
+        );
+        const ocr = await ocrImageFile(restaurantId, cachePath, kind, tracker, {
+          keepMedia,
+        });
+        if (ocr.transcript.length >= 60) {
+          photosOcrd++;
+          transcripts.push(
+            `--- GOOGLE MENU PHOTO ${photosOcrd} ---\n${ocr.transcript}`,
+          );
+        }
+      } catch (err) {
+        if (err instanceof Error && err.name === 'BudgetCapError') {
+          throw err;
+        }
+      }
+    }
+
+    return {
+      combinedText: transcripts.join('\n\n').trim(),
+      photosOcrd,
+    };
+  };
+
+  const runPhotoOcr = options.ocrPhotoImpl ?? ocrPhotosDefault;
+
+  const tryTier4BMapsMenuPhotos = async (
+    r: RestaurantRecord,
+    query: string,
+    knownDataId: string | null,
+    fallbackMapsUrl: string,
+  ): Promise<'recovered' | 'rate_limited' | 'missed'> => {
+    if (!enableMapsPhotos) return 'missed';
+
+    let dataId = knownDataId;
+    if (!dataId) {
+      // Need 2 remaining calls: google_maps + google_maps_photos
+      if (summary.serpApiCalls + 2 > maxCalls) {
+        return 'missed';
+      }
+      const mapsParams = new URLSearchParams({
+        engine: 'google_maps',
+        type: 'search',
+        q: query,
+        hl: 'en',
+        gl: 'us',
+        api_key: apiKey,
+      });
+      if (r.lat !== null && r.lng !== null) {
+        mapsParams.set('ll', `@${r.lat.toFixed(5)},${r.lng.toFixed(5)},15z`);
+      }
+      const mapsUrl = `https://serpapi.com/search.json?${mapsParams.toString()}`;
+      summary.serpApiCalls++;
+      const mapsRes = await fetchJson<SerpApiGoogleMapsPayload>(mapsUrl, fetchImpl);
+      if (mapsRes.status === 429 || mapsRes.status === 402) {
+        summary.rateLimited++;
+        return 'rate_limited';
+      }
+      if (mapsRes.status === 0 || !mapsRes.data) {
+        return 'missed';
+      }
+      const mapsErr = asTrimmedString(mapsRes.data.error);
+      if (mapsErr && /limit|credit|quota/i.test(mapsErr)) {
+        summary.rateLimited++;
+        return 'rate_limited';
+      }
+      dataId = extractMatchingMapsDataId(r, mapsRes.data);
+      if (!dataId) return 'missed';
+    }
+
+    if (summary.serpApiCalls + 1 > maxCalls) {
+      return 'missed';
+    }
+
+    const photosUrl = `https://serpapi.com/search.json?${new URLSearchParams({
+      engine: 'google_maps_photos',
+      data_id: dataId,
+      category_id: GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID,
+      hl: 'en',
+      api_key: apiKey,
+    }).toString()}`;
+
+    summary.serpApiCalls++;
+    const photosRes = await fetchJson<SerpApiGoogleMapsPhotosPayload>(
+      photosUrl,
+      fetchImpl,
+    );
+    if (photosRes.status === 429 || photosRes.status === 402) {
+      summary.rateLimited++;
+      return 'rate_limited';
+    }
+    if (photosRes.status === 0 || !photosRes.data) {
+      return 'missed';
+    }
+    const photosErr = asTrimmedString(photosRes.data.error);
+    if (photosErr && /limit|credit|quota/i.test(photosErr)) {
+      summary.rateLimited++;
+      return 'rate_limited';
+    }
+
+    const photoUrls = (photosRes.data.photos ?? [])
+      .map((p) => asHttpUrl(p.image) || asHttpUrl(p.thumbnail))
+      .filter((u): u is string => u !== null)
+      .slice(0, 4);
+
+    if (photoUrls.length === 0) return 'missed';
+
+    const ocrResult = await runPhotoOcr(r.id, photoUrls, budget);
+    summary.ocrPhotosProcessed += ocrResult.photosOcrd;
+    if (ocrResult.combinedText.length >= 80) {
+      store.upsertSnapshot({
+        restaurant_id: r.id,
+        source_url: fallbackMapsUrl,
+        source_type: r.source_type ?? 'official_site',
+        fetch_tier: 'vision_ocr',
+        raw_text: ocrResult.combinedText,
+        content_hash: sha256(ocrResult.combinedText),
+        page_count: ocrResult.photosOcrd,
+      });
+      store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
+      store.updateJob(r.id, 'crawl', 'done');
+      store.updateJob(r.id, 'extract', 'pending');
+      summary.recoveredMapsPhotosOcr++;
+      options.onProgress?.(
+        `[serpapi:tier4b-photos] ${r.name} -> ${ocrResult.photosOcrd} Google Maps Menu photo(s) transcribed`,
+      );
+      return 'recovered';
+    }
+
+    return 'missed';
+  };
+
   try {
     for (const r of targets) {
       if (options.shouldStop?.()) break;
-      // Each restaurant lookup takes up to 2 SerpApi calls (google search + google_place_menu)
+      // Each restaurant lookup needs at least 2 remaining SerpApi calls
       if (summary.serpApiCalls + 2 > maxCalls) {
         summary.stoppedAtCallCap = true;
         options.onProgress?.(
@@ -336,6 +562,8 @@ export async function runSerpApiBackfillStage(
       const query = [r.name, r.address, r.city, 'CA', r.postal_code]
         .filter(Boolean)
         .join(' ');
+      const fallbackMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+
       const searchUrl = `https://serpapi.com/search.json?${new URLSearchParams({
         engine: 'google',
         q: query,
@@ -372,141 +600,117 @@ export async function runSerpApiBackfillStage(
       const token = asTrimmedString(kg?.place_menu_token);
       const kgTitle = asTrimmedString(kg?.title);
       const kgAddress = asTrimmedString(kg?.address);
-
-      if (!token || !isMatchingKnowledgeGraph(r, kgTitle, kgAddress)) {
-        summary.missed++;
-        store.updateRestaurantCrawlStatus(
-          r.id,
-          r.crawl_status === 'no_website' ? 'no_website' : 'failed',
-          `serpapi_miss: ${!token ? 'no_place_menu_token' : `kg_mismatch(${kgTitle})`}`,
+      const kgDataId =
+        asTrimmedString(kg?.data_id) ??
+        asTrimmedString(
+          searchRes.data.local_results?.places?.find((p) =>
+            isMatchingKnowledgeGraph(
+              r,
+              asTrimmedString(p.title),
+              asTrimmedString(p.address),
+            ),
+          )?.data_id,
         );
-        options.onProgress?.(`[serpapi:miss] ${r.name}`);
-        continue;
-      }
 
-      const menuUrl = `https://serpapi.com/search.json?${new URLSearchParams({
-        engine: 'google_place_menu',
-        place_menu_token: token,
-        hl: 'en',
-        gl: 'us',
-        api_key: apiKey,
-      }).toString()}`;
+      const kgMatches = isMatchingKnowledgeGraph(r, kgTitle, kgAddress);
 
-      summary.serpApiCalls++;
-      const menuRes = await fetchJson<SerpApiGooglePlaceMenuPayload>(
-        menuUrl,
-        fetchImpl,
-      );
+      // Tier 4A: Google Place Menu (when place_menu_token is available & KG matches)
+      if (token && kgMatches) {
+        const menuUrl = `https://serpapi.com/search.json?${new URLSearchParams({
+          engine: 'google_place_menu',
+          place_menu_token: token,
+          hl: 'en',
+          gl: 'us',
+          api_key: apiKey,
+        }).toString()}`;
 
-      if (menuRes.status === 429 || menuRes.status === 402) {
-        summary.rateLimited++;
-        break;
-      }
-      if (menuRes.status === 0 || !menuRes.data) {
-        summary.errors++;
-        continue;
-      }
-
-      const parsed = parseSerpApiMenuPayload(r, kg, menuRes.data);
-      if (!parsed) {
-        summary.missed++;
-        store.updateRestaurantCrawlStatus(
-          r.id,
-          r.crawl_status === 'no_website' ? 'no_website' : 'failed',
-          'serpapi_miss: empty_google_place_menu',
+        summary.serpApiCalls++;
+        const menuRes = await fetchJson<SerpApiGooglePlaceMenuPayload>(
+          menuUrl,
+          fetchImpl,
         );
-        options.onProgress?.(`[serpapi:miss] ${r.name} (empty menu payload)`);
-        continue;
-      }
 
-      if (parsed.itemCount > 0 && parsed.markdownText.length >= 80) {
-        store.upsertSnapshot({
-          restaurant_id: r.id,
-          source_url: parsed.sourceUrl,
-          source_type: r.source_type ?? 'official_site',
-          fetch_tier: 'serpapi_google',
-          raw_text: parsed.markdownText,
-          content_hash: sha256(parsed.markdownText),
-          page_count: 1,
-        });
-        store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
-        store.updateJob(r.id, 'crawl', 'done');
-        store.updateJob(r.id, 'extract', 'pending');
-        summary.recoveredStructured++;
-        options.onProgress?.(
-          `[serpapi:ok] ${r.name} -> ${parsed.itemCount} items (${parsed.providerLabel})`,
-        );
-        continue;
-      }
+        if (menuRes.status === 429 || menuRes.status === 402) {
+          summary.rateLimited++;
+          break;
+        }
 
-      // Photo-only fallback: OCR up to 4 Google menu photos via Bedrock Nova 2 Lite
-      if (parsed.photoUrls.length > 0) {
-        const transcripts: string[] = [];
-        let photosOcrd = 0;
-
-        for (const photoUrl of parsed.photoUrls.slice(0, 4)) {
-          if (options.shouldStop?.()) break;
-          try {
-            const imgRes = await safeFetchBuffer(photoUrl, {
-              rateLimiter,
-              robots,
-              maxBytes: config.bedrockInlineMediaCapBytes,
-              skipRobots: true,
+        if (menuRes.status > 0 && menuRes.data) {
+          const parsed = parseSerpApiMenuPayload(r, kg, menuRes.data);
+          if (parsed && parsed.itemCount > 0 && parsed.markdownText.length >= 80) {
+            store.upsertSnapshot({
+              restaurant_id: r.id,
+              source_url: parsed.sourceUrl,
+              source_type: r.source_type ?? 'official_site',
+              fetch_tier: 'serpapi_google',
+              raw_text: parsed.markdownText,
+              content_hash: sha256(parsed.markdownText),
+              page_count: 1,
             });
-            const kind = detectMediaKind(imgRes.buffer, imgRes.contentType);
-            if (kind !== 'jpeg' && kind !== 'png' && kind !== 'webp') continue;
-            const cachePath = saveBinaryToCache(
-              r.id,
-              photoUrl,
-              kind === 'jpeg' ? 'jpg' : kind,
-              imgRes.buffer,
+            store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
+            store.updateJob(r.id, 'crawl', 'done');
+            store.updateJob(r.id, 'extract', 'pending');
+            summary.recoveredStructured++;
+            options.onProgress?.(
+              `[serpapi:ok] ${r.name} -> ${parsed.itemCount} items (${parsed.providerLabel})`,
             );
-            const ocr = await ocrImageFile(r.id, cachePath, kind, budget, {
-              keepMedia,
-            });
-            if (ocr.transcript.length >= 60) {
-              photosOcrd++;
-              summary.ocrPhotosProcessed++;
-              transcripts.push(
-                `--- GOOGLE MENU PHOTO ${photosOcrd} ---\n${ocr.transcript}`,
+            continue;
+          }
+
+          // Tier 4A photo-only fallback (menu.images attached to Google Place Menu)
+          if (parsed && parsed.photoUrls.length > 0) {
+            const ocrResult = await runPhotoOcr(r.id, parsed.photoUrls, budget);
+            summary.ocrPhotosProcessed += ocrResult.photosOcrd;
+            if (ocrResult.combinedText.length >= 80) {
+              store.upsertSnapshot({
+                restaurant_id: r.id,
+                source_url: parsed.sourceUrl,
+                source_type: r.source_type ?? 'official_site',
+                fetch_tier: 'vision_ocr',
+                raw_text: ocrResult.combinedText,
+                content_hash: sha256(ocrResult.combinedText),
+                page_count: ocrResult.photosOcrd,
+              });
+              store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
+              store.updateJob(r.id, 'crawl', 'done');
+              store.updateJob(r.id, 'extract', 'pending');
+              summary.recoveredPhotoOcr++;
+              options.onProgress?.(
+                `[serpapi:ocr-ok] ${r.name} -> ${ocrResult.photosOcrd} Google menu photo(s) transcribed`,
               );
-            }
-          } catch (err) {
-            if (err instanceof Error && err.name === 'BudgetCapError') {
-              throw err;
+              continue;
             }
           }
         }
+      }
 
-        const combinedOcr = transcripts.join('\n\n').trim();
-        if (combinedOcr.length >= 80) {
-          store.upsertSnapshot({
-            restaurant_id: r.id,
-            source_url: parsed.sourceUrl,
-            source_type: r.source_type ?? 'official_site',
-            fetch_tier: 'vision_ocr',
-            raw_text: combinedOcr,
-            content_hash: sha256(combinedOcr),
-            page_count: photosOcrd,
-          });
-          store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
-          store.updateJob(r.id, 'crawl', 'done');
-          store.updateJob(r.id, 'extract', 'pending');
-          summary.recoveredPhotoOcr++;
-          options.onProgress?.(
-            `[serpapi:ocr-ok] ${r.name} -> ${photosOcrd} Google menu photo(s) transcribed`,
-          );
-          continue;
-        }
+      // Tier 4B: Google Maps Menu Photos OCR (`category_id=CgIYIQ`) when Tier 4A missed/empty
+      const tier4b = await tryTier4BMapsMenuPhotos(
+        r,
+        query,
+        kgMatches ? kgDataId : null,
+        fallbackMapsUrl,
+      );
+      if (tier4b === 'recovered') {
+        continue;
+      }
+      if (tier4b === 'rate_limited') {
+        options.onProgress?.(`[serpapi:rate-limited] Stopping SerpApi backfill on Tier 4B.`);
+        break;
       }
 
       summary.missed++;
+      const missDetail = !token
+        ? 'no_place_menu_token_or_maps_photos'
+        : !kgMatches
+          ? `kg_mismatch(${kgTitle})`
+          : 'empty_google_place_menu_and_maps_photos';
       store.updateRestaurantCrawlStatus(
         r.id,
         r.crawl_status === 'no_website' ? 'no_website' : 'failed',
-        'serpapi_miss: no_extractable_items_or_photos',
+        `serpapi_miss: ${missDetail}`,
       );
-      options.onProgress?.(`[serpapi:miss] ${r.name} (no items/OCR yield)`);
+      options.onProgress?.(`[serpapi:miss] ${r.name} (${missDetail})`);
     }
   } finally {
     closeVisionOcrClient();

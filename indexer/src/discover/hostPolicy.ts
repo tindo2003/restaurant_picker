@@ -121,6 +121,9 @@ export const REJECTED_JUNK_DOMAINS = [
   'cybo.com',
   'birdeye.com',
   'mapcarta.com',
+  'groupon.com',
+  'rossstores.com',
+  '24hourfitness.com',
 ];
 
 export const SPA_LIKELY_DOMAINS = [

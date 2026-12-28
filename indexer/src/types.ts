@@ -40,7 +40,8 @@ export type FetchTier =
   | 'playwright'
   | 'playwright_json'
   | 'vision_ocr'
-  | 'serpapi_google';
+  | 'serpapi_google'
+  | 'chain_clone';
 
 export type JobStage = 'resolve' | 'crawl' | 'extract';
 export type JobStatus = 'pending' | 'running' | 'done' | 'failed';

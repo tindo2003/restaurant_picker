@@ -2,9 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { initSchema } from './schema.js';
+import { getRegistrableHost } from '../discover/hostPolicy.js';
+import { normalizeBrandKey } from '../seed/filters.js';
 import {
   containsCjk,
   normalizeText,
+  sha256,
   tokenizeCjkForIndex,
   tokenizeCjkForQuery,
 } from '../utils/text.js';
@@ -65,8 +68,10 @@ export interface DishSearchResult {
 
 export class MenuStore {
   public readonly db: DatabaseSync;
+  public readonly dbPath: string;
 
   constructor(dbPath: string) {
+    this.dbPath = dbPath;
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
@@ -786,12 +791,305 @@ export class MenuStore {
       .get() as { total: number };
     return row.total ?? 0;
   }
+
+  public runInTransaction<T>(fn: () => T): T {
+    this.db.exec('BEGIN');
+    try {
+      const result = fn();
+      this.db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  /**
+   * Creates a WAL-consistent standalone SQLite snapshot using VACUUM INTO
+   * and rotates older backups to keep disk usage bounded.
+   */
+  public createRotatingBackup(
+    backupsDir: string,
+    prefix: string,
+    maxKeep = 3,
+  ): string | null {
+    if (this.dbPath === ':memory:') return null;
+    fs.mkdirSync(backupsDir, { recursive: true });
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const targetPath = path.join(backupsDir, `${prefix}-${stamp}.db`);
+    const escaped = targetPath.replace(/'/g, "''");
+    this.db.exec(`VACUUM INTO '${escaped}'`);
+
+    const existing = fs
+      .readdirSync(backupsDir)
+      .filter((f) => f.startsWith(`${prefix}-`) && f.endsWith('.db'))
+      .sort();
+    while (existing.length > maxKeep) {
+      const oldest = existing.shift()!;
+      try {
+        fs.unlinkSync(path.join(backupsDir, oldest));
+      } catch {
+        // ignore cleanup errors
+      }
+    }
+    return targetPath;
+  }
+
+  /**
+   * Finds an already-extracted (or crawled) sibling location of a regional multi-location brand
+   * sharing the exact same canonical brand name AND official registrable domain.
+   * Deliberately skips first_party_ordering (e.g. distinct Toast/Square/Menufy store slugs)
+   * and link_hub / third_party_marketplace URLs.
+   */
+  public findReusableSibling(
+    restaurant: Pick<RestaurantRecord, 'id' | 'name' | 'website_url' | 'source_type'>,
+    options: { requireExtracted?: boolean; minDishes?: number } = {},
+  ): {
+    sourceRestaurantId: number;
+    sourceName: string;
+    crawlStatus: 'crawled' | 'extracted';
+    dishCount: number;
+  } | null {
+    if (!restaurant.website_url || restaurant.source_type !== 'official_site') {
+      return null;
+    }
+    const targetBrand = normalizeBrandKey(restaurant.name);
+    if (targetBrand.length < 4) return null;
+
+    let targetHost: string;
+    try {
+      targetHost = getRegistrableHost(new URL(restaurant.website_url).hostname);
+    } catch {
+      return null;
+    }
+    if (!targetHost || !targetHost.includes('.')) return null;
+
+    const minDishes = options.minDishes ?? 5;
+    const statusClause = options.requireExtracted
+      ? `r.crawl_status = 'extracted'`
+      : `r.crawl_status IN ('extracted', 'crawled')`;
+
+    const candidates = this.db
+      .prepare(
+        `SELECT r.id, r.name, r.website_url, r.crawl_status,
+                (SELECT COUNT(*) FROM dishes d WHERE d.restaurant_id = r.id) AS dish_count,
+                (SELECT COUNT(*) FROM menu_snapshots ms WHERE ms.restaurant_id = r.id AND ms.char_count > 0) AS snap_count
+         FROM restaurants r
+         WHERE r.id <> ?
+           AND r.source_type = 'official_site'
+           AND ${statusClause}
+           AND r.website_url LIKE ?
+         ORDER BY CASE WHEN r.crawl_status = 'extracted' THEN 0 ELSE 1 END ASC, dish_count DESC, r.id ASC
+         LIMIT 50`,
+      )
+      .all(restaurant.id, `%${targetHost}%`) as Array<{
+      id: number;
+      name: string;
+      website_url: string | null;
+      crawl_status: string;
+      dish_count: number;
+      snap_count: number;
+    }>;
+
+    for (const c of candidates) {
+      if (!c.website_url) continue;
+      let candHost: string;
+      try {
+        candHost = getRegistrableHost(new URL(c.website_url).hostname);
+      } catch {
+        continue;
+      }
+      if (candHost !== targetHost) continue;
+      if (normalizeBrandKey(c.name) !== targetBrand) continue;
+
+      if (c.crawl_status === 'extracted' && c.dish_count >= minDishes) {
+        return {
+          sourceRestaurantId: c.id,
+          sourceName: c.name,
+          crawlStatus: 'extracted',
+          dishCount: c.dish_count,
+        };
+      }
+      if (!options.requireExtracted && c.crawl_status === 'crawled' && c.snap_count > 0) {
+        return {
+          sourceRestaurantId: c.id,
+          sourceName: c.name,
+          crawlStatus: 'crawled',
+          dishCount: 0,
+        };
+      }
+    }
+
+    return null;
+  }
+
+  /**
+   * Finds any already-extracted restaurant with the exact same snapshots combined_hash
+   * so Stage 4 can reuse extracted dishes at $0 Bedrock cost.
+   */
+  public findExtractedByCombinedHash(
+    combinedHash: string,
+    excludeRestaurantId: number,
+  ): { sourceRestaurantId: number; sourceName: string; dishCount: number } | null {
+    const row = this.db
+      .prepare(
+        `SELECT es.restaurant_id AS id, r.name, es.dish_count
+         FROM extraction_state es
+         JOIN restaurants r ON r.id = es.restaurant_id
+         WHERE es.combined_hash = ?
+           AND es.restaurant_id <> ?
+           AND es.dish_count > 0
+           AND r.crawl_status = 'extracted'
+         ORDER BY es.dish_count DESC, es.restaurant_id ASC
+         LIMIT 1`,
+      )
+      .get(combinedHash, excludeRestaurantId) as
+      | { id: number; name: string; dish_count: number }
+      | undefined;
+
+    if (!row) return null;
+    return {
+      sourceRestaurantId: row.id,
+      sourceName: row.name,
+      dishCount: row.dish_count,
+    };
+  }
+
+  /**
+   * Copies menu snapshots from a sibling location (marked as fetch_tier = 'chain_clone')
+   * so the target location skips redundant HTTP/Playwright/OCR fetching.
+   */
+  public cloneSnapshotsFromSibling(
+    targetRestaurantId: number,
+    sourceRestaurantId: number,
+  ): number {
+    const sourceSnaps = this.getSnapshotsForRestaurant(sourceRestaurantId);
+    if (sourceSnaps.length === 0) return 0;
+
+    return this.runInTransaction(() => {
+      let count = 0;
+      for (const snap of sourceSnaps) {
+        this.upsertSnapshot({
+          restaurant_id: targetRestaurantId,
+          source_url: snap.source_url,
+          source_type: snap.source_type,
+          fetch_tier: 'chain_clone',
+          raw_text: snap.raw_text,
+          content_hash: snap.content_hash,
+          cache_path: snap.cache_path,
+          page_count: snap.page_count,
+        });
+        count++;
+      }
+      return count;
+    });
+  }
+
+  /**
+   * Clones extracted dishes from an already-extracted source restaurant into targetRestaurantId,
+   * syncing both FTS5 indexes atomically at $0 Bedrock cost.
+   */
+  public cloneDishesFromRestaurant(
+    targetRestaurantId: number,
+    sourceRestaurantId: number,
+    options: {
+      combinedHash?: string;
+      primarySnapshotId?: number;
+      ensureSnapshot?: boolean;
+    } = {},
+  ): number {
+    const sourceDishes = this.getDishesForRestaurant(sourceRestaurantId);
+    if (sourceDishes.length === 0) return 0;
+
+    let primarySnapshotId = options.primarySnapshotId;
+    if (!primarySnapshotId) {
+      const targetSnaps = this.getSnapshotsForRestaurant(targetRestaurantId);
+      if (targetSnaps.length > 0) {
+        primarySnapshotId = targetSnaps[0].id;
+      } else if (options.ensureSnapshot !== false) {
+        const sourceSnaps = this.getSnapshotsForRestaurant(sourceRestaurantId);
+        if (sourceSnaps.length > 0) {
+          primarySnapshotId = this.upsertSnapshot({
+            restaurant_id: targetRestaurantId,
+            source_url: sourceSnaps[0].source_url,
+            source_type: sourceSnaps[0].source_type,
+            fetch_tier: 'chain_clone',
+            raw_text: sourceSnaps[0].raw_text,
+            content_hash: sourceSnaps[0].content_hash,
+            page_count: sourceSnaps[0].page_count,
+          });
+        } else {
+          const fallbackUrl =
+            this.getRestaurantById(sourceRestaurantId)?.website_url ??
+            `chain-clone://restaurant/${sourceRestaurantId}`;
+          const stub = `Cloned menu from sibling restaurant #${sourceRestaurantId}`;
+          primarySnapshotId = this.upsertSnapshot({
+            restaurant_id: targetRestaurantId,
+            source_url: fallbackUrl,
+            source_type: 'official_site',
+            fetch_tier: 'chain_clone',
+            raw_text: stub,
+            content_hash: sha256(stub),
+            page_count: 1,
+          });
+        }
+      }
+    }
+    if (!primarySnapshotId) return 0;
+
+    const sourceState = this.getExtractionState(sourceRestaurantId);
+    const combinedHash =
+      options.combinedHash ??
+      sourceState?.combined_hash ??
+      sha256(`clone:${sourceRestaurantId}:${sourceDishes.length}`);
+
+    const extracted: ExtractedDish[] = sourceDishes.map((d) => ({
+      raw_name: d.raw_name,
+      canonical_name: d.canonical_name,
+      native_name: d.native_name,
+      category: d.category,
+      description: d.description,
+      price_raw: d.price_raw,
+      price_min_cents: d.price_min_cents,
+      price_max_cents: d.price_max_cents,
+      variants: safeParseVariants(d.variants_json),
+      is_addon: d.is_addon === 1,
+      flavor_tags: safeParseArray(d.flavor_tags),
+      dietary_tags: safeParseArray(d.dietary_tags),
+      source_url: d.source_url,
+      source_urls: safeParseArray(d.source_urls_json),
+    }));
+
+    return this.replaceDishesForRestaurant(
+      targetRestaurantId,
+      primarySnapshotId,
+      combinedHash,
+      extracted,
+    );
+  }
 }
 
 function safeParseArray(raw: string): string[] {
   try {
     const parsed = JSON.parse(raw);
     return Array.isArray(parsed) ? parsed.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
+function safeParseVariants(raw: string): ExtractedDish['variants'] {
+  try {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed
+      .filter((v): v is Record<string, unknown> => Boolean(v && typeof v === 'object'))
+      .map((v) => ({
+        label: typeof v.label === 'string' ? v.label : '',
+        price_raw: typeof v.price_raw === 'string' ? v.price_raw : null,
+        price_cents: typeof v.price_cents === 'number' ? v.price_cents : null,
+      }))
+      .filter((v) => v.label.length > 0);
   } catch {
     return [];
   }

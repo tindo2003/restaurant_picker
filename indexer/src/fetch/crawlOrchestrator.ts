@@ -3,10 +3,12 @@ import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import {
   classifyHostSourceType,
+  getRegistrableHost,
   isCrawlableSourceType,
   isLinkHubUrl,
   isSpaLikelyUrl,
 } from '../discover/hostPolicy.js';
+import { normalizeBrandKey } from '../seed/filters.js';
 import {
   extractMenuImageUrls,
   extractPdfLinks,
@@ -32,11 +34,26 @@ import type {
 export interface CrawlStageSummary {
   processed: number;
   succeeded: number;
+  clonedFromSibling: number;
   failed: number;
   snapshotsSaved: number;
   ocrPagesProcessed: number;
   byTier: Record<string, number>;
   byFailure: Record<string, number>;
+}
+
+function computeBrandDomainKey(
+  r: Pick<RestaurantRecord, 'name' | 'website_url' | 'source_type'>,
+): string | null {
+  if (!r.website_url || r.source_type !== 'official_site') return null;
+  const brand = normalizeBrandKey(r.name);
+  if (brand.length < 4) return null;
+  try {
+    const host = getRegistrableHost(new URL(r.website_url).hostname);
+    return host && host.includes('.') ? `${brand}::${host}` : null;
+  } catch {
+    return null;
+  }
 }
 
 function textLooksLikeMenu(text: string): boolean {
@@ -81,8 +98,10 @@ async function crawlSingleRestaurant(
   robots: RobotsCache,
   budget: BudgetTracker,
   keepMedia: boolean,
+  deadlineMs: number,
   onProgress?: (msg: string) => void,
 ): Promise<SingleRestaurantCrawlResult> {
+  const deadlineAt = Date.now() + deadlineMs;
   // Never crawl third-party marketplaces (DoorDash/UberEats/Grubhub/Yelp/Facebook)
   const primaryUrl = restaurant.website_url;
   const primaryType = primaryUrl
@@ -169,6 +188,13 @@ async function crawlSingleRestaurant(
   const maxVisits = config.maxMenuPagesPerRestaurant + 4;
 
   while (queue.length > 0 && pagesVisited < maxVisits) {
+    if (Date.now() >= deadlineAt) {
+      if (snapshotsSaved === 0 && !primaryTaxonomy) {
+        primaryTaxonomy = 'timeout';
+        primaryErrorMsg = `Per-restaurant crawl deadline (${Math.round(deadlineMs / 1000)}s) exceeded`;
+      }
+      break;
+    }
     const item = queue.shift()!;
     if (visitedUrls.has(item.url)) continue;
 
@@ -485,6 +511,7 @@ export async function runCrawlStage(
     force?: boolean;
     concurrency?: number;
     keepMedia?: boolean;
+    deadlineMs?: number;
     restaurantIds?: number[];
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
@@ -508,6 +535,7 @@ export async function runCrawlStage(
   const summary: CrawlStageSummary = {
     processed: 0,
     succeeded: 0,
+    clonedFromSibling: 0,
     failed: 0,
     snapshotsSaved: 0,
     ocrPagesProcessed: 0,
@@ -520,6 +548,7 @@ export async function runCrawlStage(
   const rateLimiter = new DomainRateLimiter();
   const robots = new RobotsCache();
   const keepMedia = options.keepMedia ?? config.keepMediaCache;
+  const deadlineMs = options.deadlineMs ?? config.crawlRestaurantDeadlineMs;
   const concurrency = Math.max(
     1,
     Math.min(options.concurrency ?? config.crawlConcurrency, targets.length),
@@ -527,6 +556,7 @@ export async function runCrawlStage(
 
   let cursor = 0;
   let budgetTripped: Error | null = null;
+  const inFlightBrandDomains = new Map<string, Promise<void>>();
 
   const worker = async () => {
     while (true) {
@@ -536,6 +566,69 @@ export async function runCrawlStage(
 
       const r = targets[idx];
       summary.processed++;
+
+      // Coalesce concurrent sibling crawls for the exact same (brand, official_domain)
+      const siblingKey = !options.force ? computeBrandDomainKey(r) : null;
+      if (siblingKey) {
+        const pendingSibling = inFlightBrandDomains.get(siblingKey);
+        if (pendingSibling) {
+          await pendingSibling;
+        }
+      }
+
+      // $0 regional chain reuse: clone extracted dishes or snapshots from sibling sharing brand + official domain
+      if (siblingKey) {
+        const sibling = store.findReusableSibling(r);
+        if (sibling) {
+          if (sibling.crawlStatus === 'extracted') {
+            const clonedDishes = store.cloneDishesFromRestaurant(
+              r.id,
+              sibling.sourceRestaurantId,
+            );
+            if (clonedDishes > 0) {
+              summary.succeeded++;
+              summary.clonedFromSibling++;
+              summary.snapshotsSaved++;
+              summary.byTier['chain_clone'] =
+                (summary.byTier['chain_clone'] ?? 0) + 1;
+              store.updateRestaurantCrawlStatus(r.id, 'extracted', null);
+              store.updateJob(r.id, 'crawl', 'done');
+              store.updateJob(r.id, 'extract', 'done');
+              options.onProgress?.(
+                `[crawl:clone-dishes] ${r.name} -> ${clonedDishes} dishes ($0 cloned from ${sibling.sourceName})`,
+              );
+              continue;
+            }
+          } else {
+            const clonedSnaps = store.cloneSnapshotsFromSibling(
+              r.id,
+              sibling.sourceRestaurantId,
+            );
+            if (clonedSnaps > 0) {
+              summary.succeeded++;
+              summary.clonedFromSibling++;
+              summary.snapshotsSaved += clonedSnaps;
+              summary.byTier['chain_clone'] =
+                (summary.byTier['chain_clone'] ?? 0) + 1;
+              store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
+              store.updateJob(r.id, 'crawl', 'done');
+              options.onProgress?.(
+                `[crawl:clone-snaps] ${r.name} -> ${clonedSnaps} snapshot(s) ($0 cloned from ${sibling.sourceName})`,
+              );
+              continue;
+            }
+          }
+        }
+      }
+
+      const siblingLock: { release?: () => void } = {};
+      if (siblingKey && !inFlightBrandDomains.has(siblingKey)) {
+        const lockPromise = new Promise<void>((resolve) => {
+          siblingLock.release = resolve;
+        });
+        inFlightBrandDomains.set(siblingKey, lockPromise);
+      }
+
       store.updateJob(r.id, 'crawl', 'running');
 
       try {
@@ -546,6 +639,7 @@ export async function runCrawlStage(
           robots,
           budget,
           keepMedia,
+          deadlineMs,
           options.onProgress,
         );
         summary.snapshotsSaved += res.snapshotsSaved;
@@ -602,6 +696,11 @@ export async function runCrawlStage(
         );
         store.updateJob(r.id, 'crawl', 'failed', msg.slice(0, 200));
         options.onProgress?.(`[crawl:error] ${r.name} -> ${msg.slice(0, 140)}`);
+      } finally {
+        if (siblingLock.release && siblingKey) {
+          inFlightBrandDomains.delete(siblingKey);
+          siblingLock.release();
+        }
       }
     }
   };

@@ -19,6 +19,7 @@ import type {
 export interface ExtractStageSummary {
   processed: number;
   extracted: number;
+  cloned: number;
   skippedUnchanged: number;
   failed: number;
   totalDishes: number;
@@ -543,6 +544,7 @@ export async function runExtractStage(
   const summary: ExtractStageSummary = {
     processed: 0,
     extracted: 0,
+    cloned: 0,
     skippedUnchanged: 0,
     failed: 0,
     totalDishes: 0,
@@ -557,6 +559,7 @@ export async function runExtractStage(
   );
   let cursor = 0;
   let budgetTripped: Error | null = null;
+  const inFlightHashes = new Map<string, Promise<void>>();
 
   const worker = async () => {
     while (true) {
@@ -581,6 +584,55 @@ export async function runExtractStage(
         summary.skippedUnchanged++;
         store.updateJob(r.id, 'extract', 'done');
         continue;
+      }
+
+      // If another concurrent worker is extracting the exact same combinedHash, wait for it
+      // so we can clone its dishes at $0 Bedrock cost instead of running a duplicate LLM call.
+      if (!options.force) {
+        const pendingHash = inFlightHashes.get(combinedHash);
+        if (pendingHash) {
+          await pendingHash;
+        }
+      }
+
+      // $0 cross-restaurant reuse: identical snapshot content hash OR extracted regional sibling
+      if (!options.force) {
+        const hashMatch = store.findExtractedByCombinedHash(combinedHash, r.id);
+        const siblingMatch = hashMatch
+          ? null
+          : store.findReusableSibling(r, { requireExtracted: true });
+        const reuseSource = hashMatch ?? siblingMatch;
+
+        if (reuseSource) {
+          const clonedCount = store.cloneDishesFromRestaurant(
+            r.id,
+            reuseSource.sourceRestaurantId,
+            {
+              combinedHash,
+              primarySnapshotId: snapshots[0].id,
+              ensureSnapshot: false,
+            },
+          );
+          if (clonedCount > 0) {
+            summary.extracted++;
+            summary.cloned++;
+            summary.totalDishes += clonedCount;
+            store.updateRestaurantCrawlStatus(r.id, 'extracted', null);
+            store.updateJob(r.id, 'extract', 'done');
+            options.onProgress?.(
+              `[extract:clone] ${r.name} -> ${clonedCount} dishes ($0 reused from ${reuseSource.sourceName})`,
+            );
+            continue;
+          }
+        }
+      }
+
+      const hashLock: { release?: () => void } = {};
+      if (!inFlightHashes.has(combinedHash)) {
+        const lockPromise = new Promise<void>((resolve) => {
+          hashLock.release = resolve;
+        });
+        inFlightHashes.set(combinedHash, lockPromise);
       }
 
       store.updateJob(r.id, 'extract', 'running');
@@ -694,6 +746,11 @@ export async function runExtractStage(
         );
         store.updateJob(r.id, 'extract', 'failed', msg.slice(0, 200));
         options.onProgress?.(`[extract:error] ${r.name} -> ${msg.slice(0, 140)}`);
+      } finally {
+        if (hashLock.release) {
+          inFlightHashes.delete(combinedHash);
+          hashLock.release();
+        }
       }
     }
   };

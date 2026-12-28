@@ -4,6 +4,11 @@ import { Command } from 'commander';
 import { config, ensureRuntimeDirs } from './config.js';
 import { MenuStore } from './db/store.js';
 import { runSeedStage } from './seed/sccSocrata.js';
+import {
+  buildOvertureSpatialIndex,
+  loadOverturePlaces,
+  type OvertureSpatialIndex,
+} from './discover/overture.js';
 import { runResolveStage } from './discover/urlResolver.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
@@ -71,13 +76,15 @@ program
 program
   .command('seed')
   .description(
-    'Stage 1: Seed 150 stratified San Jose restaurants (default) or all Santa Clara County restaurants (--all) + 18 golden edge cases',
+    'Stage 1: Seed 150 stratified San Jose restaurants (default), stratified county canary (--canary <n>), or all Santa Clara County restaurants (--all) + 18 golden edge cases',
   )
   .option('--all', 'Seed all eligible Santa Clara County DEH restaurants (no 150-row pilot cap)')
+  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
   .option('--city <city>', 'Filter SCC DEH seed to a specific city (e.g. SUNNYVALE, CUPERTINO)')
   .option('--zip <zip>', 'Filter SCC DEH seed to a specific 5-digit ZIP code')
+  .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
   .option('--skip-scc', 'Only seed the golden edge-case restaurants')
-  .option('--salt <seed>', 'Deterministic sampling salt (pilot mode)', 'sj-pilot-v1')
+  .option('--salt <seed>', 'Deterministic sampling salt (pilot/canary mode)', 'sj-pilot-v1')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
     const start = Date.now();
@@ -85,8 +92,10 @@ program
       const summary = await runSeedStage(store, {
         skipScc: Boolean(opts.skipScc),
         all: Boolean(opts.all),
+        canaryCount: parseIntOpt(opts.canary),
         city: opts.city,
         zip: opts.zip,
+        includeNationalChains: Boolean(opts.includeNationalChains),
         seedSalt: opts.salt,
       });
       console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
@@ -103,6 +112,7 @@ program
   .option('--golden-only', 'Only process golden edge-case restaurants')
   .option('--only-failed', 'Only retry failed resolve jobs')
   .option('--force', 'Re-resolve even if a website is already stored')
+  .option('--concurrency <n>', 'Parallel resolve workers', String(config.resolveConcurrency))
   .option('--skip-overture', 'Skip Overture Maps DuckDB S3 lookup')
   .option('--skip-grounding', 'Skip Bedrock nova_grounding fallback')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
@@ -121,6 +131,7 @@ program
         onlyGolden: Boolean(opts.goldenOnly),
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
+        concurrency: parseIntOpt(opts.concurrency),
         skipOverture: Boolean(opts.skipOverture),
         skipGrounding: Boolean(opts.skipGrounding),
         shouldStop: interrupt.shouldStop,
@@ -380,27 +391,33 @@ async function runSinglePipelineBatch(params: {
   capUsd: number;
   limit?: number;
   onlyGolden?: boolean;
+  resolveConcurrency?: number;
   crawlConcurrency?: number;
   extractConcurrency?: number;
+  preloadedOvertureIndex?: OvertureSpatialIndex | null;
   keepMedia?: boolean;
   useSerpApi?: boolean;
   serpApiRemaining?: { value: number };
   shouldStop: () => boolean;
-}): Promise<{ workDone: number }> {
+}): Promise<{ workDone: number; crawlClones: number; extractClones: number }> {
   const {
     store,
     runId,
     capUsd,
     limit,
     onlyGolden,
+    resolveConcurrency,
     crawlConcurrency,
     extractConcurrency,
+    preloadedOvertureIndex,
     keepMedia,
     useSerpApi,
     serpApiRemaining,
     shouldStop,
   } = params;
   let workDone = 0;
+  let crawlClones = 0;
+  let extractClones = 0;
 
   if (!shouldStop()) {
     console.log('\n=== Stage 2: Resolve ===');
@@ -411,6 +428,8 @@ async function runSinglePipelineBatch(params: {
       const resolveRes = await runResolveStage(store, resolveBudget, {
         limit,
         onlyGolden,
+        concurrency: resolveConcurrency,
+        preloadedOvertureIndex,
         shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -447,6 +466,7 @@ async function runSinglePipelineBatch(params: {
         onProgress: (m) => console.log(m),
       });
       processed = crawlRes.processed;
+      crawlClones = crawlRes.clonedFromSibling;
       workDone += processed;
     } finally {
       if (processed > 0 || crawlBudget.sessionCostUsd > 0) {
@@ -482,7 +502,10 @@ async function runSinglePipelineBatch(params: {
       processed = serpRes.processed;
       calls = serpRes.serpApiCalls;
       serpApiRemaining.value = Math.max(0, serpApiRemaining.value - calls);
-      workDone += serpRes.recoveredStructured + serpRes.recoveredPhotoOcr;
+      workDone +=
+        serpRes.recoveredStructured +
+        serpRes.recoveredPhotoOcr +
+        serpRes.recoveredMapsPhotosOcr;
     } finally {
       if (processed > 0 || calls > 0 || serpBudget.sessionCostUsd > 0) {
         store.recordRunMetrics({
@@ -514,6 +537,7 @@ async function runSinglePipelineBatch(params: {
         onProgress: (m) => console.log(m),
       });
       processed = extractRes.processed;
+      extractClones = extractRes.cloned;
       workDone += processed;
     } finally {
       if (processed > 0 || extractBudget.sessionCostUsd > 0) {
@@ -531,7 +555,7 @@ async function runSinglePipelineBatch(params: {
     }
   }
 
-  return { workDone };
+  return { workDone, crawlClones, extractClones };
 }
 
 program
@@ -596,25 +620,31 @@ program
 program
   .command('run-all')
   .description(
-    'Resumable chunked Santa Clara County pipeline: seed --all -> batched resolve/crawl/extract with SIGINT checkpointing -> report & export',
+    'Resumable chunked Santa Clara County pipeline: seed --all (or --canary <n>) -> batched resolve/crawl/extract with SIGINT checkpointing & rotating SQLite backups -> report & export',
   )
   .option('--batch-size <n>', 'Restaurants processed per resumable batch', '500')
   .option('--max-batches <n>', 'Optional max batches to execute in this invocation')
+  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
   .option('--city <city>', 'Optional single-city filter for SCC seed')
   .option('--zip <zip>', 'Optional single-ZIP filter for SCC seed')
+  .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
   .option('--skip-seed', 'Skip re-fetching SCC DEH seed (resume existing DB directly)')
+  .option('--resolve-concurrency <n>', 'Parallel URL resolve workers', String(config.resolveConcurrency))
   .option('--crawl-concurrency <n>', 'Parallel crawl workers', String(config.crawlConcurrency))
   .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
   .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR')
+  .option('--no-backup', 'Skip rotating WAL-safe SQLite backup after each batch')
   .option('--use-serpapi', 'Enable quota-capped Tier 4 SerpApi backfill for failed/missed spots')
   .option('--max-serpapi-calls <n>', 'Hard cap on total SerpApi API calls across batches', String(config.maxSerpApiCalls))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
+    const runStart = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
     const batchSize = parseIntOpt(opts.batchSize) ?? 500;
     const maxBatches = parseIntOpt(opts.maxBatches);
+    const canaryCount = parseIntOpt(opts.canary);
     const serpApiRemaining = {
       value: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
     };
@@ -627,11 +657,17 @@ program
       }
 
       if (!opts.skipSeed) {
-        console.log('=== Stage 1: Seed (Santa Clara County All) ===');
+        console.log(
+          canaryCount
+            ? `=== Stage 1: Seed (Santa Clara County Stratified Canary: ${canaryCount} + 18 golden) ===`
+            : '=== Stage 1: Seed (Santa Clara County All) ===',
+        );
         const seedRes = await runSeedStage(store, {
-          all: true,
+          all: !canaryCount,
+          canaryCount,
           city: opts.city,
           zip: opts.zip,
+          includeNationalChains: Boolean(opts.includeNationalChains),
         });
         console.log(
           JSON.stringify(
@@ -639,8 +675,10 @@ program
               mode: seedRes.mode,
               rawFetched: seedRes.rawFetched,
               filteredOut: seedRes.filteredOut,
+              nationalChainsExcluded: seedRes.nationalChainsExcluded,
               deduped: seedRes.deduped,
               eligiblePool: seedRes.eligiblePool,
+              seeded: seedRes.pilotSampled,
               goldenUpserted: seedRes.goldenUpserted,
               citiesCount: Object.keys(seedRes.byCity).length,
             },
@@ -650,6 +688,25 @@ program
         );
       }
 
+      // Preload Overture spatial index ONCE across all batches
+      let preloadedOvertureIndex: OvertureSpatialIndex | null = null;
+      const pendingResolveCount = store.getRestaurantsForStage('resolve', { limit: 1 }).length;
+      if (pendingResolveCount > 0) {
+        try {
+          console.log(
+            `Preloading Overture Maps Places (${config.overtureRelease}) for Santa Clara County once for all batches...`,
+          );
+          const places = await loadOverturePlaces({ scope: 'scc' });
+          preloadedOvertureIndex = buildOvertureSpatialIndex(places);
+          console.log(
+            `Preloaded & spatially indexed ${places.length} Overture Santa Clara County places.`,
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          console.warn(`Warning: Overture preload failed (${msg}); resolve stage will use fallback.`);
+        }
+      }
+
       let batchNum = 0;
       while (!interrupt.shouldStop()) {
         if (maxBatches && batchNum >= maxBatches) {
@@ -657,17 +714,20 @@ program
           break;
         }
         batchNum++;
+        const batchStart = Date.now();
         console.log(
           `\n================ Batch ${batchNum} (size=${batchSize}, spend=$${store.getTotalSpendUsd().toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
         );
 
-        const { workDone } = await runSinglePipelineBatch({
+        const { workDone, crawlClones, extractClones } = await runSinglePipelineBatch({
           store,
           runId: `${runId}-b${batchNum}`,
           capUsd,
           limit: batchSize,
+          resolveConcurrency: parseIntOpt(opts.resolveConcurrency),
           crawlConcurrency: parseIntOpt(opts.crawlConcurrency),
           extractConcurrency: parseIntOpt(opts.extractConcurrency),
+          preloadedOvertureIndex,
           keepMedia: opts.keepMedia ? true : undefined,
           useSerpApi: Boolean(opts.useSerpapi),
           serpApiRemaining,
@@ -675,7 +735,29 @@ program
         });
 
         generatePilotReports(store);
-        if (workDone === 0) {
+
+        if (workDone > 0) {
+          const totalRows = store.getAllRestaurants();
+          const extractedRows = totalRows.filter((r) => r.crawl_status === 'extracted').length;
+          const totalSpend = store.getTotalSpendUsd();
+          const batchMin = ((Date.now() - batchStart) / 60_000).toFixed(1);
+          const totalMin = ((Date.now() - runStart) / 60_000).toFixed(1);
+          const costPerIndexed = extractedRows > 0 ? totalSpend / extractedRows : 0;
+          console.log(
+            `[heartbeat] Batch ${batchNum} finished in ${batchMin}m (total ${totalMin}m) | Indexed: ${extractedRows}/${totalRows.length} (${((extractedRows / Math.max(1, totalRows.length)) * 100).toFixed(1)}%) | Clones saved: crawl=${crawlClones}, extract=${extractClones} | Spend: $${totalSpend.toFixed(4)} ($${costPerIndexed.toFixed(4)}/indexed)`,
+          );
+
+          if (opts.backup !== false) {
+            const backupPath = store.createRotatingBackup(
+              config.backupsDir,
+              `scc-batch`,
+              config.maxRollingBackups,
+            );
+            if (backupPath) {
+              console.log(`[backup] WAL-safe snapshot saved: ${backupPath}`);
+            }
+          }
+        } else {
           console.log('No remaining pending jobs — full Santa Clara County run complete.');
           break;
         }
