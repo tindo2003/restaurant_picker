@@ -5,6 +5,7 @@ import type { EvidenceTier, VerifiedRestaurant } from '../../../shared/types';
 interface MapViewProps {
   centerLat: number;
   centerLng: number;
+  locationLabel: string;
   radiusMiles: number;
   restaurants: VerifiedRestaurant[];
   selectedPlaceId: string | null;
@@ -12,19 +13,19 @@ interface MapViewProps {
 }
 
 const PIN_COLORS: Record<EvidenceTier, string> = {
-  confirmed_menu: '#1E7A54',
-  mentioned: '#C97316',
-  similar_dish: '#326FA3',
-  cuisine_only: '#7D766D',
+  confirmed_menu: '#197249',
+  mentioned: '#FF4D1C',
+  similar_dish: '#000000',
+  cuisine_only: '#777777',
 };
 
 function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
   const color = PIN_COLORS[tier];
   const size = selected ? 20 : 14;
-  const border = selected ? '3px solid #1F1B16' : '2.5px solid #FFFFFF';
+  const border = selected ? '3px solid #FFD23F' : '2px solid #000000';
   return L.divIcon({
     className: 'dishmap-pin-wrapper',
-    html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color};border:${border};box-shadow:0 2px 6px rgba(0,0,0,0.28);transform:translate(-50%,-50%);"></div>`,
+    html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color};border:${border};box-shadow:0 2px 0 rgba(0,0,0,0.65);transform:translate(-50%,-50%);"></div>`,
     iconSize: [size, size],
     iconAnchor: [0, 0],
   });
@@ -33,7 +34,7 @@ function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
 function createUserOriginIcon(): L.DivIcon {
   return L.divIcon({
     className: 'dishmap-origin-wrapper',
-    html: `<div style="width:15px;height:15px;border-radius:50%;background:#BF4826;border:3px solid #FFFFFF;box-shadow:0 0 0 4px rgba(191,72,38,0.24);transform:translate(-50%,-50%);"></div>`,
+    html: `<div style="width:15px;height:15px;border-radius:50%;background:#000000;border:3px solid #FFD23F;box-shadow:0 0 0 2px #000000;transform:translate(-50%,-50%);"></div>`,
     iconSize: [15, 15],
     iconAnchor: [0, 0],
   });
@@ -50,6 +51,7 @@ function escapeHtml(text: string): string {
 export function MapView({
   centerLat,
   centerLng,
+  locationLabel,
   radiusMiles,
   restaurants,
   selectedPlaceId,
@@ -61,7 +63,6 @@ export function MapView({
   const originMarkerRef = useRef<L.Marker | null>(null);
   const markersRef = useRef<Map<string, L.Marker>>(new Map());
 
-  // Initialize Leaflet map once
   useEffect(() => {
     if (!containerRef.current || mapRef.current) return;
 
@@ -87,7 +88,6 @@ export function MapView({
     };
   }, []);
 
-  // Update origin marker + straight-line radius circle & fit bounds
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
@@ -100,11 +100,11 @@ export function MapView({
     } else {
       circleRef.current = L.circle([centerLat, centerLng], {
         radius: radiusMeters,
-        color: '#BF4826',
-        weight: 1.5,
-        dashArray: '6 5',
-        fillColor: '#BF4826',
-        fillOpacity: 0.06,
+        color: '#FF4D1C',
+        weight: 2.5,
+        dashArray: '7 5',
+        fillColor: '#FF4D1C',
+        fillOpacity: 0.08,
       }).addTo(map);
     }
 
@@ -121,16 +121,14 @@ export function MapView({
 
     const bounds = circleRef.current.getBounds();
     if (bounds.isValid()) {
-      map.fitBounds(bounds, { padding: [26, 26], maxZoom: 14 });
+      map.fitBounds(bounds, { padding: [24, 24], maxZoom: 14 });
     }
   }, [centerLat, centerLng, radiusMiles]);
 
-  // Sync restaurant pins
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
-    // Clear old markers
     for (const marker of markersRef.current.values()) {
       marker.remove();
     }
@@ -144,14 +142,14 @@ export function MapView({
       }).addTo(map);
 
       const dishLine = r.evidence.matchedItemName
-        ? `<div style="margin-top:4px;font-weight:600;color:#175C40;">${escapeHtml(r.evidence.matchedItemName)}${r.evidence.price ? ` · ${escapeHtml(r.evidence.price)}` : ''}</div>`
+        ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(r.evidence.matchedItemName)}${r.evidence.price ? ` (${escapeHtml(r.evidence.price)})` : ''}</div>`
         : '';
 
       marker.bindPopup(
-        `<div style="min-width:170px;font-family:'Plus Jakarta Sans',sans-serif;">
-          <div style="font-weight:700;font-size:13px;color:#1F1B16;">${escapeHtml(r.name)}</div>
-          <div style="font-size:12px;color:#5C5349;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi · ${r.rating ? `★ ${r.rating.toFixed(1)}` : 'No rating'}</div>
+        `<div style="min-width:175px;font-family:'Helvetica Neue',Arial,sans-serif;">
           ${dishLine}
+          <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(r.name)}</div>
+          <div style="font-size:12px;color:#4A4A4A;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi ${r.rating ? `(${r.rating.toFixed(1)} stars)` : ''}</div>
         </div>`,
         { closeButton: false, offset: [0, -6] },
       );
@@ -164,7 +162,6 @@ export function MapView({
     }
   }, [restaurants, selectedPlaceId, onSelectPlace]);
 
-  // Open popup when selected from card list
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !selectedPlaceId) return;
@@ -174,28 +171,37 @@ export function MapView({
     }
   }, [selectedPlaceId]);
 
+  const shortLoc = locationLabel.split(',')[0]?.trim() || 'Bay Area';
+
   return (
-    <div style={{ position: 'relative', width: '100%', height: '100%' }}>
-      <div
-        ref={containerRef}
-        id="bay-area-map"
-        style={{ width: '100%', height: '100%' }}
-        aria-label="Bay Area restaurant radius map"
-      />
-      <div className="map-legend" aria-label="Map pin legend">
-        <span className="legend-item">
-          <span className="legend-dot" style={{ background: '#1E7A54' }} />
-          On menu
-        </span>
-        <span className="legend-item">
-          <span className="legend-dot" style={{ background: '#C97316' }} />
-          Mentioned
-        </span>
-        <span className="legend-item">
-          <span className="legend-dot" style={{ background: '#326FA3' }} />
-          Similar dish
-        </span>
+    <>
+      <div className="map-frame">
+        <div
+          ref={containerRef}
+          id="bay-area-map"
+          style={{ width: '100%', height: '100%' }}
+          aria-label="Bay Area restaurant radius map"
+        />
       </div>
-    </div>
+      <div className="map-bar">
+        <span>
+          {shortLoc}, {radiusMiles} mi straight-line radius
+        </span>
+        <div className="map-legend-inline" aria-label="Map pin legend">
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#197249' }} />
+            On menu
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#FF4D1C' }} />
+            Mentioned
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot" style={{ background: '#000000' }} />
+            Similar
+          </span>
+        </div>
+      </div>
+    </>
   );
 }

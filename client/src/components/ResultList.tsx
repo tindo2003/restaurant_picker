@@ -41,12 +41,12 @@ export function ResultList({
   if (!hasSearched) {
     return (
       <div className="empty-state">
-        <h2>Craving a specific dish in the Bay Area?</h2>
+        <h2>Search by the exact dish you want</h2>
         <p>
-          Type an exact dish like <strong>súp cua</strong>, a cuisine, or a vibe like{' '}
-          <strong>something noodle soup and spicy</strong>, pick your Bay Area spot and
-          straight-line radius, and DishMap will verify real menus and reviews instead
-          of dumping generic restaurant lists.
+          Pick a Bay Area city, set your straight-line radius, and enter a dish like{' '}
+          <strong>súp cua</strong> or a craving like{' '}
+          <strong>something noodle soup and spicy</strong>. DishMap checks real menus
+          and diner mentions so you don&apos;t have to dig through dozens of listings.
         </p>
       </div>
     );
@@ -54,12 +54,12 @@ export function ResultList({
 
   if (!loading && verified.length === 0 && similar.length === 0) {
     return (
-      <div className="cards-list">
+      <div className="status-stack">
         <div className="empty-state">
-          <h2>No verified matches found in this radius</h2>
+          <h2>No verified matches inside this circle</h2>
           <p>
-            Try adjusting your filters (like turning off “Confirmed on menu only” or “Open
-            now”), widening your radius, or checking the nearby spots below.
+            Turn off &ldquo;On menu only&rdquo; or &ldquo;Open now&rdquo;, widen your
+            radius slider, or inspect the unverified nearby spots below.
           </p>
         </div>
 
@@ -75,16 +75,19 @@ export function ResultList({
               {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
               {expansion?.inferredCuisine || ''} spots
             </button>
-            {showUnverified &&
-              unverified.map((r) => (
-                <RestaurantCard
-                  key={r.placeId}
-                  restaurant={r}
-                  selected={selectedPlaceId === r.placeId}
-                  modifiers={modifiers}
-                  onSelect={onSelectPlace}
-                />
-              ))}
+            {showUnverified && (
+              <div className="clippings-grid">
+                {unverified.map((r) => (
+                  <RestaurantCard
+                    key={r.placeId}
+                    restaurant={r}
+                    selected={selectedPlaceId === r.placeId}
+                    modifiers={modifiers}
+                    onSelect={onSelectPlace}
+                  />
+                ))}
+              </div>
+            )}
           </>
         )}
       </div>
@@ -92,16 +95,18 @@ export function ResultList({
   }
 
   return (
-    <div className="cards-list">
-      {verified.map((r) => (
-        <RestaurantCard
-          key={r.placeId}
-          restaurant={r}
-          selected={selectedPlaceId === r.placeId}
-          modifiers={modifiers}
-          onSelect={onSelectPlace}
-        />
-      ))}
+    <div className="status-stack">
+      <div className="clippings-grid">
+        {verified.map((r) => (
+          <RestaurantCard
+            key={r.placeId}
+            restaurant={r}
+            selected={selectedPlaceId === r.placeId}
+            modifiers={modifiers}
+            onSelect={onSelectPlace}
+          />
+        ))}
+      </div>
 
       {showSimilarSection && (
         <>
@@ -109,15 +114,17 @@ export function ResultList({
             <h2>Similar dishes nearby</h2>
             <span>Close culinary cousins</span>
           </div>
-          {similar.map((r) => (
-            <RestaurantCard
-              key={r.placeId}
-              restaurant={r}
-              selected={selectedPlaceId === r.placeId}
-              modifiers={modifiers}
-              onSelect={onSelectPlace}
-            />
-          ))}
+          <div className="clippings-grid">
+            {similar.map((r) => (
+              <RestaurantCard
+                key={r.placeId}
+                restaurant={r}
+                selected={selectedPlaceId === r.placeId}
+                modifiers={modifiers}
+                onSelect={onSelectPlace}
+              />
+            ))}
+          </div>
         </>
       )}
 
@@ -132,7 +139,7 @@ export function ResultList({
           {loadingMore ? (
             <>
               <Loader2 size={15} className="spin" />
-              Checking more nearby spots…
+              Checking more nearby spots
             </>
           ) : (
             <>Check more nearby spots ({remainingUnchecked} remaining in radius)</>
@@ -153,16 +160,19 @@ export function ResultList({
             {expansion?.inferredCuisine || ''} spots
           </button>
 
-          {showUnverified &&
-            unverified.map((r) => (
-              <RestaurantCard
-                key={r.placeId}
-                restaurant={r}
-                selected={selectedPlaceId === r.placeId}
-                modifiers={modifiers}
-                onSelect={onSelectPlace}
-              />
-            ))}
+          {showUnverified && (
+            <div className="clippings-grid">
+              {unverified.map((r) => (
+                <RestaurantCard
+                  key={r.placeId}
+                  restaurant={r}
+                  selected={selectedPlaceId === r.placeId}
+                  modifiers={modifiers}
+                  onSelect={onSelectPlace}
+                />
+              ))}
+            </div>
+          )}
         </>
       )}
     </div>

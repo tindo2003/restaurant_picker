@@ -1,6 +1,6 @@
 import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
 import type { FormEvent } from 'react';
-import type { BayAreaPreset } from '../../../shared/types';
+import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -28,6 +28,8 @@ interface SearchBarProps {
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
   mockMode: boolean;
+  expansion: DishExpansion | null;
+  hasSearched: boolean;
 }
 
 export function SearchBar({
@@ -45,147 +47,160 @@ export function SearchBar({
   onSubmit,
   loading,
   mockMode,
+  expansion,
+  hasSearched,
 }: SearchBarProps) {
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
     onSubmit();
   };
 
+  const cityShort = locationText.split(',')[0]?.trim() || 'Bay Area';
+  const heroHeading = hasSearched && expansion
+    ? `${expansion.canonicalName} near ${cityShort}`
+    : `${query.trim() || 'Bay Area dishes'} near ${cityShort}`;
+
+  const heroSubtitle =
+    hasSearched && expansion
+      ? expansion.queryType === 'vibe'
+        ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
+        : expansion.queryType === 'cuisine'
+          ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
+          : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
+      : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
+
   return (
-    <header className="top-header">
-      <div className="header-inner">
-        <div className="brand-row">
-          <div className="brand-group">
-            <h1 className="brand-title">DishMap</h1>
-            <span className="brand-subtitle">
-              Bay Area menu-verified dish &amp; craving finder
-            </span>
-          </div>
-          <div
-            className="mode-indicator"
-            title={
-              mockMode
-                ? 'Showing sample Bay Area restaurant data'
-                : 'Searching live Bay Area restaurant menus and reviews'
-            }
-          >
-            <span className={`mode-dot ${mockMode ? 'mock' : ''}`} />
-            {mockMode ? 'Sample Bay Area Data' : 'Live Menu Search'}
-          </div>
-        </div>
+    <>
+      <header className="zine-top">
+        <div className="zine-top-inner">
+          <span className="zine-mark">DishMap</span>
 
-        <form className="search-form" onSubmit={handleFormSubmit}>
-          <label className="field-group" htmlFor="dish-query-input">
-            <Utensils size={17} className="field-icon" aria-hidden="true" />
-            <input
-              id="dish-query-input"
-              type="text"
-              className="text-input"
-              value={query}
-              onChange={(e) => onQueryChange(e.target.value)}
-              placeholder="Dish, cuisine, or vibe (e.g. súp cua, spicy noodle soup)"
-              autoComplete="off"
-            />
-          </label>
+          <form className="zine-form" onSubmit={handleFormSubmit}>
+            <label className="zine-field" htmlFor="dish-query-input">
+              <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
+              <input
+                id="dish-query-input"
+                type="text"
+                className="zine-input"
+                value={query}
+                onChange={(e) => onQueryChange(e.target.value)}
+                placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
+                autoComplete="off"
+              />
+            </label>
 
-          <label className="field-group" htmlFor="location-input">
-            <MapPin size={17} className="field-icon" aria-hidden="true" />
-            <input
-              id="location-input"
-              type="text"
-              className="text-input"
-              value={locationText}
-              onChange={(e) => onLocationTextChange(e.target.value)}
-              placeholder="Bay Area city, ZIP, or street address"
-              autoComplete="off"
-            />
+            <label className="zine-field" htmlFor="location-input">
+              <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
+              <input
+                id="location-input"
+                type="text"
+                className="zine-input"
+                value={locationText}
+                onChange={(e) => onLocationTextChange(e.target.value)}
+                placeholder="Bay Area city, ZIP, or street address"
+                autoComplete="off"
+              />
+              <button
+                id="gps-location-btn"
+                type="button"
+                className="gps-btn"
+                onClick={onUseMyLocation}
+                disabled={locatingGps}
+                title="Use my current location"
+                aria-label="Use my current location"
+              >
+                {locatingGps ? (
+                  <Loader2 size={16} className="spin" />
+                ) : (
+                  <Crosshair size={16} />
+                )}
+              </button>
+            </label>
+
+            <div className="zine-radius">
+              <div className="zine-radius-top">
+                <label htmlFor="radius-slider">Radius</label>
+                <span>{radiusMiles} mi</span>
+              </div>
+              <input
+                id="radius-slider"
+                type="range"
+                min={1}
+                max={25}
+                step={1}
+                value={radiusMiles}
+                onChange={(e) => onRadiusChange(Number(e.target.value))}
+              />
+            </div>
+
             <button
-              id="gps-location-btn"
-              type="button"
-              className="gps-btn"
-              onClick={onUseMyLocation}
-              disabled={locatingGps}
-              title="Use my current location"
-              aria-label="Use my current location"
+              id="search-submit-btn"
+              type="submit"
+              className="zine-go"
+              disabled={loading || !query.trim()}
             >
-              {locatingGps ? (
-                <Loader2 size={17} className="spin" />
+              {loading ? (
+                <>
+                  <Loader2 size={16} className="spin" />
+                  Checking
+                </>
               ) : (
-                <Crosshair size={17} />
+                <>
+                  <Search size={16} />
+                  Find dish
+                </>
               )}
             </button>
-          </label>
+          </form>
+        </div>
+      </header>
 
-          <div className="radius-control">
-            <div className="radius-header">
-              <label htmlFor="radius-slider">Straight-line radius</label>
-              <span className="radius-value">{radiusMiles} mi</span>
+      <section className="dish-banner" aria-label="Active dish and Bay Area quick picks">
+        <div className="banner-inner">
+          <div className="banner-row">
+            <div className="banner-copy">
+              <h1 className="big-dish-title">{heroHeading}</h1>
+              <p className="banner-sub">{heroSubtitle}</p>
             </div>
-            <input
-              id="radius-slider"
-              type="range"
-              className="radius-slider"
-              min={1}
-              max={25}
-              step={1}
-              value={radiusMiles}
-              onChange={(e) => onRadiusChange(Number(e.target.value))}
-            />
+            <span className="mode-tag">
+              {mockMode ? 'Sample Bay Area data' : 'Live menu check'}
+            </span>
           </div>
 
-          <button
-            id="search-submit-btn"
-            type="submit"
-            className="search-submit-btn"
-            disabled={loading || !query.trim()}
-          >
-            {loading ? (
-              <>
-                <Loader2 size={17} className="spin" />
-                Checking…
-              </>
-            ) : (
-              <>
-                <Search size={17} />
-                Find Dish
-              </>
-            )}
-          </button>
-        </form>
+          <div className="chip-strip">
+            <div className="chip-set" role="group" aria-label="Example dishes and cravings">
+              <span className="chip-caption">Try</span>
+              {EXAMPLE_DISHES.map((dish) => (
+                <button
+                  key={dish}
+                  type="button"
+                  className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
+                  onClick={() => {
+                    onQueryChange(dish);
+                    onSubmit(dish);
+                  }}
+                >
+                  {dish}
+                </button>
+              ))}
+            </div>
 
-        <div className="chips-bar">
-          <div className="chip-cluster" role="group" aria-label="Example dishes">
-            <span className="chip-label">Try</span>
-            {EXAMPLE_DISHES.map((dish) => (
-              <button
-                key={dish}
-                type="button"
-                className={`chip-btn ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
-                onClick={() => {
-                  onQueryChange(dish);
-                  onSubmit(dish);
-                }}
-              >
-                {dish}
-              </button>
-            ))}
-          </div>
-
-          <div className="chip-cluster" role="group" aria-label="Bay Area cities">
-            <span className="chip-label">Bay Area</span>
-            {presets.slice(0, 9).map((preset) => (
-              <button
-                key={preset.id}
-                type="button"
-                className={`chip-btn ${activePresetId === preset.id ? 'active' : ''}`}
-                onClick={() => onSelectPreset(preset)}
-              >
-                {preset.shortLabel}
-              </button>
-            ))}
+            <div className="chip-set" role="group" aria-label="Bay Area cities">
+              <span className="chip-caption">Bay Area</span>
+              {presets.slice(0, 9).map((preset) => (
+                <button
+                  key={preset.id}
+                  type="button"
+                  className={`zine-chip ${activePresetId === preset.id ? 'active' : ''}`}
+                  onClick={() => onSelectPreset(preset)}
+                >
+                  {preset.shortLabel}
+                </button>
+              ))}
+            </div>
           </div>
         </div>
-      </div>
-    </header>
+      </section>
+    </>
   );
 }

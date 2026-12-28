@@ -1,4 +1,4 @@
-import { Compass, Sparkles } from 'lucide-react';
+import { Compass } from 'lucide-react';
 import type { DishExpansion } from '../../../shared/types';
 import type { WidenNotice } from '../hooks/useDishSearch';
 
@@ -36,67 +36,44 @@ export function ProgressBanner({
         </div>
       )}
 
-      {expansion && expansion.queryType === 'dish' && (
-        <div className="expansion-strip">
-          <strong>{expansion.canonicalName}</strong>
-          {expansion.modifiers.length > 0 && (
-            <> · preferences: <strong>{expansion.modifiers.join(', ')}</strong></>
-          )}
-          <div className="alias-list">
-            Also checking menu aliases:{' '}
-            {expansion.variants.slice(0, 6).join(' · ')}
-          </div>
-        </div>
-      )}
-
-      {expansion && expansion.queryType === 'vibe' && (
-        <div className="expansion-strip">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 6 }}>
-            <Sparkles size={14} style={{ color: 'var(--accent-primary)', flexShrink: 0 }} />
-            <span>
-              Vibe match: <strong>{expansion.canonicalName}</strong> — checking menus for:
-            </span>
-          </div>
-          {expansion.suggestedDishes && expansion.suggestedDishes.length > 0 ? (
-            <div className="chip-cluster">
+      {expansion &&
+        expansion.queryType === 'vibe' &&
+        expansion.suggestedDishes &&
+        expansion.suggestedDishes.length > 0 && (
+          <div className="vibe-box">
+            <span>Narrow to a specific dish for this craving:</span>
+            <div className="chip-set">
               {expansion.suggestedDishes.map((dish) => (
                 <button
                   key={dish}
                   type="button"
-                  className="chip-btn"
+                  className="zine-chip"
                   onClick={() => onSelectSuggestedDish(dish)}
-                  title={`Narrow search specifically to ${dish}`}
                 >
                   {dish}
                 </button>
               ))}
             </div>
-          ) : (
-            <div className="alias-list">
-              Checking menus for: {expansion.variants.slice(0, 6).join(' · ')}
-            </div>
-          )}
-        </div>
-      )}
+          </div>
+        )}
 
       {widenNotice && (
-        <div className="widen-banner" role="status">
+        <div className="widen-strip" role="status">
           <Compass size={17} style={{ flexShrink: 0, marginTop: 2 }} />
           <span>
-            Auto-widened radius from <strong>{widenNotice.fromMiles} mi</strong> to{' '}
-            <strong>{widenNotice.toMiles} mi</strong> to find at least 3 verified matches
-            (capped at 15 mi).
+            Widened straight-line radius from {widenNotice.fromMiles} mi to{' '}
+            {widenNotice.toMiles} mi to find at least 3 verified matches (15 mi cap).
           </span>
         </div>
       )}
 
       {(loading || loadingMore) && (
-        <div className="progress-card" role="status" aria-live="polite">
+        <div className="progress-box" role="status" aria-live="polite">
           <div className="progress-row">
-            <span>{statusMessage || 'Checking restaurant menus…'}</span>
+            <span>{statusMessage || 'Checking nearby restaurant menus'}</span>
             {total > 0 && (
-              <span className="result-submeta">
-                {checked}/{total} checked
+              <span>
+                {checked} of {total} checked
               </span>
             )}
           </div>

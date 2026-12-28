@@ -33,12 +33,10 @@ export function FilterBar({
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
-        <div className="result-summary">
-          <span>
-            {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
-          </span>
+        <h2 className="result-summary">
+          {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
           <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
-        </div>
+        </h2>
 
         {showRefresh && (
           <button
@@ -47,32 +45,32 @@ export function FilterBar({
             className="refresh-live-btn"
             onClick={onRefreshLive}
             disabled={loading}
-            title="Bypass the 7-day local cache and re-check menus live"
+            title="Bypass the 7-day cache and re-check menus live"
           >
             <RefreshCw size={13} className={loading ? 'spin' : ''} />
-            Refresh live
+            Check again live
           </button>
         )}
       </div>
 
-      <div className="filter-controls">
+      <div className="chip-set">
         <button
           id="filter-confirmed-only"
           type="button"
           aria-pressed={filters.confirmedOnly}
-          className={`filter-pill ${filters.confirmedOnly ? 'active' : ''}`}
+          className={`zine-chip yellow ${filters.confirmedOnly ? 'active' : ''}`}
           onClick={() =>
             onChange({ ...filters, confirmedOnly: !filters.confirmedOnly })
           }
         >
-          Confirmed on menu only
+          On menu only
         </button>
 
         <button
           id="filter-open-now"
           type="button"
           aria-pressed={filters.openNow}
-          className={`filter-pill ${filters.openNow ? 'active' : ''}`}
+          className={`zine-chip yellow ${filters.openNow ? 'active' : ''}`}
           onClick={() => onChange({ ...filters, openNow: !filters.openNow })}
         >
           Open now
@@ -83,7 +81,7 @@ export function FilterBar({
             key={tier}
             type="button"
             aria-pressed={filters.price === tier}
-            className={`filter-pill ${filters.price === tier ? 'active' : ''}`}
+            className={`zine-chip yellow ${filters.price === tier ? 'active' : ''}`}
             onClick={() =>
               onChange({
                 ...filters,
@@ -97,7 +95,7 @@ export function FilterBar({
 
         <select
           id="filter-min-rating"
-          className="filter-select"
+          className="zine-select"
           aria-label="Minimum rating"
           value={filters.minRating}
           onChange={(e) =>
@@ -111,16 +109,16 @@ export function FilterBar({
 
         <select
           id="filter-sort"
-          className="filter-select"
+          className="zine-select"
           aria-label="Sort results"
           value={filters.sortBy}
           onChange={(e) =>
             onChange({ ...filters, sortBy: e.target.value as SortMode })
           }
         >
-          <option value="best">Sort: Best match</option>
-          <option value="distance">Sort: Closest</option>
-          <option value="rating">Sort: Highest rated</option>
+          <option value="best">Best match</option>
+          <option value="distance">Closest first</option>
+          <option value="rating">Highest rated</option>
         </select>
       </div>
     </section>

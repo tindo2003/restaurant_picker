@@ -47,7 +47,6 @@ export function App() {
 
   const { state, search, refreshLive, loadMore } = useDishSearch();
 
-  // Fetch presets & health mode on mount
   useEffect(() => {
     fetch('/api/presets')
       .then((r) => (r.ok ? r.json() : null))
@@ -74,7 +73,6 @@ export function App() {
 
       let targetCoords = overrideCoords ?? coords;
 
-      // If user typed a custom address/city (no active preset match), geocode first
       if (!overrideCoords && !activePresetId && locationText.trim()) {
         try {
           const res = await fetch(
@@ -92,7 +90,7 @@ export function App() {
           setCoords(targetCoords);
           setLocationText(geo.displayName);
         } catch {
-          setGeoError('Location lookup failed. Check that the local server is running.');
+          setGeoError('Location lookup failed. Check your connection and try again.');
           return;
         }
       }
@@ -157,7 +155,6 @@ export function App() {
     }
   }, []);
 
-  // Apply client-side filters & sorting cleanly
   const { verified, similar, unverified, mapRestaurants } = useMemo(() => {
     const passesCommonFilters = (r: VerifiedRestaurant) => {
       if (filters.openNow && r.isOpenNow === false) return false;
@@ -173,7 +170,6 @@ export function App() {
       if (filters.sortBy === 'rating') {
         return (b.rating ?? 0) - (a.rating ?? 0) || a.distanceMiles - b.distanceMiles;
       }
-      // Best match: confirmed_menu -> mentioned -> modifierMatch -> distance
       const tierRank = {
         confirmed_menu: 0,
         mentioned: 1,
@@ -249,6 +245,8 @@ export function App() {
         }}
         loading={state.loading}
         mockMode={state.hasSearched ? state.mockMode : serverMockMode}
+        expansion={state.expansion}
+        hasSearched={state.hasSearched}
       />
 
       <div className="mobile-toggle-bar" role="tablist" aria-label="View mode">
@@ -257,7 +255,7 @@ export function App() {
           className={`mobile-tab-btn ${mobileView === 'list' ? 'active' : ''}`}
           onClick={() => setMobileView('list')}
         >
-          List ({verified.length})
+          Dishes ({verified.length})
         </button>
         <button
           type="button"
@@ -268,8 +266,20 @@ export function App() {
         </button>
       </div>
 
-      <main className={`workspace mobile-show-${mobileView}`}>
-        <div className="results-pane">
+      <main className={`zine-ledger mobile-show-${mobileView}`}>
+        <aside className="map-side">
+          <MapView
+            centerLat={coords.lat}
+            centerLng={coords.lng}
+            locationLabel={locationText}
+            radiusMiles={effectiveRadius}
+            restaurants={mapRestaurants}
+            selectedPlaceId={selectedPlaceId}
+            onSelectPlace={handleSelectPlace}
+          />
+        </aside>
+
+        <section className="clippings-side" aria-label="Verified dish matches">
           <ProgressBanner
             expansion={state.expansion}
             widenNotice={state.widenNotice}
@@ -313,18 +323,7 @@ export function App() {
             hasSearched={state.hasSearched}
             onLoadMore={loadMore}
           />
-        </div>
-
-        <aside className="map-pane">
-          <MapView
-            centerLat={coords.lat}
-            centerLng={coords.lng}
-            radiusMiles={effectiveRadius}
-            restaurants={mapRestaurants}
-            selectedPlaceId={selectedPlaceId}
-            onSelectPlace={handleSelectPlace}
-          />
-        </aside>
+        </section>
       </main>
     </div>
   );
