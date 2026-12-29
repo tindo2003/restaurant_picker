@@ -44,6 +44,14 @@ import {
   salvageTruncatedDishObjects,
   snapshotLooksExtractable,
 } from './extract/dishExtractor.js';
+import {
+  buildDishEmbeddingText,
+  computeL2NormInt8,
+  cosineSimilarityInt8,
+  quantizeToInt8,
+  runEmbedStage,
+  type EmbedBatchFn,
+} from './embed/dishEmbedder.js';
 import { BudgetCapError, BudgetTracker } from './utils/budget.js';
 import { normalizeText, sha256 } from './utils/text.js';
 
@@ -1108,6 +1116,373 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
     } finally {
       store.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishesHybrid RRF', () => {
+  it('builds deterministic embedding text with canonical_name, native_name, tags, and optional vibe_cues', () => {
+    const text = buildDishEmbeddingText({
+      raw_name: '12. Bún Bò Huế Đặc Biệt',
+      canonical_name: 'Spicy Hue Beef Noodle Soup',
+      native_name: 'Bún Bò Huế',
+      category: 'Noodle Soups',
+      description: 'Lemongrass chili beef broth with pork knuckle',
+      flavor_tags: ['spicy', 'brothy'],
+      dietary_tags: ['beef', 'pork'],
+      vibe_cues: 'fiery comforting rainy day broth',
+      restaurant_name: 'Bun Bo Hue An Nam',
+    });
+
+    assert.match(text, /12\. Bún Bò Huế Đặc Biệt/);
+    assert.match(text, /\(Spicy Hue Beef Noodle Soup\)/);
+    assert.match(text, /\[Noodle Soups\]/);
+    assert.match(text, /flavors: spicy, brothy/);
+    assert.match(text, /dietary: beef, pork/);
+    assert.match(text, /vibe: fiery comforting rainy day broth/);
+    assert.match(text, /@ Bun Bo Hue An Nam$/);
+
+    // Avoid duplicating canonical_name when normalized form equals raw_name
+    const sameName = buildDishEmbeddingText({
+      raw_name: 'Pho Tai',
+      canonical_name: 'Phở Tái',
+      restaurant_name: 'Pho Ha Noi',
+    });
+    assert.equal(sameName.includes('(Phở Tái)'), false);
+  });
+
+  it('computes accurate Int8Array quantization, L2 norm, and cosine similarity with zero-vector safety', () => {
+    const a = quantizeToInt8([100, 0, -50, 200]); // 200 clamps to 127
+    assert.equal(a[3], 127);
+
+    const v1 = new Int8Array([100, 0, 0, 0]);
+    const v2 = new Int8Array([100, 0, 0, 0]);
+    const orth = new Int8Array([0, 100, 0, 0]);
+    const opp = new Int8Array([-100, 0, 0, 0]);
+    const zero = new Int8Array([0, 0, 0, 0]);
+
+    assert.ok(Math.abs(cosineSimilarityInt8(v1, computeL2NormInt8(v1), v2, computeL2NormInt8(v2)) - 1) < 1e-6);
+    assert.ok(Math.abs(cosineSimilarityInt8(v1, computeL2NormInt8(v1), orth, computeL2NormInt8(orth))) < 1e-6);
+    assert.ok(Math.abs(cosineSimilarityInt8(v1, computeL2NormInt8(v1), opp, computeL2NormInt8(opp)) + 1) < 1e-6);
+    assert.equal(cosineSimilarityInt8(v1, computeL2NormInt8(v1), zero, computeL2NormInt8(zero)), 0);
+  });
+
+  it('runs incremental Cohere int8 embed stage with text_hash idempotency, batching, budget cap, and ON DELETE CASCADE', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const rid = store.upsertRestaurant({
+        external_id: 'embed-r1',
+        name: 'Pho Ha Noi',
+        address: '969 Story Rd',
+        city: 'SAN JOSE',
+        postal_code: '95122',
+        lat: 37.3316,
+        lng: -121.8568,
+      });
+      const sid = store.upsertSnapshot({
+        restaurant_id: rid,
+        source_url: 'https://phohanoi.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'Pho Ga $15.50\nBun Bo Hue $16.50\nExtra Noodles $3.00',
+        content_hash: sha256('pho-menu'),
+      });
+      store.replaceDishesForRestaurant(rid, sid, sha256('v1'), [
+        {
+          raw_name: 'Phở Gà',
+          canonical_name: 'Chicken Pho Noodle Soup',
+          native_name: 'Phở Gà',
+          category: 'Noodle Soups',
+          description: 'Comforting aromatic ginger chicken broth',
+          price_raw: '$15.50',
+          price_min_cents: 1550,
+          price_max_cents: 1550,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['comforting', 'brothy'],
+          dietary_tags: ['chicken'],
+          source_url: 'https://phohanoi.com/menu',
+        },
+        {
+          raw_name: 'Bún Bò Huế',
+          canonical_name: 'Spicy Hue Beef Noodle Soup',
+          native_name: 'Bún Bò Huế',
+          category: 'Noodle Soups',
+          description: 'Spicy lemongrass beef noodle soup',
+          price_raw: '$16.50',
+          price_min_cents: 1650,
+          price_max_cents: 1650,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['spicy', 'brothy'],
+          dietary_tags: ['beef'],
+          source_url: 'https://phohanoi.com/menu',
+        },
+        {
+          raw_name: 'Extra Noodles',
+          canonical_name: 'Extra Noodles',
+          native_name: null,
+          category: 'Add-ons',
+          description: null,
+          price_raw: '$3.00',
+          price_min_cents: 300,
+          price_max_cents: 300,
+          variants: [],
+          is_addon: true,
+          flavor_tags: [],
+          dietary_tags: [],
+          source_url: 'https://phohanoi.com/menu',
+        },
+      ]);
+
+      let apiCalls = 0;
+      const mockEmbed: EmbedBatchFn = async (texts) => {
+        apiCalls++;
+        return {
+          dims: 4,
+          estimatedTokens: texts.length * 25,
+          vectors: texts.map((t) =>
+            t.includes('Chicken')
+              ? new Int8Array([100, 20, 0, 0])
+              : new Int8Array([10, 100, 0, 0]),
+          ),
+        };
+      };
+
+      const budget = new BudgetTracker(5, 0);
+      const run1 = await runEmbedStage(store, budget, {
+        batchSize: 1,
+        batchDelayMs: 0,
+        embedBatchFn: mockEmbed,
+        sleepFn: async () => {},
+      });
+
+      // Only the 2 main dishes (is_addon = 0) are embedded across 2 batches
+      assert.equal(run1.totalMainDishes, 2);
+      assert.equal(run1.embedded, 2);
+      assert.equal(run1.skippedUnchanged, 0);
+      assert.equal(run1.batchesProcessed, 2);
+      assert.equal(apiCalls, 2);
+      assert.equal(store.getEmbeddingStats().embedded_dishes, 2);
+
+      // Re-run with unchanged text_hash -> 0 Bedrock calls
+      const run2 = await runEmbedStage(store, budget, {
+        batchSize: 96,
+        batchDelayMs: 0,
+        embedBatchFn: mockEmbed,
+        sleepFn: async () => {},
+      });
+      assert.equal(run2.embedded, 0);
+      assert.equal(run2.skippedUnchanged, 2);
+      assert.equal(apiCalls, 2);
+
+      // Replacing restaurant dishes triggers ON DELETE CASCADE on dish_embeddings
+      store.replaceDishesForRestaurant(rid, sid, sha256('v2'), [
+        {
+          raw_name: 'Phở Gà',
+          canonical_name: 'Chicken Pho Noodle Soup',
+          native_name: 'Phở Gà',
+          category: 'Noodle Soups',
+          description: 'Updated free-range chicken broth',
+          price_raw: '$16.00',
+          price_min_cents: 1600,
+          price_max_cents: 1600,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['comforting', 'brothy'],
+          dietary_tags: ['chicken'],
+          source_url: 'https://phohanoi.com/menu',
+        },
+      ]);
+      assert.equal(store.getEmbeddingStats().embedded_dishes, 0);
+
+      // Budget cap blocks embedding when prior spend already at cap
+      const cappedBudget = new BudgetTracker(1.0, 1.0);
+      await assert.rejects(
+        () =>
+          runEmbedStage(store, cappedBudget, {
+            batchDelayMs: 0,
+            embedBatchFn: mockEmbed,
+            sleepFn: async () => {},
+          }),
+        BudgetCapError,
+      );
+    } finally {
+      store.close();
+    }
+  });
+
+  it('performs geo bounding-box + Haversine filtering, relaxed OR FTS5 fallback, and RRF vector+FTS fusion', () => {
+    const store = new MenuStore(':memory:');
+    try {
+      // Restaurant A: Downtown San Jose (~0.2 mi from query center 37.3382, -121.8863)
+      const rNear = store.upsertRestaurant({
+        external_id: 'geo-near',
+        name: 'Saigon Comfort Kitchen',
+        address: '100 E Santa Clara St',
+        city: 'SAN JOSE',
+        postal_code: '95112',
+        lat: 37.339,
+        lng: -121.885,
+      });
+      const sNear = store.upsertSnapshot({
+        restaurant_id: rNear,
+        source_url: 'https://saigoncomfort.example.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'menu',
+        content_hash: sha256('near'),
+      });
+      store.replaceDishesForRestaurant(rNear, sNear, sha256('near-v1'), [
+        {
+          raw_name: 'Phở Gà Ta',
+          canonical_name: 'Free Range Chicken Pho',
+          native_name: 'Phở Gà Ta',
+          category: 'Soups',
+          description: 'Warm soothing ginger chicken broth with rice noodles',
+          price_raw: '$15.50',
+          price_min_cents: 1550,
+          price_max_cents: 1550,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['brothy', 'comforting'],
+          dietary_tags: ['chicken'],
+          source_url: 'https://saigoncomfort.example.com/menu',
+        },
+        {
+          raw_name: 'Bánh Cống',
+          canonical_name: 'Crispy Shrimp Mung Bean Fritter',
+          native_name: 'Bánh Cống',
+          category: 'Snacks',
+          description: 'Crunchy savory fried rice batter cake with shrimp',
+          price_raw: '$9.50',
+          price_min_cents: 950,
+          price_max_cents: 950,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['crispy', 'savory'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://saigoncomfort.example.com/menu',
+        },
+        {
+          raw_name: 'Súp Cua',
+          canonical_name: 'Crab Asparagus Soup',
+          native_name: 'Súp Cua',
+          category: 'Soups',
+          description: 'Warm silky crab soup',
+          price_raw: '$12.50',
+          price_min_cents: 1250,
+          price_max_cents: 1250,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['warm', 'umami'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://saigoncomfort.example.com/menu',
+        },
+      ]);
+
+      // Restaurant B: Gilroy (~28 mi away — must be excluded by 5-mile radius filter)
+      const rFar = store.upsertRestaurant({
+        external_id: 'geo-far',
+        name: 'Gilroy Broth House',
+        address: '500 First St',
+        city: 'GILROY',
+        postal_code: '95020',
+        lat: 37.0058,
+        lng: -121.5683,
+      });
+      const sFar = store.upsertSnapshot({
+        restaurant_id: rFar,
+        source_url: 'https://gilroybroth.example.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'menu',
+        content_hash: sha256('far'),
+      });
+      store.replaceDishesForRestaurant(rFar, sFar, sha256('far-v1'), [
+        {
+          raw_name: 'Rainy Day Chicken Broth',
+          canonical_name: 'Comforting Rainy Day Chicken Broth',
+          native_name: null,
+          category: 'Soups',
+          description: 'Comforting rainy day broth with herbs',
+          price_raw: '$14.00',
+          price_min_cents: 1400,
+          price_max_cents: 1400,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['comforting', 'brothy'],
+          dietary_tags: ['chicken'],
+          source_url: 'https://gilroybroth.example.com/menu',
+        },
+      ]);
+
+      const nearDishes = store.getDishesForRestaurant(rNear);
+      const farDishes = store.getDishesForRestaurant(rFar);
+      const phoGa = nearDishes.find((d) => d.raw_name === 'Phở Gà Ta')!;
+      const banhCong = nearDishes.find((d) => d.raw_name === 'Bánh Cống')!;
+      const supCua = nearDishes.find((d) => d.raw_name === 'Súp Cua')!;
+      const gilroyBroth = farDishes[0]!;
+
+      // Insert synthetic int8 vectors:
+      // Query vector for "comforting rainy day broth" = [100, 0, 0, 0]
+      // phoGa aligns strongly with broth + matches relaxed OR FTS ("broth") -> hybrid #1!
+      // supCua aligns moderately with broth (vector-only) -> #2
+      // banhCong is orthogonal -> excluded from vector leg
+      // gilroyBroth aligns 1.0 with broth but is 28 mi away -> excluded by geo filter!
+      const embedRows = [
+        { dish_id: phoGa.id, vec: new Int8Array([100, 10, 0, 0]) },
+        { dish_id: supCua.id, vec: new Int8Array([80, 40, 0, 0]) },
+        { dish_id: banhCong.id, vec: new Int8Array([0, 100, 0, 0]) },
+        { dish_id: gilroyBroth.id, vec: new Int8Array([120, 0, 0, 0]) },
+      ];
+      store.upsertDishEmbeddingsBatch(
+        embedRows.map((e) => ({
+          dish_id: e.dish_id,
+          model_id: 'cohere.embed-multilingual-v3',
+          dims: 4,
+          text_hash: sha256(String(e.dish_id)),
+          vector_i8: new Uint8Array(e.vec.buffer, e.vec.byteOffset, e.vec.byteLength),
+          l2_norm: computeL2NormInt8(e.vec),
+        })),
+      );
+
+      const hits = store.searchDishesHybrid('comforting rainy day broth', {
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        queryVector: new Int8Array([100, 0, 0, 0]),
+        limit: 10,
+      });
+
+      // Gilroy spot (28 mi away) must be filtered out
+      assert.equal(
+        hits.some((h) => h.restaurant_name === 'Gilroy Broth House'),
+        false,
+      );
+      // Phở Gà Ta matches BOTH relaxed FTS ("comforting" / "broth") AND vector -> RRF hybrid #1!
+      assert.ok(hits.length >= 2);
+      assert.equal(hits[0].dish_id, phoGa.id);
+      assert.equal(hits[0].match_source, 'hybrid');
+      assert.ok(hits[0].rrf_score > hits[1].rrf_score);
+      assert.ok(hits[0].distance_miles !== null && hits[0].distance_miles < 1);
+      // Súp Cua rescued by vector leg even without exact query words
+      assert.equal(hits[1].dish_id, supCua.id);
+      assert.equal(hits[1].match_source, 'vector');
+
+      // Price filter excludes Phở Gà ($15.50) and keeps Súp Cua ($12.50)
+      const budgetHits = store.searchDishesHybrid('comforting rainy day broth', {
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        maxPriceCents: 1300,
+        queryVector: new Int8Array([100, 0, 0, 0]),
+        limit: 10,
+      });
+      assert.equal(budgetHits.length, 1);
+      assert.equal(budgetHits[0].dish_id, supCua.id);
+    } finally {
+      store.close();
     }
   });
 });

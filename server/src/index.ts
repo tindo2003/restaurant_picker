@@ -8,6 +8,7 @@ import { geocodeRouter } from './routes/geocode.js';
 import { searchRouter } from './routes/search.js';
 import { isBedrockConfigured } from './services/bedrock.js';
 import { isGeminiConfigured } from './services/gemini.js';
+import { getLocalMenuIndex } from './services/localMenuIndex.js';
 
 const app = express();
 
@@ -18,14 +19,16 @@ app.use((req, _res, next) => {
   next();
 });
 
-// Initialize built-in Node 22 SQLite cache store
+// Initialize built-in Node 22 SQLite cache store and optional Tier 0 local menu index
 const cache = getCacheDb();
+const localIndex = getLocalMenuIndex();
 
 app.get('/api/health', (_req, res) => {
   res.json({
     ok: true,
     mockMode: config.useMockData,
     cacheBackend: cache.backend,
+    localIndex: localIndex.getStatus(),
     providers: {
       googlePlaces: config.googlePlacesApiKey.length > 0,
       awsBedrock: isBedrockConfigured(),

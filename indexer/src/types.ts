@@ -141,3 +141,35 @@ export interface RunMetricsInput {
   estimated_cost_usd: number;
   duration_ms: number;
 }
+
+export interface DishForEmbeddingRow {
+  dish_id: number;
+  restaurant_id: number;
+  restaurant_name: string;
+  raw_name: string;
+  canonical_name: string;
+  native_name: string | null;
+  category: string | null;
+  description: string | null;
+  flavor_tags: string;
+  dietary_tags: string;
+  existing_model_id: string | null;
+  existing_text_hash: string | null;
+  existing_vibe_cues: string | null;
+}
+
+export interface DishEmbeddingUpsert {
+  dish_id: number;
+  model_id: string;
+  dims: number;
+  text_hash: string;
+  vector_i8: Uint8Array;
+  l2_norm: number;
+  vibe_cues?: string | null;
+}
+
+export interface EmbeddingStats {
+  total_main_dishes: number;
+  embedded_dishes: number;
+  by_model: Record<string, number>;
+}

@@ -36,6 +36,41 @@ export interface ExpandResponse {
   expansion: DishExpansion;
   mockMode: boolean;
   fromCache: boolean;
+  inIndexedCoverage?: boolean;
+}
+
+export interface LocalIndexBounds {
+  minLat: number;
+  maxLat: number;
+  minLng: number;
+  maxLng: number;
+}
+
+export interface LocalIndexStatus {
+  enabled: boolean;
+  bounds: LocalIndexBounds | null;
+  restaurantCount: number;
+  dishCount: number;
+  embeddedDishCount: number;
+}
+
+export interface MatchedMenuDish {
+  dishId: number;
+  name: string;
+  canonicalName: string;
+  nativeName: string | null;
+  price: string | null;
+  description: string | null;
+  sourceUrl: string | null;
+  clusterKey: string;
+}
+
+export interface GroundedDishChip {
+  id: string;
+  label: string;
+  restaurantCount: number;
+  dishIds: number[];
+  placeIds: string[];
 }
 
 export interface BayAreaPreset {
@@ -83,6 +118,8 @@ export interface VerifiedRestaurant {
   googleMapsUri: string;
   cuisineLabel: string;
   evidence: DishEvidence;
+  matchedDishes?: MatchedMenuDish[];
+  indexerRestaurantId?: number;
 }
 
 export interface SearchStats {
@@ -98,6 +135,8 @@ export interface SearchStats {
   placesApiCalls: number;
   bedrockCalls: number;
   geminiGroundingCalls: number;
+  searchSource?: 'local_index' | 'live_pipeline' | 'mock';
+  localIndexMs?: number;
 }
 
 export type SearchSSEEvent =
@@ -105,6 +144,12 @@ export type SearchSSEEvent =
       type: 'expansion';
       expansion: DishExpansion;
       mockMode: boolean;
+      searchSource?: 'local_index' | 'live_pipeline' | 'mock';
+    }
+  | {
+      type: 'chips';
+      chips: GroundedDishChip[];
+      totalRestaurants: number;
     }
   | {
       type: 'status';

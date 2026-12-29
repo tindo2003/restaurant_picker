@@ -28,6 +28,7 @@ interface SearchBarProps {
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
   mockMode: boolean;
+  searchSource?: 'local_index' | 'live_pipeline' | 'mock' | null;
   expansion: DishExpansion | null;
   hasSearched: boolean;
 }
@@ -47,6 +48,7 @@ export function SearchBar({
   onSubmit,
   loading,
   mockMode,
+  searchSource,
   expansion,
   hasSearched,
 }: SearchBarProps) {
@@ -70,6 +72,13 @@ export function SearchBar({
             ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
             : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
       : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
+
+  const modeTagLabel =
+    searchSource === 'local_index'
+      ? 'South Bay Menu Index'
+      : mockMode
+        ? 'Sample Bay Area data'
+        : 'Live menu check';
 
   return (
     <>
@@ -164,9 +173,7 @@ export function SearchBar({
               <h1 className="big-dish-title">{heroHeading}</h1>
               <p className="banner-sub">{heroSubtitle}</p>
             </div>
-            <span className="mode-tag">
-              {mockMode ? 'Sample Bay Area data' : 'Live menu check'}
-            </span>
+            <span className="mode-tag">{modeTagLabel}</span>
           </div>
 
           <div className="chip-strip">

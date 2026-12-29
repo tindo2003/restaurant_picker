@@ -1,5 +1,5 @@
 import { RefreshCw } from 'lucide-react';
-import type { PriceLevel } from '../../../shared/types';
+import type { GroundedDishChip, PriceLevel } from '../../../shared/types';
 
 export type SortMode = 'best' | 'distance' | 'rating';
 
@@ -19,6 +19,10 @@ interface FilterBarProps {
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
+  groundedChips?: GroundedDishChip[];
+  activeDishChipId?: string | null;
+  totalGroundedCount?: number;
+  onSelectDishChip?: (chipId: string | null) => void;
 }
 
 export function FilterBar({
@@ -29,6 +33,10 @@ export function FilterBar({
   onRefreshLive,
   loading,
   showRefresh,
+  groundedChips = [],
+  activeDishChipId = null,
+  totalGroundedCount = 0,
+  onSelectDishChip,
 }: FilterBarProps) {
   return (
     <section className="filter-bar" aria-label="Result filters">
@@ -52,6 +60,39 @@ export function FilterBar({
           </button>
         )}
       </div>
+
+      {groundedChips.length > 0 && onSelectDishChip && (
+        <div
+          className="grounded-chips-bar"
+          role="group"
+          aria-label="Filter by grounded matched dish"
+        >
+          <span className="chip-caption">Dishes</span>
+          <button
+            type="button"
+            aria-pressed={activeDishChipId === null}
+            className={`zine-chip grounded-dish-chip ${activeDishChipId === null ? 'active' : ''}`}
+            onClick={() => onSelectDishChip(null)}
+          >
+            All <span className="grounded-chip-count">({totalGroundedCount})</span>
+          </button>
+          {groundedChips.map((chip) => {
+            const isActive = activeDishChipId === chip.id;
+            return (
+              <button
+                key={chip.id}
+                type="button"
+                aria-pressed={isActive}
+                className={`zine-chip grounded-dish-chip ${isActive ? 'active' : ''}`}
+                onClick={() => onSelectDishChip(chip.id)}
+              >
+                {chip.label}{' '}
+                <span className="grounded-chip-count">({chip.restaurantCount})</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="chip-set">
         <button

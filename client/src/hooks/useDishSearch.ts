@@ -2,6 +2,8 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type {
   DishExpansion,
   ExpandResponse,
+  GroundedDishChip,
+  LocalIndexStatus,
   SearchSSEEvent,
   SearchStats,
   VerifiedRestaurant,
@@ -36,6 +38,9 @@ export interface DishSearchState {
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
   mockMode: boolean;
+  searchSource: 'local_index' | 'live_pipeline' | 'mock' | null;
+  groundedChips: GroundedDishChip[];
+  activeDishChipId: string | null;
   statusMessage: string;
   checked: number;
   total: number;
@@ -57,6 +62,9 @@ const INITIAL_STATE: DishSearchState = {
   expansion: null,
   vibePicker: null,
   mockMode: true,
+  searchSource: null,
+  groundedChips: [],
+  activeDishChipId: null,
   statusMessage: '',
   checked: 0,
   total: 0,
@@ -72,11 +80,25 @@ const INITIAL_STATE: DishSearchState = {
 
 const MAX_SELECTED_DISHES = 3;
 
-export function useDishSearch() {
+function isWithinLocalIndexBounds(
+  lat: number,
+  lng: number,
+  status: LocalIndexStatus | null | undefined,
+): boolean {
+  if (!status?.enabled || !status.bounds) return false;
+  const { minLat, maxLat, minLng, maxLng } = status.bounds;
+  return lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng;
+}
+
+export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const [state, setState] = useState<DishSearchState>(INITIAL_STATE);
   const eventSourceRef = useRef<EventSource | null>(null);
   const expandAbortRef = useRef<AbortController | null>(null);
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
+  const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
+    localIndexStatus,
+  );
+  localIndexStatusRef.current = localIndexStatus;
 
   const closeStream = useCallback(() => {
     if (eventSourceRef.current) {
@@ -120,6 +142,8 @@ export function useDishSearch() {
           ? {}
           : {
               restaurants: [],
+              groundedChips: [],
+              activeDishChipId: null,
               widenNotice: null,
               stats: null,
               hasMore: false,
@@ -156,6 +180,14 @@ export function useDishSearch() {
                 ...prev,
                 expansion: event.expansion,
                 mockMode: event.mockMode,
+                searchSource: event.searchSource ?? prev.searchSource,
+              }));
+              break;
+            case 'chips':
+              setState((prev) => ({
+                ...prev,
+                groundedChips: event.chips,
+                activeDishChipId: null,
               }));
               break;
             case 'status':
@@ -203,6 +235,7 @@ export function useDishSearch() {
                 effectiveRadiusMiles: event.effectiveRadiusMiles,
                 requestedRadiusMiles: event.requestedRadiusMiles,
                 stats: event.stats,
+                searchSource: event.stats.searchSource ?? prev.searchSource,
                 hasMore: event.hasMore,
                 nextOffset: event.nextOffset,
                 statusMessage: '',
@@ -243,10 +276,11 @@ export function useDishSearch() {
   );
 
   /**
-   * Two-step entry point:
-   * 1. Calls fast `GET /api/expand` (~1s).
-   * 2. If `vibe` with suggested dishes, pauses on the interactive dish picker (zero Places/grounding spend).
-   * 3. If `dish` or `cuisine` (or forced literal), immediately starts `/api/search` SSE.
+   * Choice C3 hybrid entry point:
+   * - Inside indexed counties (e.g. Santa Clara County when local menu index is active):
+   *   streams directly to `/api/search` for instant vibe & dish results + grounded dish filter chips.
+   * - Outside indexed counties (SF, Oakland, etc.) or when local index is unavailable:
+   *   uses the existing two-step `/api/expand` -> interactive vibe dish picker flow.
    */
   const search = useCallback(
     async (
@@ -256,7 +290,19 @@ export function useDishSearch() {
       closeStream();
       lastParamsRef.current = params;
 
-      if (params.literal || (params.dishes && params.dishes.length > 0)) {
+      const inLocalBounds =
+        !options.refreshExpand &&
+        isWithinLocalIndexBounds(
+          params.lat,
+          params.lng,
+          localIndexStatusRef.current,
+        );
+
+      if (
+        params.literal ||
+        (params.dishes && params.dishes.length > 0) ||
+        inLocalBounds
+      ) {
         startStream(params, { refresh: false, offset: 0, append: false });
         return;
       }
@@ -271,6 +317,9 @@ export function useDishSearch() {
         loadingMore: false,
         error: null,
         vibePicker: null,
+        searchSource: null,
+        groundedChips: [],
+        activeDishChipId: null,
         widenNotice: null,
         statusMessage: `Understanding "${params.query}"…`,
       }));
@@ -278,6 +327,9 @@ export function useDishSearch() {
       try {
         const expandUrl = new URL('/api/expand', window.location.origin);
         expandUrl.searchParams.set('q', params.query);
+        expandUrl.searchParams.set('lat', String(params.lat));
+        expandUrl.searchParams.set('lng', String(params.lng));
+        expandUrl.searchParams.set('radius', String(params.radiusMiles));
         if (options.refreshExpand) expandUrl.searchParams.set('refresh', 'true');
 
         const res = await fetch(expandUrl.toString(), {
@@ -292,13 +344,18 @@ export function useDishSearch() {
         expandAbortRef.current = null;
         const suggested = data.expansion.suggestedDishes ?? [];
 
-        if (data.expansion.queryType === 'vibe' && suggested.length > 0) {
+        if (
+          !data.inIndexedCoverage &&
+          data.expansion.queryType === 'vibe' &&
+          suggested.length > 0
+        ) {
           setState((prev) => ({
             ...prev,
             expanding: false,
             loading: false,
             expansion: data.expansion,
             mockMode: data.mockMode,
+            searchSource: data.mockMode ? 'mock' : 'live_pipeline',
             statusMessage: '',
             vibePicker: {
               expansion: data.expansion,
@@ -309,7 +366,7 @@ export function useDishSearch() {
           return;
         }
 
-        // Exact dish or broad cuisine -> immediately start SSE search
+        // Exact dish, broad cuisine, or inside indexed coverage -> immediately start SSE search
         startStream(params, { refresh: false, offset: 0, append: false });
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -321,6 +378,13 @@ export function useDishSearch() {
     },
     [closeStream, startStream],
   );
+
+  const selectDishChip = useCallback((chipId: string | null) => {
+    setState((prev) => ({
+      ...prev,
+      activeDishChipId: prev.activeDishChipId === chipId ? null : chipId,
+    }));
+  }, []);
 
   const toggleVibeDish = useCallback((dish: string) => {
     setState((prev) => {
@@ -408,6 +472,7 @@ export function useDishSearch() {
   return {
     state,
     search,
+    selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,
     searchVibeAsLiteral,

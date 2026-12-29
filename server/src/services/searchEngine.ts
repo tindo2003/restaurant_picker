@@ -1,4 +1,5 @@
 import type {
+  DishExpansion,
   SearchSSEEvent,
   SearchStats,
   VerifiedRestaurant,
@@ -7,11 +8,21 @@ import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { buildAutoWidenSteps } from '../utils/geo.js';
 import { expandDishQuery, expandMultipleDishes } from './dishExpander.js';
+import {
+  getLocalMenuIndex,
+  type LocalMenuIndex,
+  type LocalSearchResult,
+} from './localMenuIndex.js';
 import { getMockRestaurantsForQuery } from './mockData.js';
 import {
   discoverCandidatesFromPlaces,
   type CandidatePlace,
 } from './places.js';
+import {
+  hydrateLocalRestaurants,
+  remapGroundedChipPlaceIds,
+  type HydrateLocalOptions,
+} from './placesHydrator.js';
 import { verifyCandidateWave } from './verifier.js';
 
 export interface SearchEngineRequest {
@@ -26,16 +37,28 @@ export interface SearchEngineRequest {
   forceMock?: boolean;
 }
 
+export interface SearchEngineDependencies {
+  localIndex?: LocalMenuIndex | null;
+  hydrateOptions?: Partial<HydrateLocalOptions>;
+}
+
 const MIN_VERIFIED_BEFORE_WIDEN = 3;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function detectOpenLateRequested(rawQuery: string): boolean {
+  return /\b(open late|late night|after midnight)\b/i.test(rawQuery);
+}
+
 /**
- * Streams dish-verified Bay Area restaurants via SSE with end-to-end AbortSignal
- * cancellation, multi-dish selection support, candidate-pool caching for stable loadMore,
- * and automatic radius widening up to `config.autoWidenMaxMiles` (15 mi).
+ * Streams dish-verified Bay Area restaurants via SSE with:
+ * - Track 3 Option 4 Tier 0: read-only local SQLite hybrid index (FTS5 + Cohere int8 cosine RRF)
+ *   for indexed counties (Santa Clara County), emitting grounded Choice C3 dish filter chips and
+ *   hydrating live ratings/hours only for winning restaurants.
+ * - Seamless fallback to the 4-stage live pipeline outside indexed counties or when local matches < 3.
+ * - End-to-end AbortSignal cancellation, multi-dish selection, and 15-mile auto-widening.
  */
 export async function runDishSearchStream(
   req: SearchEngineRequest,
@@ -43,6 +66,7 @@ export async function runDishSearchStream(
   emit: (event: SearchSSEEvent) => void,
   isAborted: () => boolean,
   signal?: AbortSignal,
+  deps: SearchEngineDependencies = {},
 ): Promise<void> {
   const aborted = () => isAborted() || Boolean(signal?.aborted);
   const requestedRadius = Math.max(1, Math.min(25, Math.round(req.radiusMiles)));
@@ -62,7 +86,178 @@ export async function runDishSearchStream(
     placesApiCalls: 0,
     bedrockCalls: 0,
     geminiGroundingCalls: 0,
+    searchSource: mockMode ? 'mock' : 'live_pipeline',
   };
+
+  const tallyAndEmit = (r: VerifiedRestaurant) => {
+    if (aborted()) return;
+    if (r.evidence.tier === 'confirmed_menu') stats.confirmedCount += 1;
+    else if (r.evidence.tier === 'mentioned') stats.mentionedCount += 1;
+    else if (r.evidence.tier === 'similar_dish') stats.similarCount += 1;
+    else stats.cuisineOnlyCount += 1;
+    emit({ type: 'restaurant', restaurant: r });
+  };
+
+  // =========================================================================
+  // Tier 0 (Option 4 Grounded Hybrid): Local SQLite menu index inside coverage
+  // =========================================================================
+  const localIndex =
+    deps.localIndex !== undefined ? deps.localIndex : getLocalMenuIndex();
+  const canUseTier0 =
+    !mockMode &&
+    req.offset === 0 &&
+    Boolean(localIndex?.isInIndexedCoverage(req.lat, req.lng, requestedRadius));
+
+  if (canUseTier0 && localIndex) {
+    const localSteps = buildAutoWidenSteps(
+      requestedRadius,
+      config.autoWidenMaxMiles,
+    );
+    const minMatches = config.localIndexMinMatches;
+    const openLateRequested = detectOpenLateRequested(req.query);
+
+    let bestLocal: LocalSearchResult | null = null;
+    let bestRadius = requestedRadius;
+    let totalLocalMs = 0;
+
+    for (const stepRadius of localSteps) {
+      if (aborted()) return;
+      const res = await localIndex.searchLocalIndex({
+        query: req.query,
+        dishes: req.dishes,
+        lat: req.lat,
+        lng: req.lng,
+        radiusMiles: stepRadius,
+        cache,
+        refresh: req.refresh,
+        signal,
+        maxRestaurants: config.localIndexMaxHydrate,
+      });
+      totalLocalMs += res.elapsedMs;
+      if (res.usedBedrock) stats.bedrockCalls += 1;
+      if (res.hydeCacheHit) stats.cacheHits += 1;
+
+      if (!bestLocal || res.restaurants.length > bestLocal.restaurants.length) {
+        bestLocal = res;
+        bestRadius = stepRadius;
+      }
+      if (res.restaurants.length >= minMatches) {
+        break;
+      }
+    }
+
+    if (aborted()) return;
+
+    if (bestLocal && bestLocal.restaurants.length >= minMatches) {
+      stats.searchSource = 'local_index';
+      stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
+
+      const chipLabels = bestLocal.chips.map((c) => c.label);
+      const expansion: DishExpansion = {
+        rawQuery: req.query,
+        queryType:
+          req.dishes && req.dishes.length > 0
+            ? 'dish'
+            : bestLocal.isVibeQuery
+              ? 'vibe'
+              : 'dish',
+        canonicalName:
+          req.dishes && req.dishes.length > 0
+            ? req.dishes.join(' · ')
+            : bestLocal.canonicalTitle || req.query.trim(),
+        variants:
+          chipLabels.length > 0
+            ? chipLabels
+            : bestLocal.restaurants
+                .slice(0, 5)
+                .map((r) => r.matchedDishes[0]?.canonicalName ?? req.query),
+        suggestedDishes: chipLabels,
+        selectedDishes: req.dishes,
+        modifiers: openLateRequested ? ['open late'] : [],
+        inferredCuisine: 'South Bay Menu Index',
+        relatedCousins: [],
+        openLateRequested,
+        searchQueries: [req.query],
+      };
+
+      emit({
+        type: 'expansion',
+        expansion,
+        mockMode: false,
+        searchSource: 'local_index',
+      });
+
+      if (bestRadius > requestedRadius) {
+        emit({
+          type: 'widened',
+          fromMiles: requestedRadius,
+          toMiles: bestRadius,
+          reason: `Fewer than ${minMatches} local menu matches within ${requestedRadius} mi — widened straight-line radius to ${bestRadius} mi.`,
+        });
+      }
+
+      emit({
+        type: 'status',
+        message: `Matched ${bestLocal.restaurants.length} grounded South Bay menus (${stats.localIndexMs} ms) — hydrating live hours & ratings…`,
+        checked: 0,
+        total: bestLocal.restaurants.length,
+        currentRadiusMiles: bestRadius,
+      });
+
+      const hydrated = await hydrateLocalRestaurants(
+        bestLocal.restaurants,
+        cache,
+        {
+          refresh: req.refresh,
+          openLateRequested,
+          modifiers: expansion.modifiers,
+          signal,
+          ...deps.hydrateOptions,
+        },
+      );
+      if (aborted()) return;
+
+      stats.placesApiCalls += hydrated.placesApiCalls;
+      stats.cacheHits += hydrated.cacheHits;
+      stats.totalCandidatesInRadius = hydrated.restaurants.length;
+      stats.checkedCount = hydrated.restaurants.length;
+      stats.remainingUnchecked = 0;
+
+      // Remap C3 chip placeIds to hydrated Google Place IDs and emit chips before cards
+      const remappedChips = remapGroundedChipPlaceIds(
+        bestLocal.chips,
+        hydrated.placeIdRemap,
+      );
+      if (remappedChips.length > 0) {
+        emit({
+          type: 'chips',
+          chips: remappedChips,
+          totalRestaurants: hydrated.restaurants.length,
+        });
+      }
+
+      for (const restaurant of hydrated.restaurants) {
+        if (aborted()) return;
+        tallyAndEmit(restaurant);
+      }
+
+      emit({
+        type: 'done',
+        effectiveRadiusMiles: bestRadius,
+        requestedRadiusMiles: requestedRadius,
+        widened: bestRadius > requestedRadius,
+        stats,
+        nextOffset: hydrated.restaurants.length,
+        hasMore: false,
+      });
+      return;
+    }
+    // Fewer than `minMatches` local hits -> fall through seamlessly to existing 4-stage live pipeline
+  }
+
+  // =========================================================================
+  // Existing 4-Stage Live Pipeline (and Mock Mode)
+  // =========================================================================
 
   // Stage 1: Dish / Multi-Dish Query Expansion (honors refresh=true cache bypass)
   const expandResult =
@@ -88,6 +283,7 @@ export async function runDishSearchStream(
     type: 'expansion',
     expansion,
     mockMode,
+    searchSource: mockMode ? 'mock' : 'live_pipeline',
   });
 
   // Auto-widen only applies on initial search (offset === 0)
@@ -99,15 +295,6 @@ export async function runDishSearchStream(
   const seenPlaceIds = new Set<string>();
   let effectiveRadius = requestedRadius;
   let totalCandidatesAtEffectiveRadius = 0;
-
-  const tallyAndEmit = (r: VerifiedRestaurant) => {
-    if (aborted()) return;
-    if (r.evidence.tier === 'confirmed_menu') stats.confirmedCount += 1;
-    else if (r.evidence.tier === 'mentioned') stats.mentionedCount += 1;
-    else if (r.evidence.tier === 'similar_dish') stats.similarCount += 1;
-    else stats.cuisineOnlyCount += 1;
-    emit({ type: 'restaurant', restaurant: r });
-  };
 
   for (let stepIdx = 0; stepIdx < radiusSteps.length; stepIdx++) {
     if (aborted()) return;

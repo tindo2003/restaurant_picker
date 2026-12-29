@@ -35,6 +35,19 @@ export interface CachedPlace {
   updatedAt: number;
 }
 
+export interface CachedHydeEntry {
+  hydeText: string;
+  modelId: string;
+  queryVector: Int8Array | null;
+  createdAt: number;
+}
+
+export interface RestaurantPlaceLink {
+  indexerRestaurantId: number;
+  googlePlaceId: string;
+  matchedAt: number;
+}
+
 export interface DishCacheStore {
   readonly backend: 'sqlite';
   getDishExpansion(
@@ -42,7 +55,11 @@ export interface DishCacheStore {
     ignoreTtl?: boolean,
   ): Promise<DishExpansion | null>;
   setDishExpansion(rawQuery: string, expansion: DishExpansion): Promise<void>;
-  getPlace(placeId: string, ignoreTtl?: boolean): Promise<CachedPlace | null>;
+  getPlace(
+    placeId: string,
+    ignoreTtl?: boolean,
+    customTtlMs?: number,
+  ): Promise<CachedPlace | null>;
   upsertPlace(place: CachedPlace): Promise<void>;
   getVerification(
     placeId: string,
@@ -59,6 +76,16 @@ export interface DishCacheStore {
   setCandidatePool<T>(poolKey: string, candidates: T[]): Promise<void>;
   getGeocode(query: string): Promise<GeocodeResult | null>;
   setGeocode(query: string, result: GeocodeResult): Promise<void>;
+  getHydeEntry(
+    queryKey: string,
+    ttlMs?: number,
+  ): Promise<CachedHydeEntry | null>;
+  setHydeEntry(
+    queryKey: string,
+    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+  ): Promise<void>;
+  getPlaceLink(indexerRestaurantId: number): Promise<RestaurantPlaceLink | null>;
+  setPlaceLink(indexerRestaurantId: number, googlePlaceId: string): Promise<void>;
   close(): void;
 }
 
@@ -142,6 +169,20 @@ export class DishCacheDb implements DishCacheStore {
         payload_json TEXT NOT NULL,
         updated_at INTEGER NOT NULL
       );
+
+      CREATE TABLE IF NOT EXISTS hyde_cache (
+        query_key TEXT PRIMARY KEY,
+        hyde_text TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        query_vector_i8 BLOB,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS restaurant_place_links (
+        indexer_restaurant_id INTEGER PRIMARY KEY,
+        google_place_id TEXT NOT NULL,
+        matched_at INTEGER NOT NULL
+      );
     `);
   }
 
@@ -183,6 +224,7 @@ export class DishCacheDb implements DishCacheStore {
   async getPlace(
     placeId: string,
     ignoreTtl = false,
+    customTtlMs?: number,
   ): Promise<CachedPlace | null> {
     const row = this.db
       .prepare(
@@ -190,7 +232,8 @@ export class DishCacheDb implements DishCacheStore {
       )
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
     if (!row) return null;
-    if (!ignoreTtl && Date.now() - row.updated_at > this.ttlMs) return null;
+    const effectiveTtl = customTtlMs ?? this.ttlMs;
+    if (!ignoreTtl && Date.now() - row.updated_at > effectiveTtl) return null;
     try {
       return JSON.parse(row.payload_json) as CachedPlace;
     } catch {
@@ -308,6 +351,103 @@ export class DishCacheDb implements DishCacheStore {
            updated_at = excluded.updated_at`,
       )
       .run(key, JSON.stringify(result), Date.now());
+  }
+
+  async getHydeEntry(
+    queryKey: string,
+    ttlMs = config.hydeCacheTtlMs,
+  ): Promise<CachedHydeEntry | null> {
+    const key = normalizeText(queryKey);
+    const row = this.db
+      .prepare(
+        'SELECT hyde_text, model_id, query_vector_i8, created_at FROM hyde_cache WHERE query_key = ?',
+      )
+      .get(key) as
+      | {
+          hyde_text: string;
+          model_id: string;
+          query_vector_i8: Uint8Array | null;
+          created_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    if (Date.now() - row.created_at > ttlMs) return null;
+    const vec = row.query_vector_i8
+      ? new Int8Array(
+          row.query_vector_i8.buffer.slice(
+            row.query_vector_i8.byteOffset,
+            row.query_vector_i8.byteOffset + row.query_vector_i8.byteLength,
+          ),
+        )
+      : null;
+    return {
+      hydeText: row.hyde_text,
+      modelId: row.model_id,
+      queryVector: vec,
+      createdAt: row.created_at,
+    };
+  }
+
+  async setHydeEntry(
+    queryKey: string,
+    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+  ): Promise<void> {
+    const key = normalizeText(queryKey);
+    const blob = entry.queryVector
+      ? new Uint8Array(
+          entry.queryVector.buffer,
+          entry.queryVector.byteOffset,
+          entry.queryVector.byteLength,
+        )
+      : null;
+    this.db
+      .prepare(
+        `INSERT INTO hyde_cache (query_key, hyde_text, model_id, query_vector_i8, created_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(query_key) DO UPDATE SET
+           hyde_text = excluded.hyde_text,
+           model_id = excluded.model_id,
+           query_vector_i8 = excluded.query_vector_i8,
+           created_at = excluded.created_at`,
+      )
+      .run(key, entry.hydeText, entry.modelId, blob, Date.now());
+  }
+
+  async getPlaceLink(
+    indexerRestaurantId: number,
+  ): Promise<RestaurantPlaceLink | null> {
+    const row = this.db
+      .prepare(
+        'SELECT indexer_restaurant_id, google_place_id, matched_at FROM restaurant_place_links WHERE indexer_restaurant_id = ?',
+      )
+      .get(indexerRestaurantId) as
+      | {
+          indexer_restaurant_id: number;
+          google_place_id: string;
+          matched_at: number;
+        }
+      | undefined;
+    if (!row) return null;
+    return {
+      indexerRestaurantId: row.indexer_restaurant_id,
+      googlePlaceId: row.google_place_id,
+      matchedAt: row.matched_at,
+    };
+  }
+
+  async setPlaceLink(
+    indexerRestaurantId: number,
+    googlePlaceId: string,
+  ): Promise<void> {
+    this.db
+      .prepare(
+        `INSERT INTO restaurant_place_links (indexer_restaurant_id, google_place_id, matched_at)
+         VALUES (?, ?, ?)
+         ON CONFLICT(indexer_restaurant_id) DO UPDATE SET
+           google_place_id = excluded.google_place_id,
+           matched_at = excluded.matched_at`,
+      )
+      .run(indexerRestaurantId, googlePlaceId, Date.now());
   }
 
   close(): void {

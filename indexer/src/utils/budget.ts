@@ -1,4 +1,4 @@
-import { estimateBedrockCostUsd } from '../config.js';
+import { estimateBedrockCostUsd, estimateEmbedCostUsd } from '../config.js';
 
 export class BudgetCapError extends Error {
   constructor(
@@ -16,6 +16,7 @@ export class BudgetTracker {
   public inputTokens = 0;
   public outputTokens = 0;
   public groundingCalls = 0;
+  public embedTokens = 0;
   private readonly baseSpentUsd: number;
 
   constructor(
@@ -26,10 +27,12 @@ export class BudgetTracker {
   }
 
   public get sessionCostUsd(): number {
-    return estimateBedrockCostUsd(
-      this.inputTokens,
-      this.outputTokens,
-      this.groundingCalls,
+    return (
+      estimateBedrockCostUsd(
+        this.inputTokens,
+        this.outputTokens,
+        this.groundingCalls,
+      ) + estimateEmbedCostUsd(this.embedTokens)
     );
   }
 
@@ -51,5 +54,9 @@ export class BudgetTracker {
     this.inputTokens += Math.max(0, inputTokens);
     this.outputTokens += Math.max(0, outputTokens);
     this.groundingCalls += Math.max(0, groundingCalls);
+  }
+
+  public recordEmbedUsage(tokens: number): void {
+    this.embedTokens += Math.max(0, tokens);
   }
 }

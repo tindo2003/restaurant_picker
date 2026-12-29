@@ -50,6 +50,12 @@ export const config = {
   awsRegion: process.env.AWS_REGION || 'us-west-2',
   bedrockModelId: process.env.BEDROCK_MODEL_ID || 'us.amazon.nova-2-lite-v1:0',
   bedrockTimeoutMs: envNumber('BEDROCK_TIMEOUT_MS', 45_000, 5_000),
+  // Cohere Multilingual v3 int8 embeddings (Track 2)
+  cohereEmbedModelId:
+    process.env.COHERE_EMBED_MODEL_ID || 'cohere.embed-multilingual-v3',
+  cohereEmbedUsdPer1M: envNumber('COHERE_EMBED_USD_PER_1M', 0.10, 0),
+  embedBatchSize: Math.min(96, envNumber('EMBED_BATCH_SIZE', 96, 1)),
+  embedBatchDelayMs: envNumber('EMBED_BATCH_DELAY_MS', 3000, 0),
   // Amazon Nova 2 Lite approximate on-demand pricing (USD per 1M tokens)
   // Used for run_metrics tracking & hard budget cap enforcement.
   novaInputUsdPer1M: envNumber('NOVA_INPUT_USD_PER_1M', 0.30, 0),
@@ -127,4 +133,8 @@ export function estimateBedrockCostUsd(
     (inputTokens / 1_000_000) * config.novaInputUsdPer1M +
     (outputTokens / 1_000_000) * config.novaOutputUsdPer1M;
   return tokenCost + groundingCalls * config.novaGroundingUsdPerRequest;
+}
+
+export function estimateEmbedCostUsd(embedTokens: number): number {
+  return (Math.max(0, embedTokens) / 1_000_000) * config.cohereEmbedUsdPer1M;
 }

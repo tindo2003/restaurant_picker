@@ -3,6 +3,7 @@ import type { ExpandResponse, SearchSSEEvent } from '../../../shared/types.js';
 import { config } from '../config.js';
 import { getCacheDb } from '../db/cache.js';
 import { expandDishQuery } from '../services/dishExpander.js';
+import { getLocalMenuIndex } from '../services/localMenuIndex.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
 
 export const searchRouter = Router();
@@ -22,13 +23,17 @@ function parseDishesParam(raw: unknown): string[] {
 
 /**
  * Fast Stage 1 query expansion endpoint for the two-step vibe picker.
- * Client calls this first (~1-2s): if `dish` or `cuisine`, it proceeds straight to `/api/search`;
- * if `vibe`, it pauses on the 4-6 suggested dishes until the user confirms 1-3 dishes.
+ * Client calls this first (~1-2s): if `dish`, `cuisine`, or inside local indexed coverage,
+ * it proceeds straight to `/api/search`; if `vibe` outside indexed coverage, it pauses on
+ * the 4-6 suggested dishes until the user confirms 1-3 dishes.
  */
 searchRouter.get('/expand', async (req, res) => {
   const query = String(req.query.q ?? '').trim().slice(0, 200);
   const refresh = String(req.query.refresh ?? 'false') === 'true';
   const literal = String(req.query.literal ?? 'false') === 'true';
+  const lat = Number.parseFloat(String(req.query.lat ?? ''));
+  const lng = Number.parseFloat(String(req.query.lng ?? ''));
+  const radius = Number.parseFloat(String(req.query.radius ?? '5'));
 
   if (!query) {
     res.status(400).json({ error: 'Missing dish or craving query (`q`).' });
@@ -52,10 +57,21 @@ searchRouter.get('/expand', async (req, res) => {
 
     if (abortController.signal.aborted) return;
 
+    const inIndexedCoverage =
+      !config.useMockData &&
+      Number.isFinite(lat) &&
+      Number.isFinite(lng) &&
+      getLocalMenuIndex().isInIndexedCoverage(
+        lat,
+        lng,
+        Number.isFinite(radius) ? radius : 5,
+      );
+
     const payload: ExpandResponse = {
       expansion,
       mockMode: config.useMockData,
       fromCache,
+      inIndexedCoverage,
     };
     res.json(payload);
   } catch (error) {

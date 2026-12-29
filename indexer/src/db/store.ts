@@ -7,15 +7,24 @@ import { normalizeBrandKey } from '../seed/filters.js';
 import {
   containsCjk,
   foldVietnameseD,
+  haversineMeters,
   normalizeText,
   sha256,
   tokenSimilarity,
   tokenizeCjkForIndex,
   tokenizeCjkForQuery,
 } from '../utils/text.js';
+import {
+  blobToInt8Array,
+  computeL2NormInt8,
+  cosineSimilarityInt8,
+} from '../embed/dishEmbedder.js';
 import type {
   CrawlStatus,
+  DishEmbeddingUpsert,
+  DishForEmbeddingRow,
   DishRecord,
+  EmbeddingStats,
   ExtractedDish,
   FetchTier,
   HostSourceType,
@@ -66,6 +75,32 @@ export interface DishSearchResult {
   source_url: string;
   source_type: string | null;
   rank: number;
+}
+
+export interface HybridDishSearchOptions {
+  lat?: number;
+  lng?: number;
+  radiusMiles?: number;
+  zip?: string;
+  maxPriceCents?: number;
+  includeAddons?: boolean;
+  hydeText?: string;
+  queryVector?: Int8Array;
+  modelId?: string;
+  limit?: number;
+  rrfK?: number;
+  candidatePoolSize?: number;
+}
+
+export interface HybridDishSearchResult extends DishSearchResult {
+  city: string;
+  lat: number | null;
+  lng: number | null;
+  distance_miles: number | null;
+  rrf_score: number;
+  vector_score: number | null;
+  fts_rank: number | null;
+  match_source: 'hybrid' | 'vector' | 'fts';
 }
 
 export class MenuStore {
@@ -760,6 +795,490 @@ export class MenuStore {
       .slice(0, limit);
   }
 
+  /**
+   * Lists main dishes (`is_addon = 0`) joined with their restaurant name and any
+   * existing `dish_embeddings` metadata so Track 2 `embed` can incrementally skip unchanged rows.
+   */
+  public getDishesForEmbedding(
+    options: {
+      restaurantIds?: number[];
+      onlyGolden?: boolean;
+    } = {},
+  ): DishForEmbeddingRow[] {
+    const clauses: string[] = ['d.is_addon = 0'];
+    const params: Array<string | number> = [];
+
+    if (options.onlyGolden) {
+      clauses.push('r.is_golden = 1');
+    }
+    if (options.restaurantIds && options.restaurantIds.length > 0) {
+      clauses.push(
+        `d.restaurant_id IN (${options.restaurantIds.map(() => '?').join(',')})`,
+      );
+      params.push(...options.restaurantIds);
+    }
+
+    const sql = `
+      SELECT
+        d.id AS dish_id,
+        d.restaurant_id,
+        r.name AS restaurant_name,
+        d.raw_name,
+        d.canonical_name,
+        d.native_name,
+        d.category,
+        d.description,
+        d.flavor_tags,
+        d.dietary_tags,
+        de.model_id AS existing_model_id,
+        de.text_hash AS existing_text_hash,
+        de.vibe_cues AS existing_vibe_cues
+      FROM dishes d
+      JOIN restaurants r ON r.id = d.restaurant_id
+      LEFT JOIN dish_embeddings de ON de.dish_id = d.id
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY r.is_golden DESC, d.id ASC
+    `;
+
+    return this.db
+      .prepare(sql)
+      .all(...params) as unknown as DishForEmbeddingRow[];
+  }
+
+  /**
+   * Atomically upserts a batch of quantized int8 dish embeddings into `dish_embeddings`.
+   */
+  public upsertDishEmbeddingsBatch(rows: DishEmbeddingUpsert[]): number {
+    if (rows.length === 0) return 0;
+    return this.runInTransaction(() => {
+      const stmt = this.db.prepare(`
+        INSERT INTO dish_embeddings (
+          dish_id, model_id, dims, text_hash, vector_i8, l2_norm, vibe_cues, embedded_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, datetime('now'))
+        ON CONFLICT(dish_id) DO UPDATE SET
+          model_id = excluded.model_id,
+          dims = excluded.dims,
+          text_hash = excluded.text_hash,
+          vector_i8 = excluded.vector_i8,
+          l2_norm = excluded.l2_norm,
+          vibe_cues = COALESCE(excluded.vibe_cues, dish_embeddings.vibe_cues),
+          embedded_at = datetime('now')
+      `);
+
+      for (const r of rows) {
+        stmt.run(
+          r.dish_id,
+          r.model_id,
+          r.dims,
+          r.text_hash,
+          r.vector_i8,
+          r.l2_norm,
+          r.vibe_cues ?? null,
+        );
+      }
+      return rows.length;
+    });
+  }
+
+  public getEmbeddingStats(modelId?: string): EmbeddingStats {
+    const totalRow = this.db
+      .prepare(`SELECT COUNT(*) AS cnt FROM dishes WHERE is_addon = 0`)
+      .get() as { cnt: number };
+
+    const modelRows = this.db
+      .prepare(
+        `SELECT model_id, COUNT(*) AS cnt FROM dish_embeddings GROUP BY model_id`,
+      )
+      .all() as Array<{ model_id: string; cnt: number }>;
+
+    const byModel: Record<string, number> = {};
+    let embeddedTotal = 0;
+    for (const r of modelRows) {
+      byModel[r.model_id] = r.cnt;
+      if (!modelId || r.model_id === modelId) {
+        embeddedTotal += r.cnt;
+      }
+    }
+
+    return {
+      total_main_dishes: totalRow.cnt ?? 0,
+      embedded_dishes: embeddedTotal,
+      by_model: byModel,
+    };
+  }
+
+  /**
+   * Geo-filtered Hybrid Search (Track 2):
+   * 1. Pre-filters restaurants via SQLite `idx_restaurants_lat_lng` bounding box + exact Haversine.
+   * 2. Runs dual FTS5 top-K (strict AND with relaxed OR fallback when strict hits < 5).
+   * 3. Runs pure-Node Int8Array cosine similarity top-K over nearby `dish_embeddings` (if `queryVector` provided).
+   * 4. Merges both rankings via Reciprocal Rank Fusion (`k = 60`).
+   */
+  public searchDishesHybrid(
+    query: string,
+    options: HybridDishSearchOptions = {},
+  ): HybridDishSearchResult[] {
+    const trimmed = query.trim();
+    const hasQueryVector = Boolean(
+      options.queryVector && options.queryVector.length > 0,
+    );
+    if (!trimmed && !hasQueryVector) return [];
+
+    const limit = options.limit ?? 25;
+    const rrfK = options.rrfK ?? 60;
+    const poolSize = Math.max(options.candidatePoolSize ?? 50, limit);
+
+    const hasGeo =
+      typeof options.lat === 'number' &&
+      Number.isFinite(options.lat) &&
+      typeof options.lng === 'number' &&
+      Number.isFinite(options.lng) &&
+      typeof options.radiusMiles === 'number' &&
+      Number.isFinite(options.radiusMiles) &&
+      options.radiusMiles > 0;
+
+    const filterClauses: string[] = [];
+    const filterParams: Array<string | number> = [];
+
+    if (hasGeo) {
+      const box = computeGeoBoundingBox(
+        options.lat!,
+        options.lng!,
+        options.radiusMiles!,
+      );
+      filterClauses.push(
+        'r.lat IS NOT NULL AND r.lng IS NOT NULL AND r.lat BETWEEN ? AND ? AND r.lng BETWEEN ? AND ?',
+      );
+      filterParams.push(box.minLat, box.maxLat, box.minLng, box.maxLng);
+    }
+    if (options.zip) {
+      filterClauses.push('r.postal_code = ?');
+      filterParams.push(options.zip.trim());
+    }
+    if (options.maxPriceCents !== undefined) {
+      filterClauses.push(
+        '(d.price_min_cents IS NOT NULL AND d.price_min_cents <= ?)',
+      );
+      filterParams.push(options.maxPriceCents);
+    }
+    if (!options.includeAddons) {
+      filterClauses.push('d.is_addon = 0');
+    }
+
+    const extraWhere =
+      filterClauses.length > 0 ? `AND ${filterClauses.join(' AND ')}` : '';
+    const sqlFtsLimit = hasGeo ? poolSize * 3 : poolSize;
+
+    type RawJoinedDishRow = Omit<
+      DishSearchResult,
+      'flavor_tags' | 'dietary_tags'
+    > & {
+      city: string;
+      lat: number | null;
+      lng: number | null;
+      flavor_tags: string;
+      dietary_tags: string;
+    };
+
+    const hydratedById = new Map<
+      number,
+      {
+        row: Omit<HybridDishSearchResult, 'rrf_score' | 'vector_score' | 'fts_rank' | 'match_source'>;
+      }
+    >();
+
+    const computeDistanceMiles = (
+      lat: number | null,
+      lng: number | null,
+    ): number | null => {
+      if (!hasGeo || lat === null || lng === null) return null;
+      return haversineMeters(options.lat!, options.lng!, lat, lng) / 1609.344;
+    };
+
+    const hydrateRow = (
+      row: RawJoinedDishRow,
+      distanceMiles: number | null,
+    ) => {
+      const hydrated = {
+        dish_id: row.dish_id,
+        restaurant_id: row.restaurant_id,
+        restaurant_name: row.restaurant_name,
+        address: row.address,
+        city: row.city,
+        postal_code: row.postal_code,
+        lat: row.lat,
+        lng: row.lng,
+        distance_miles:
+          distanceMiles !== null ? Math.round(distanceMiles * 100) / 100 : null,
+        raw_name: row.raw_name,
+        canonical_name: row.canonical_name,
+        native_name: row.native_name,
+        category: row.category,
+        description: row.description,
+        price_raw: row.price_raw,
+        price_min_cents: row.price_min_cents,
+        price_max_cents: row.price_max_cents,
+        variants_json: row.variants_json,
+        flavor_tags: safeParseArray(row.flavor_tags),
+        dietary_tags: safeParseArray(row.dietary_tags),
+        source_url: row.source_url,
+        source_type: row.source_type,
+        rank: row.rank,
+      };
+      hydratedById.set(row.dish_id, { row: hydrated });
+      return hydrated;
+    };
+
+    // 1. FTS5 Leg (strict AND first, relaxed OR fallback when strict returns < 5 hits)
+    const ftsScoresById = new Map<number, number>(); // dish_id -> best bm25 (lower is better)
+
+    const collectFtsRows = (rows: RawJoinedDishRow[]) => {
+      for (const row of rows) {
+        const dist = computeDistanceMiles(row.lat, row.lng);
+        if (hasGeo && (dist === null || dist > options.radiusMiles!)) continue;
+        const existingRank = ftsScoresById.get(row.dish_id);
+        if (existingRank === undefined || row.rank < existingRank) {
+          ftsScoresById.set(row.dish_id, row.rank);
+        }
+        if (!hydratedById.has(row.dish_id)) {
+          hydrateRow(row, dist);
+        }
+      }
+    };
+
+    if (trimmed) {
+      // 1a. CJK bigram FTS5 branch
+      if (containsCjk(trimmed)) {
+        const cjkTerms = tokenizeCjkForQuery(trimmed);
+        if (cjkTerms.length > 0) {
+          const runCjk = (joiner: ' AND ' | ' OR ') => {
+            const ftsMatch = cjkTerms
+              .map((t) => `"${t.replace(/"/g, '""')}"`)
+              .join(joiner);
+            return this.db
+              .prepare(
+                `SELECT
+                   d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
+                   r.address, r.city, r.postal_code, r.lat, r.lng,
+                   d.raw_name, d.canonical_name, d.native_name, d.category,
+                   d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
+                   d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
+                   r.source_type, bm25(dishes_fts_cjk) AS rank
+                 FROM dishes_fts_cjk
+                 JOIN dishes d ON d.id = dishes_fts_cjk.rowid
+                 JOIN restaurants r ON r.id = d.restaurant_id
+                 WHERE dishes_fts_cjk MATCH ?
+                 ${extraWhere}
+                 ORDER BY rank ASC
+                 LIMIT ?`,
+              )
+              .all(ftsMatch, ...filterParams, sqlFtsLimit) as RawJoinedDishRow[];
+          };
+
+          collectFtsRows(runCjk(' AND '));
+          if (ftsScoresById.size < 5 && cjkTerms.length >= 2) {
+            collectFtsRows(runCjk(' OR '));
+          }
+        }
+      }
+
+      // 1b. Latin / Vietnamese diacritic-insensitive FTS5 branch
+      const latinPart = foldVietnameseD(
+        trimmed
+          .replace(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g, ' ')
+          .trim(),
+      );
+      if (latinPart.length > 0) {
+        const terms = latinPart
+          .split(/\s+/)
+          .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
+          .filter((t) => t.length > 0);
+        if (terms.length > 0) {
+          const runLatin = (matchExpr: string) =>
+            this.db
+              .prepare(
+                `SELECT
+                   d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
+                   r.address, r.city, r.postal_code, r.lat, r.lng,
+                   d.raw_name, d.canonical_name, d.native_name, d.category,
+                   d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
+                   d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
+                   r.source_type, bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
+                 FROM dishes_fts
+                 JOIN dishes d ON d.id = dishes_fts.rowid
+                 JOIN restaurants r ON r.id = d.restaurant_id
+                 WHERE dishes_fts MATCH ?
+                 ${extraWhere}
+                 ORDER BY rank ASC
+                 LIMIT ?`,
+              )
+              .all(matchExpr, ...filterParams, sqlFtsLimit) as RawJoinedDishRow[];
+
+          const strictExpr = terms.map((t) => `"${t}"*`).join(' AND ');
+          collectFtsRows(runLatin(strictExpr));
+
+          if (ftsScoresById.size < 5 && terms.length >= 2) {
+            const sigTerms = terms.filter(
+              (t) => t.length >= 2 && !HYBRID_FTS_STOP_WORDS.has(t.toLowerCase()),
+            );
+            const relaxedTerms = sigTerms.length > 0 ? sigTerms : terms;
+            if (relaxedTerms.length >= 1) {
+              const relaxedExpr = relaxedTerms.map((t) => `"${t}"*`).join(' OR ');
+              collectFtsRows(runLatin(relaxedExpr));
+            }
+          }
+        }
+      }
+    }
+
+    const ftsRankedIds = Array.from(ftsScoresById.entries())
+      .sort((a, b) => a[1] - b[1])
+      .slice(0, poolSize);
+
+    // 2. Vector Leg (pure-Node Int8Array cosine similarity over geo-filtered dish_embeddings)
+    const vectorRanked: Array<{ dish_id: number; score: number; dist: number | null }> = [];
+    if (hasQueryVector) {
+      const qVec = options.queryVector!;
+      const qNorm = computeL2NormInt8(qVec);
+      if (qNorm > 0) {
+        const vecClauses = [...filterClauses];
+        const vecParams = [...filterParams];
+        if (options.modelId) {
+          vecClauses.push('de.model_id = ?');
+          vecParams.push(options.modelId);
+        }
+        const vecWhere =
+          vecClauses.length > 0 ? `WHERE ${vecClauses.join(' AND ')}` : '';
+
+        const embRows = this.db
+          .prepare(
+            `SELECT de.dish_id, de.vector_i8, de.l2_norm, r.lat, r.lng
+             FROM dish_embeddings de
+             JOIN dishes d ON d.id = de.dish_id
+             JOIN restaurants r ON r.id = d.restaurant_id
+             ${vecWhere}`,
+          )
+          .all(...vecParams) as Array<{
+          dish_id: number;
+          vector_i8: Uint8Array;
+          l2_norm: number;
+          lat: number | null;
+          lng: number | null;
+        }>;
+
+        for (const row of embRows) {
+          const dist = computeDistanceMiles(row.lat, row.lng);
+          if (hasGeo && (dist === null || dist > options.radiusMiles!)) continue;
+          const docVec = blobToInt8Array(row.vector_i8);
+          const sim = cosineSimilarityInt8(qVec, qNorm, docVec, row.l2_norm);
+          if (sim > 0) {
+            vectorRanked.push({ dish_id: row.dish_id, score: sim, dist });
+          }
+        }
+
+        vectorRanked.sort((a, b) => b.score - a.score);
+        if (vectorRanked.length > poolSize) {
+          vectorRanked.length = poolSize;
+        }
+
+        // Hydrate vector-only hits in one query
+        const missingIds = vectorRanked
+          .map((v) => v.dish_id)
+          .filter((id) => !hydratedById.has(id));
+        if (missingIds.length > 0) {
+          const rows = this.db
+            .prepare(
+              `SELECT
+                 d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
+                 r.address, r.city, r.postal_code, r.lat, r.lng,
+                 d.raw_name, d.canonical_name, d.native_name, d.category,
+                 d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
+                 d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
+                 r.source_type, 0 AS rank
+               FROM dishes d
+               JOIN restaurants r ON r.id = d.restaurant_id
+               WHERE d.id IN (${missingIds.map(() => '?').join(',')})`,
+            )
+            .all(...missingIds) as RawJoinedDishRow[];
+
+          for (const row of rows) {
+            const dist = computeDistanceMiles(row.lat, row.lng);
+            hydrateRow(row, dist);
+          }
+        }
+      }
+    }
+
+    // 3. Reciprocal Rank Fusion (k = 60)
+    const rrfMap = new Map<
+      number,
+      { rrf: number; ftsPos: number | null; vecPos: number | null; vecScore: number | null }
+    >();
+
+    for (let i = 0; i < ftsRankedIds.length; i++) {
+      const [dishId] = ftsRankedIds[i];
+      const rankPos = i + 1;
+      rrfMap.set(dishId, {
+        rrf: 1 / (rrfK + rankPos),
+        ftsPos: rankPos,
+        vecPos: null,
+        vecScore: null,
+      });
+    }
+
+    for (let i = 0; i < vectorRanked.length; i++) {
+      const item = vectorRanked[i];
+      const rankPos = i + 1;
+      const contrib = 1 / (rrfK + rankPos);
+      const existing = rrfMap.get(item.dish_id);
+      if (existing) {
+        existing.rrf += contrib;
+        existing.vecPos = rankPos;
+        existing.vecScore = item.score;
+      } else {
+        rrfMap.set(item.dish_id, {
+          rrf: contrib,
+          ftsPos: null,
+          vecPos: rankPos,
+          vecScore: item.score,
+        });
+      }
+    }
+
+    const fused: HybridDishSearchResult[] = [];
+    for (const [dishId, scores] of rrfMap.entries()) {
+      const entry = hydratedById.get(dishId);
+      if (!entry) continue;
+      const matchSource: 'hybrid' | 'vector' | 'fts' =
+        scores.ftsPos !== null && scores.vecPos !== null
+          ? 'hybrid'
+          : scores.vecPos !== null
+            ? 'vector'
+            : 'fts';
+      fused.push({
+        ...entry.row,
+        rank: scores.ftsPos !== null ? (ftsScoresById.get(dishId) ?? 0) : 0,
+        rrf_score: scores.rrf,
+        vector_score: scores.vecScore,
+        fts_rank: scores.ftsPos,
+        match_source: matchSource,
+      });
+    }
+
+    fused.sort((a, b) => {
+      if (Math.abs(b.rrf_score - a.rrf_score) > 1e-9) {
+        return b.rrf_score - a.rrf_score;
+      }
+      const vecDiff = (b.vector_score ?? -1) - (a.vector_score ?? -1);
+      if (Math.abs(vecDiff) > 1e-9) return vecDiff;
+      const distDiff = (a.distance_miles ?? 9999) - (b.distance_miles ?? 9999);
+      if (Math.abs(distDiff) > 1e-9) return distDiff;
+      return a.dish_id - b.dish_id;
+    });
+
+    return fused.slice(0, limit);
+  }
+
   public recordRunMetrics(input: RunMetricsInput): void {
     this.db
       .prepare(
@@ -1118,4 +1637,50 @@ function safeParseVariants(raw: string): ExtractedDish['variants'] {
   } catch {
     return [];
   }
+}
+
+const HYBRID_FTS_STOP_WORDS = new Set([
+  'a',
+  'an',
+  'the',
+  'and',
+  'or',
+  'with',
+  'without',
+  'for',
+  'of',
+  'in',
+  'on',
+  'to',
+  'at',
+  'near',
+  'me',
+  'my',
+  'something',
+  'craving',
+  'want',
+  'like',
+  'best',
+  'good',
+  'great',
+  'food',
+  'dish',
+  'day',
+]);
+
+function computeGeoBoundingBox(
+  lat: number,
+  lng: number,
+  radiusMiles: number,
+): { minLat: number; maxLat: number; minLng: number; maxLng: number } {
+  const paddedMiles = Math.max(0.1, radiusMiles) * 1.02;
+  const latDelta = paddedMiles / 69.0548;
+  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const lngDelta = paddedMiles / (69.172 * cosLat);
+  return {
+    minLat: lat - latDelta,
+    maxLat: lat + latDelta,
+    minLng: lng - lngDelta,
+    maxLng: lng + lngDelta,
+  };
 }

@@ -13,7 +13,13 @@ import { runResolveStage } from './discover/urlResolver.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
 import { runExtractStage } from './extract/dishExtractor.js';
-import { formatQueryResultsTable, queryIndex } from './query/search.js';
+import { runEmbedStage } from './embed/dishEmbedder.js';
+import {
+  formatHybridQueryResultsTable,
+  formatQueryResultsTable,
+  queryIndex,
+  queryIndexHybrid,
+} from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './utils/budget.js';
 
@@ -786,26 +792,121 @@ program
   });
 
 program
+  .command('embed')
+  .description(
+    'Track 2: Embed main dishes (is_addon = 0) into dish_embeddings using Bedrock Cohere Multilingual v3 int8 (incremental by text_hash)',
+  )
+  .option('--limit <n>', 'Limit number of pending dishes to embed')
+  .option('--golden-only', 'Only embed dishes from golden edge-case restaurants')
+  .option('--force', 'Re-embed even when text_hash and model_id are unchanged')
+  .option('--model <id>', 'Override Bedrock Cohere embedding model ID', config.cohereEmbedModelId)
+  .option('--batch-size <n>', 'Dishes per Bedrock batch (max 96)', String(config.embedBatchSize))
+  .option('--delay-ms <ms>', 'Inter-batch pacing delay in milliseconds', String(config.embedBatchDelayMs))
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
+  .action(async (opts) => {
+    const store = openStore(program.opts().db);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const start = Date.now();
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const interrupt = createInterruptController();
+    let embedded = 0;
+
+    try {
+      const summary = await runEmbedStage(store, budget, {
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        force: Boolean(opts.force),
+        modelId: opts.model,
+        batchSize: parseIntOpt(opts.batchSize),
+        batchDelayMs: parseNonNegIntOpt(opts.delayMs),
+        shouldStop: interrupt.shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      embedded = summary.embedded;
+      console.log('\nEmbed summary:', JSON.stringify(summary, null, 2));
+      console.log(
+        `Session embed cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
+      );
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      if (embedded > 0 || budget.sessionCostUsd > 0) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'embed',
+          restaurants_processed: embedded,
+          input_tokens: budget.embedTokens,
+          output_tokens: 0,
+          grounding_calls: 0,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
+      store.close();
+    }
+  });
+
+program
   .command('query <text>')
-  .description('Search indexed dishes via dual FTS5 (English/Vietnamese diacritic-insensitive + CJK bigrams)')
+  .description('Search indexed dishes via dual FTS5 or geo-filtered Vector + FTS5 RRF (--hybrid)')
   .option('--zip <zip>', 'Filter by 5-digit postal code')
   .option('--max-price <dollars>', 'Filter by max dish price in USD')
   .option('--include-addons', 'Include generic add-on items')
   .option('--limit <n>', 'Maximum results', '20')
+  .option('--hybrid', 'Run geo-filtered Cohere int8 vector + FTS5 Reciprocal Rank Fusion search')
+  .option('--lat <lat>', 'Center latitude for geo-filtered hybrid search')
+  .option('--lng <lng>', 'Center longitude for geo-filtered hybrid search')
+  .option('--radius <miles>', 'Straight-line radius in miles for geo-filtered hybrid search')
+  .option('--hyde <text>', 'Optional HyDE sensory expansion text to embed for vector search')
   .option('--json', 'Output raw JSON')
-  .action((text, opts) => {
+  .action(async (text, opts) => {
     const store = openStore(program.opts().db);
     try {
-      const { results, elapsedMs } = queryIndex(store, text, {
-        zip: opts.zip,
-        maxPriceDollars: parseFloatOpt(opts.maxPrice),
-        includeAddons: Boolean(opts.includeAddons),
-        limit: parseIntOpt(opts.limit) ?? 20,
-      });
-      if (opts.json) {
-        console.log(JSON.stringify({ query: text, elapsedMs, results }, null, 2));
+      const lat = opts.lat !== undefined ? Number(opts.lat) : undefined;
+      const lng = opts.lng !== undefined ? Number(opts.lng) : undefined;
+      const radiusMiles = parseFloatOpt(opts.radius);
+      const useHybrid =
+        Boolean(opts.hybrid) ||
+        Boolean(opts.hyde) ||
+        (Number.isFinite(lat) && Number.isFinite(lng) && radiusMiles !== undefined);
+
+      if (useHybrid) {
+        const { results, elapsedMs, usedVector } = await queryIndexHybrid(store, text, {
+          lat: Number.isFinite(lat) ? lat : undefined,
+          lng: Number.isFinite(lng) ? lng : undefined,
+          radiusMiles,
+          zip: opts.zip,
+          maxPriceDollars: parseFloatOpt(opts.maxPrice),
+          includeAddons: Boolean(opts.includeAddons),
+          hydeText: opts.hyde,
+          limit: parseIntOpt(opts.limit) ?? 20,
+        });
+        if (opts.json) {
+          console.log(
+            JSON.stringify({ query: text, elapsedMs, usedVector, results }, null, 2),
+          );
+        } else {
+          console.log(formatHybridQueryResultsTable(text, results, elapsedMs));
+        }
       } else {
-        console.log(formatQueryResultsTable(text, results, elapsedMs));
+        const { results, elapsedMs } = queryIndex(store, text, {
+          zip: opts.zip,
+          maxPriceDollars: parseFloatOpt(opts.maxPrice),
+          includeAddons: Boolean(opts.includeAddons),
+          limit: parseIntOpt(opts.limit) ?? 20,
+        });
+        if (opts.json) {
+          console.log(JSON.stringify({ query: text, elapsedMs, results }, null, 2));
+        } else {
+          console.log(formatQueryResultsTable(text, results, elapsedMs));
+        }
       }
     } finally {
       store.close();

@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
@@ -25,6 +26,21 @@ function parseIntClamped(
   const parsed = Number.parseInt(value ?? '', 10);
   if (Number.isNaN(parsed)) return fallback;
   return Math.max(min, Math.min(max, parsed));
+}
+
+function resolveLocalMenuDbPath(): string | null {
+  const raw = (process.env.LOCAL_MENU_DB_PATH ?? '').trim();
+  if (raw.toLowerCase() === 'none' || raw.toLowerCase() === 'false') {
+    return null;
+  }
+  if (raw.length > 0) {
+    return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+  }
+  const candidates = [
+    path.join(repoRoot, 'data', 'scc-menus-compact.db'),
+    path.join(repoRoot, 'indexer', 'data', 'scc-menus-compact.db'),
+  ];
+  return candidates.find((p) => fs.existsSync(p)) ?? null;
 }
 
 const googlePlacesApiKey = (
@@ -68,6 +84,10 @@ export const config = {
   bedrockModelId: (
     process.env.BEDROCK_MODEL_ID ?? 'us.amazon.nova-2-lite-v1:0'
   ).trim(),
+  // Cohere Multilingual v3 int8 query embedder (Track 3 Tier 0 hybrid vector search)
+  cohereEmbedModelId: (
+    process.env.COHERE_EMBED_MODEL_ID ?? 'cohere.embed-multilingual-v3'
+  ).trim(),
   hasAwsCredentials:
     useAwsIamRole ||
     (awsAccessKeyId.length > 0 && awsSecretAccessKey.length > 0) ||
@@ -90,6 +110,28 @@ export const config = {
     5,
     25,
   ),
+  // Track 3 Option 4 Tier 0 local menu index settings
+  localMenuDbPath: resolveLocalMenuDbPath(),
+  localIndexMinCoverageRestaurants: parseIntClamped(
+    process.env.LOCAL_INDEX_MIN_COVERAGE,
+    3,
+    1,
+    50,
+  ),
+  localIndexMinMatches: parseIntClamped(
+    process.env.LOCAL_INDEX_MIN_MATCHES,
+    3,
+    1,
+    10,
+  ),
+  localIndexMaxHydrate: parseIntClamped(
+    process.env.LOCAL_INDEX_MAX_HYDRATE,
+    18,
+    5,
+    30,
+  ),
+  hydeCacheTtlMs: 7 * 24 * 60 * 60 * 1000, // 7-day TTL for normalized-query HyDE + query vector
+  placesHydrationTtlMs: 6 * 60 * 60 * 1000, // 6h TTL for live ratings/hours hydration
   cacheTtlDays: parseIntClamped(process.env.CACHE_TTL_DAYS, 7, 1, 30),
   get cacheTtlMs(): number {
     return this.cacheTtlDays * 24 * 60 * 60 * 1000;

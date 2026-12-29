@@ -8,6 +8,7 @@ interface ResultListProps {
   unverified: VerifiedRestaurant[];
   expansion: DishExpansion | null;
   selectedPlaceId: string | null;
+  activeDishChipId?: string | null;
   onSelectPlace: (placeId: string) => void;
   showUnverified: boolean;
   onToggleUnverified: () => void;
@@ -25,6 +26,7 @@ export function ResultList({
   unverified,
   expansion,
   selectedPlaceId,
+  activeDishChipId = null,
   onSelectPlace,
   showUnverified,
   onToggleUnverified,
@@ -83,6 +85,7 @@ export function ResultList({
                     restaurant={r}
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
+                    activeDishChipId={activeDishChipId}
                     onSelect={onSelectPlace}
                   />
                 ))}
@@ -103,6 +106,7 @@ export function ResultList({
             restaurant={r}
             selected={selectedPlaceId === r.placeId}
             modifiers={modifiers}
+            activeDishChipId={activeDishChipId}
             onSelect={onSelectPlace}
           />
         ))}

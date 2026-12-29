@@ -35,6 +35,7 @@ export function initSchema(db: DatabaseSync): void {
     CREATE INDEX IF NOT EXISTS idx_restaurants_zip ON restaurants(postal_code);
     CREATE INDEX IF NOT EXISTS idx_restaurants_status ON restaurants(crawl_status);
     CREATE INDEX IF NOT EXISTS idx_restaurants_golden ON restaurants(is_golden);
+    CREATE INDEX IF NOT EXISTS idx_restaurants_lat_lng ON restaurants(lat, lng);
 
     CREATE TABLE IF NOT EXISTS crawl_jobs (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -118,6 +119,19 @@ export function initSchema(db: DatabaseSync): void {
       cjk_tokens,
       tokenize='unicode61'
     );
+
+    CREATE TABLE IF NOT EXISTS dish_embeddings (
+      dish_id INTEGER PRIMARY KEY REFERENCES dishes(id) ON DELETE CASCADE,
+      model_id TEXT NOT NULL,
+      dims INTEGER NOT NULL,
+      text_hash TEXT NOT NULL,
+      vector_i8 BLOB NOT NULL,
+      l2_norm REAL NOT NULL,
+      vibe_cues TEXT,
+      embedded_at TEXT NOT NULL DEFAULT (datetime('now'))
+    );
+
+    CREATE INDEX IF NOT EXISTS idx_dish_embeddings_model ON dish_embeddings(model_id);
 
     CREATE TABLE IF NOT EXISTS run_metrics (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
