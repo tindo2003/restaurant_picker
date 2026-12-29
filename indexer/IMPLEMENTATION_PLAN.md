@@ -2,7 +2,7 @@
 
 > **Branch:** `feat/standalone-menu-indexer`  
 > **Scope:** Keep all crawling/extraction/embedding work decoupled inside `indexer/` until Track 3 merges into `main`'s `server/` and `client/`.  
-> **Status:** Wave 0 canary, Tier 4A/4B SerpApi validation, EC2 `t3.large` dry run, and Vector + `vibe_cues` A/B benchmark are **complete**. Ready to execute **Track 1 (Full Santa Clara County EC2 Run)** → **Track 2 (Decoupled `embed` Stage)** → **Track 3 (Option 4 Grounded Hybrid Integration)**.
+> **Status:** Wave 0 canary, Tier 4A/4B SerpApi validation, EC2 `t3.large` dry run, and Vector + `vibe_cues` A/B benchmark are **complete**. **Track 1 (Waves 1–2)** is currently **running unattended in `tmux` on EC2** (`i-0670455883736a011`, 5,738 SCC restaurants seeded). Ready to build **Track 2 (Decoupled `embed` Stage)** & **Track 3 (Option 4 Grounded Hybrid Integration)** in parallel, followed by **Section 5 (Post-Tracks Launch & Rollout)**.
 
 ---
 
@@ -18,12 +18,12 @@
   - SQLite's `unicode61 remove_diacritics 2` strips combining accents (`Ú`→`U`, `Ậ`→`A`) but does **not** fold `Đ`/`đ` (`U+0110`/`U+0111`) to `D`/`d`.
   - Fixed with `foldVietnameseD()` on both FTS5 write/delete and `searchDishes()` queries so unaccented searches (`"bun dau mam tom"`, `"pho dac biet"`, `"ca phe sua da"`) match deterministically.
 
-### Temporary EC2 Worker (Provisioned, Dry-Run Verified, Currently **STOPPED**)
+### Temporary EC2 Worker (Currently **RUNNING** Waves 1–2)
 - **Instance:** `i-0670455883736a011` (`t3.large`, 2 vCPU, 7.6 GiB RAM + 4 GiB swap, 30 GB gp3, Ubuntu 24.04 x86_64, `us-west-2`, tag `Name=dishmap-scc-indexer-worker`).
 - **Security Group:** `sg-085512878e3a1b6e5` (`dishmap-scc-indexer-sg`, SSH TCP 22 restricted; production `t4g.small` `i-097c6f8a89623e58b` and `dishmap-sg` are completely untouched).
-- **Key Pair:** `antigravity-ec2-indexer` (temporary key; private key is **not** committed to git).
+- **Key Pair:** `antigravity-ec2-indexer` (temporary key; private key is **not** committed to git and lives only on the conversation VM that launched Track 1).
 - **Verified EC2 Dry Run:** 5 golden spots (`ec2-dry-run.db`) passed **5/5 (100%)** in 2m31s ($0.1890, 545 dishes incl. 7-page PDF OCR, 118,615 Overture places cached on EBS under `/home/ubuntu/menu-indexer/indexer/data/cache/`, 7.0 GiB free RAM).
-- **Current State:** `stopped` ($0/hr compute; EBS volume + Node 22 + Chrome 159 + `pdftoppm` + Overture cache preserved). Note: public IP changes each time `ec2:StartInstances` is called.
+- **Current State:** `running` detached `tmux` session `scc-indexer` executing Waves 1–2 (`5,738` restaurants seeded into `/home/ubuntu/menu-indexer/indexer/data/scc-menus.db`, logging to `data/scc-run.log`, `$150` hard Bedrock cap). Remember to **terminate** `i-0670455883736a011` + delete `sg-085512878e3a1b6e5` once Section 5 Step 1 completes.
 
 ---
 
@@ -150,12 +150,46 @@ Before launching the 10–12 hr EC2 run, we measured the sparse-menu gap and ran
 
 ---
 
-## 5. Next-Chat Handoff Checklist
+## 5. Post-Tracks 1–3 Plan: Launch, Verification & Rollout
 
-In a new chat on branch `feat/standalone-menu-indexer`, you can say:
-- **To run the full county crawl first (Track 1):**  
-  *"Read `indexer/IMPLEMENTATION_PLAN.md` and execute Track 1: restart EC2 worker `i-0670455883736a011`, pull latest `feat/standalone-menu-indexer`, and launch Waves 1–2 for Santa Clara County in detached `tmux`."*
-- **To build the vector embedding stage first (Track 2):**  
-  *"Read `indexer/IMPLEMENTATION_PLAN.md` and implement Track 2 (`dish_embeddings` schema, Cohere `int8` `embed` CLI stage, and `searchDishesHybrid` with unit tests) in `indexer/`."*
-- **To integrate into the web app (Track 3):**  
-  *"Read `indexer/IMPLEMENTATION_PLAN.md` and implement Track 3 (Option 4 Grounded Hybrid in `server/` + Choice C3 grounded dish filter chips in `client/`)."*
+Once **Track 1** (EC2 crawl) and **Tracks 2 & 3** (embeddings CLI + Option 4 Grounded Hybrid app integration) are both complete, follow this 5-step launch sequence:
+
+### Step 1 — Finalize the DB Artifact on EC2 & Tear Down Temp Infra *(~4–5 hrs, ~$1.50 extra Bedrock)*
+1. **Run Wave 3 on EC2** *(from the original chat holding the EC2 SSH key)*:
+   - Retry transient failures (`crawl --only-failed`) + run capped **Tier 4A+4B SerpApi backfill** + `extract` to reach **80%+** Santa Clara County coverage (~200k–260k dishes).
+2. **Pull Track 2 onto EC2 & run `embed` there:**
+   - Pull the Track 2 `embed` CLI from `feat/standalone-menu-indexer` onto `i-0670455883736a011` and embed all ~250k main dishes with **Cohere Multilingual v3 (`int8` 1024-D, 96/batch)** (~3 hrs, **~$1.38**), keeping heavy indexing off the production `t4g.small`.
+3. **Compact & publish immutable DB artifact:**
+   - Run `sqlite3 data/scc-menus.db "VACUUM INTO 'data/scc-menus-compact.db';"` (~350–400 MB total incl. dual FTS5 + `int8` vectors).
+   - Upload `scc-menus-compact.db` (plus `reports/` and `exports/`) to a private **S3 bucket** (and/or pull locally as backup).
+4. **Tear down temporary AWS resources:**
+   - **Terminate** `i-0670455883736a011` and **delete** `sg-085512878e3a1b6e5` + temporary key pair `antigravity-ec2-indexer` so extra compute cost drops back to **$0/mo**.
+
+### Step 2 — End-to-End Verification Against the Real 250k-Dish DB
+Before merging into `main`, validate Tracks 2 + 3 against the real `scc-menus-compact.db`:
+- **Search quality & latency:** Verify 20+ real South Bay queries (abstract vibes, unaccented Vietnamese `"bun dau mam tom"`, CJK `"臭豆腐"`, price filters, `"open now"` hydration) complete in **~0.3 s cached / ~1.3 s cold HyDE** (down from 10–25 s).
+- **Zero-regression fallback:** Confirm coordinates outside Santa Clara County (SF, Oakland) and `< 3` local-hit queries cleanly fall back to `main`'s 4-stage live pipeline.
+- **`t4g.small` RAM & latency guard:** Verify read-only SQLite + geo bounding-box `Int8Array` scan stays under **~150 ms** and server RSS stays comfortably within **2 GB RAM** (~150–350 MB).
+
+### Step 3 — Production Deployment (`t4g.small`, `50.112.93.136`)
+- **Merge PR** (`feat/standalone-menu-indexer` → `main`), keeping all `.db` artifacts out of git.
+- **Zero-SSH DB delivery via S3:** Because production `i-097c6f8a89623e58b` has no SSH key pair attached, configure the server (or deploy workflow) to pull `scc-menus-compact.db` from S3 on startup/refresh using existing AWS credentials and swap atomically in read-only SQLite mode.
+- **Live smoke test:** Verify instant grounded dish filter chips (**Choice C3**) on production and confirm Google Places / `nova_grounding` spend drops in Santa Clara County.
+
+### Step 4 — Post-Launch Quality Tuning (Optional, Data-Driven)
+- Observe real user vibe queries, chip clicks, and fallback rates for 1–2 weeks.
+- **Only if** sparse ethnic dishes still miss real cravings, run a decoupled **Claude Haiku 4.5 sparse-only `vibe_cues` backfill** on `description IS NULL OR LENGTH(description) < 15` rows — spot-checked on 50 Vietnamese/CJK/Caribbean dishes first to guarantee zero hallucinations — then re-run `embed` only on updated rows (`text_hash` skips unchanged dishes).
+
+### Step 5 — Incremental Refresh Cadence & Bay Area County Rollout
+- **Quarterly incremental refresh:** Launch a temporary `t3.large` for ~2–3 hrs, re-run `seed --all` + `crawl` + `extract` + `embed`. Both `combined_hash` (menus) and `text_hash` (embeddings) skip unchanged restaurants/dishes at **$0**, so refreshes only pay for new openings and changed menus; compact, upload to S3, and swap atomically.
+- **County-by-county expansion (San Mateo → SF → Alameda → Contra Costa):** Plug each county's public food-inspection registry into Stage 1 (`seed`). Option 4's coordinate coverage check lights up Tier 0 automatically per county. *(Once total Bay Area dishes exceed ~500k–1M, either bump production EC2 to `t4g.medium` 4 GB RAM or migrate vectors to Postgres + `pgvector`.)*
+
+---
+
+## 6. Next-Chat Handoff Checklist
+
+In a new chat on branch `feat/standalone-menu-indexer`, you can paste:
+- **To implement Tracks 2 & 3 in parallel while Track 1 runs on EC2:**  
+  *"Checkout `feat/standalone-menu-indexer`, read `indexer/IMPLEMENTATION_PLAN.md`, and implement **Track 2** (`dish_embeddings` + Cohere `int8` `embed` CLI + `searchDishesHybrid` in `indexer/`) first, then **Track 3** (Option 4 Grounded Hybrid in `server/` + Choice C3 grounded dish filter chips in `client/`). Run all tests after each track before moving to the next."*
+- **To finish Track 1 & Section 5 Step 1 once Waves 1–2 complete (return to the chat that launched EC2 `i-0670455883736a011`):**  
+  *"Check Track 1 progress on EC2 `i-0670455883736a011`, run Wave 3 + Track 2 `embed`, compact `scc-menus-compact.db`, upload/back up the DB, and terminate the temporary EC2 worker."*
