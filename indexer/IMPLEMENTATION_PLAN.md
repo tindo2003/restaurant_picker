@@ -2,7 +2,7 @@
 
 > **Branch:** `feat/standalone-menu-indexer`  
 > **Scope:** Keep all crawling/extraction/embedding work decoupled inside `indexer/` until Track 3 merges into `main`'s `server/` and `client/`.  
-> **Status:** Wave 0 canary, Tier 4A/4B SerpApi validation, EC2 `t3.large` dry run, and Vector + `vibe_cues` A/B benchmark are **complete**. **Track 1 (Waves 1–2)** is currently **running unattended in `tmux` on EC2** (`i-0670455883736a011`, 5,738 SCC restaurants seeded). Ready to build **Track 2 (Decoupled `embed` Stage)** & **Track 3 (Option 4 Grounded Hybrid Integration)** in parallel, followed by **Section 5 (Post-Tracks Launch & Rollout)**.
+> **Status:** Wave 0 canary, Tier 4A/4B SerpApi validation, EC2 `t3.large` dry run, Vector + `vibe_cues` A/B benchmark, and **Tracks 2 & 3 (`a68191c`)** are **complete**. **Track 1 (Waves 1–2)** is running unattended in `tmux` on EC2 (`i-0670455883736a011`, 5,738 SCC restaurants seeded, ~98k+ dishes indexed so far). Ready for **Section 5 (Launch, S3 Delivery, & Generic Overture Expansion across Bay Area / California)**.
 
 ---
 
@@ -180,16 +180,33 @@ Before merging into `main`, validate Tracks 2 + 3 against the real `scc-menus-co
 - Observe real user vibe queries, chip clicks, and fallback rates for 1–2 weeks.
 - **Only if** sparse ethnic dishes still miss real cravings, run a decoupled **Claude Haiku 4.5 sparse-only `vibe_cues` backfill** on `description IS NULL OR LENGTH(description) < 15` rows — spot-checked on 50 Vietnamese/CJK/Caribbean dishes first to guarantee zero hallucinations — then re-run `embed` only on updated rows (`text_hash` skips unchanged dishes).
 
-### Step 5 — Incremental Refresh Cadence & Bay Area County Rollout
-- **Quarterly incremental refresh:** Launch a temporary `t3.large` for ~2–3 hrs, re-run `seed --all` + `crawl` + `extract` + `embed`. Both `combined_hash` (menus) and `text_hash` (embeddings) skip unchanged restaurants/dishes at **$0**, so refreshes only pay for new openings and changed menus; compact, upload to S3, and swap atomically.
-- **County-by-county expansion (San Mateo → SF → Alameda → Contra Costa):** Plug each county's public food-inspection registry into Stage 1 (`seed`). Option 4's coordinate coverage check lights up Tier 0 automatically per county. *(Once total Bay Area dishes exceed ~500k–1M, either bump production EC2 to `t4g.medium` 4 GB RAM or migrate vectors to Postgres + `pgvector`.)*
+### Step 5 — Incremental Refresh & Generic Statewide Expansion (Option 1: Universal Overture Seed)
+Instead of writing custom per-county health-permit parsers (many counties like San Mateo/Contra Costa lack active APIs, and cities like Berkeley run separate health departments), standardize all expansion beyond Santa Clara County on **Overture Maps Places** as the universal Stage 1 seed:
+
+1. **Universal Stage 1 Seed (`seed --source overture --bbox <minLng,minLat,maxLng,maxLat>` / `--region <preset>`):**
+   - Reuse the existing DuckDB S3 Overture loader (`indexer/src/discover/overture.ts`) directly in Stage 1:
+     - Filter `categories.primary` to food/dining categories (`restaurant`, `cafe`, `bakery`, `dessert`, `bar`, `food_truck`, etc.).
+     - Filter `operating_status = 'open'` AND `confidence >= 0.75` to eliminate stale/ghost POIs.
+     - Apply existing universal `filters.ts` (top-25 national fast-food chain exclusion, non-food hygiene, 75 m dedupe).
+   - Keep Santa Clara's `vuw7-jmjk` seed untouched; use `overture` for every new metro/county/state.
+   - Bonus: ~50–65% of Overture rows already ship with `websites[]`, cutting Stage 2 `nova_grounding` spend roughly in half.
+   - Freshness guard: dead/parked domains drop out at `$0` during `crawl`, and `placesHydrator.ts` hides any spot Google Places reports as `CLOSED_PERMANENTLY`.
+2. **Demand-Driven Auto-Growth Flywheel:**
+   - Whenever Option 4 falls back to the live Google Places pipeline (for newly opened spots or unindexed areas), log discovered `(name, lat, lng, websiteUri)` entries into a lightweight queue and crawl/embed them incrementally so the index stays fresh around real user searches.
+3. **Scaling Storage & Crawl Throughput (Measured Unit Economics: `~$0.023/indexed spot`, ~56 dishes/spot, ~38% Tiers 1–3 yield):**
+   - **Serving:** Route by `(lat, lng)` across **regional read-only SQLite shards** (`bay_area.db`, `la_oc.db`, `san_diego.db`, `sacramento.db`, `rest_of_ca.db`) on a single `t4g.medium` (4 GB RAM, ~$24/mo) before ever needing Postgres + `pgvector`.
+   - **Crawling & Extraction at CA scale:** Shard bbox across 5–10× spot `t3.large` workers (~$10–$15 total compute for all of CA in ~24–30 hrs) and move `extract` + `embed` to **AWS Bedrock Batch Inference** (50% token discount, zero RPM throttling).
+4. **Phased Geographic Rollout:**
+   - **Phase 1 (Now):** Ship **Santa Clara County** (~5,738 spots → ~125k–250k dishes, ~350 MB SQLite on `t4g.small`).
+   - **Phase 2 (~$180 Bedrock):** **Full 9-County SF Bay Area** — Core 5 first (**SF, Alameda incl. Berkeley, San Mateo, Contra Costa** + Santa Clara = ~85–90% of Bay Area dining), then Marin, Sonoma, Solano, Napa (~20k spots → ~450k–1M dishes).
+   - **Phase 3 (~$600 Bedrock):** **LA + Orange County + San Diego** (combined with Bay Area covers ~80% of California's dining population).
+   - **Phase 4:** Rest of California + quarterly hash-gated incremental refreshes (`combined_hash` + `text_hash` skip unchanged menus/dishes at `$0`).
 
 ---
 
 ## 6. Next-Chat Handoff Checklist
 
-In a new chat on branch `feat/standalone-menu-indexer`, you can paste:
-- **To implement Tracks 2 & 3 in parallel while Track 1 runs on EC2:**  
-  *"Checkout `feat/standalone-menu-indexer`, read `indexer/IMPLEMENTATION_PLAN.md`, and implement **Track 2** (`dish_embeddings` + Cohere `int8` `embed` CLI + `searchDishesHybrid` in `indexer/`) first, then **Track 3** (Option 4 Grounded Hybrid in `server/` + Choice C3 grounded dish filter chips in `client/`). Run all tests after each track before moving to the next."*
-- **To finish Track 1 & Section 5 Step 1 once Waves 1–2 complete (return to the chat that launched EC2 `i-0670455883736a011`):**  
-  *"Check Track 1 progress on EC2 `i-0670455883736a011`, run Wave 3 + Track 2 `embed`, compact `scc-menus-compact.db`, upload/back up the DB, and terminate the temporary EC2 worker."*
+- **To finish Santa Clara County & ship to production (return to the chat that launched EC2 `i-0670455883736a011`):**  
+  *"Check Track 1 completion on EC2 `i-0670455883736a011`, run Wave 3 (optional SerpApi backfill) + Track 2 `embed`, compact `scc-menus-compact.db`, upload to S3, and terminate the temporary EC2 worker."*
+- **To start Phase 2 (Generic Overture Seed for 9-County Bay Area / California) in a new chat:**  
+  *"Checkout `feat/standalone-menu-indexer`, read `indexer/IMPLEMENTATION_PLAN.md` Section 5 Step 5, and implement `seed --source overture --bbox / --region` (plus `CLOSED_PERMANENTLY` filtering in `placesHydrator.ts` and multi-shard SQLite routing) with unit tests."*
