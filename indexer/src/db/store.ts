@@ -6,6 +6,7 @@ import { getRegistrableHost } from '../discover/hostPolicy.js';
 import { normalizeBrandKey } from '../seed/filters.js';
 import {
   containsCjk,
+  foldVietnameseD,
   normalizeText,
   sha256,
   tokenSimilarity,
@@ -517,12 +518,12 @@ export class MenuStore {
       for (const row of existingRows) {
         deleteFts.run(
           row.id,
-          row.raw_name,
-          row.canonical_name,
-          row.native_name ?? '',
-          row.description ?? '',
-          safeParseArray(row.flavor_tags).join(' '),
-          safeParseArray(row.dietary_tags).join(' '),
+          foldVietnameseD(row.raw_name),
+          foldVietnameseD(row.canonical_name),
+          foldVietnameseD(row.native_name ?? ''),
+          foldVietnameseD(row.description ?? ''),
+          foldVietnameseD(safeParseArray(row.flavor_tags).join(' ')),
+          foldVietnameseD(safeParseArray(row.dietary_tags).join(' ')),
         );
         deleteCjk.run(row.id);
       }
@@ -588,12 +589,12 @@ export class MenuStore {
         const ftsDietary = d.dietary_tags.join(' ');
         insertFts.run(
           inserted.id,
-          d.raw_name,
-          d.canonical_name,
-          d.native_name ?? '',
-          d.description ?? '',
-          ftsFlavor,
-          ftsDietary,
+          foldVietnameseD(d.raw_name),
+          foldVietnameseD(d.canonical_name),
+          foldVietnameseD(d.native_name ?? ''),
+          foldVietnameseD(d.description ?? ''),
+          foldVietnameseD(ftsFlavor),
+          foldVietnameseD(ftsDietary),
         );
 
         const cjkBlob = tokenizeCjkForIndex(
@@ -705,9 +706,11 @@ export class MenuStore {
     }
 
     // 2. Latin / Vietnamese diacritic-insensitive FTS5 branch
-    const latinPart = trimmed
-      .replace(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g, ' ')
-      .trim();
+    const latinPart = foldVietnameseD(
+      trimmed
+        .replace(/[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g, ' ')
+        .trim(),
+    );
     if (latinPart.length > 0) {
       const terms = latinPart
         .split(/\s+/)

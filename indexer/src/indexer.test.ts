@@ -359,6 +359,21 @@ describe('Stage 4 & 5 — Dish dedupe, Dual FTS5 (Vietnamese + CJK), and Budget 
           source_url: 'https://example.com/menu',
         },
         {
+          raw_name: 'BÚN ĐẬU MẮM TÔM (2 NGƯỜI ĂN)',
+          canonical_name: 'Fried Tofu and Vermicelli with Fermented Shrimp Paste',
+          native_name: 'Bún Đậu Mắm Tôm',
+          category: 'Specialties',
+          description: null,
+          price_raw: '$24.95',
+          price_min_cents: 2495,
+          price_max_cents: 2495,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['pungent', 'fermented'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://example.com/menu',
+        },
+        {
           raw_name: 'Extra Quail Egg',
           canonical_name: 'Extra Quail Egg',
           native_name: null,
@@ -375,10 +390,18 @@ describe('Stage 4 & 5 — Dish dedupe, Dual FTS5 (Vietnamese + CJK), and Budget 
         },
       ]);
 
-      // Vietnamese diacritic-insensitive search
+      // Vietnamese diacritic-insensitive search (including Đ/đ -> D/d folding)
       const supHits = store.searchDishes('sup cua', { zip: '95122' });
       assert.equal(supHits.length, 1);
       assert.equal(supHits[0].native_name, 'Súp Cua');
+
+      const bunDauAscii = store.searchDishes('bun dau mam tom', { zip: '95122' });
+      assert.equal(bunDauAscii.length, 1);
+      assert.equal(bunDauAscii[0].native_name, 'Bún Đậu Mắm Tôm');
+
+      const bunDauAccented = store.searchDishes('bún đậu mắm tôm', { zip: '95122' });
+      assert.equal(bunDauAccented.length, 1);
+      assert.equal(bunDauAccented[0].native_name, 'Bún Đậu Mắm Tôm');
 
       // 2-character CJK substring query ("豆腐" matches "臭豆腐"!)
       const cjk2 = store.searchDishes('豆腐');

@@ -20,14 +20,25 @@ Standalone, decoupled restaurant menu discovery, tiered crawling, Vision OCR, op
 4. **`backfill-serpapi` (Opt-in Tier 4A + 4B)** — Quota-capped (`--max-serpapi-calls N`) SerpApi fallback prioritizing golden spots first, then `no_website` / `blocked_waf` / `blocked_robots` / `empty_menu` spots:
    - **Tier 4A:** Google Search (`place_menu_token`) → Google Place Menu structured markdown (`serpapi_google`) or attached `menu.images` OCR.
    - **Tier 4B:** When Tier 4A is empty/missing, falls back to Google Maps (`data_id`) → Google Maps Menu Photos (`category_id=CgIYIQ`) → Bedrock Vision OCR (`vision_ocr`, up to 4 menu photos).
-5. **`extract`** — `$0` pre-extraction menu-likeness gate (skips nav/cookie stubs) + `$0` cross-restaurant `combined_hash` & sibling dish reuse + concurrent (`EXTRACT_CONCURRENCY=4`) hash-gated structured dish extraction via Bedrock Nova 2 Lite + cross-page deduplication + atomic dual FTS5 sync (`unicode61 remove_diacritics 2` + CJK bigram FTS5). Zero-dish extractions are marked `failed (empty_menu)` rather than `extracted`.
-6. **`query` / `report` / `export`** — Sub-50 ms multilingual CLI search, `reports/pilot-report.md`, `reports/review-sheet.csv`, and portable `exports/restaurants.jsonl` + `exports/dishes.jsonl`.
+5. **`extract`** — `$0` pre-extraction menu-likeness gate (skips nav/cookie stubs) + `$0` brand-safe cross-restaurant `combined_hash` & sibling dish reuse + concurrent (`EXTRACT_CONCURRENCY=4`) hash-gated structured dish extraction via Bedrock Nova 2 Lite + cross-page deduplication + atomic dual FTS5 sync (`unicode61 remove_diacritics 2` with Vietnamese `Đ`/`đ` → `D`/`d` folding + CJK bigram FTS5). Zero-dish extractions are marked `failed (empty_menu)` rather than `extracted`.
+6. **`query` / `report` / `export`** — Sub-50 ms multilingual CLI search (English, unaccented Vietnamese incl. `Đ`/`đ`, and CJK), `reports/pilot-report.md`, `reports/review-sheet.csv`, and portable `exports/restaurants.jsonl` + `exports/dishes.jsonl`.
 
 ## Durability & Resumability
 
 - **Stuck-job recovery:** Automatically resets interrupted `running` jobs back to `pending` on startup.
 - **Checkpointed spend:** Always flushes `run_metrics` in `finally` (even on `BudgetCapError` or `SIGINT`/`SIGTERM`).
 - **Chunked full-county execution:** `run-all --batch-size 500` processes Santa Clara County in resumable batches with graceful `Ctrl+C` checkpointing, batch yield/cost heartbeats, and rotating WAL-safe SQLite backups (`VACUUM INTO data/backups/scc-batch-*.db`, keeping last 3).
+
+## Verified Benchmarks & Implementation Roadmap
+
+Full architecture decisions, EC2 worker details, and phased implementation steps for continuing in a new session are documented in **[`IMPLEMENTATION_PLAN.md`](./IMPLEMENTATION_PLAN.md)**:
+
+- **Wave 0 Cross-County Canary (499 SCC spots):** 202/499 (40.5%) extracted in Tiers 1–3 → 10,935 dishes in 58.5 min ($3.53 Bedrock spend, $0.0175/indexed spot). Tier 4A+4B golden backfill recovered 5/6 missed golden spots (16/18 = 88.9% yield) via 14 SerpApi calls + $0.0179 OCR.
+- **EC2 `t3.large` Dry Run:** 5/5 golden spots (545 dishes incl. 7-page PDF OCR) passed in 2m31s ($0.1890, 7.0 GiB free RAM, 0 leftover media binaries).
+- **Vector + `vibe_cues` A/B Prototype (1,086 dishes, 69.4% sparse):**
+  - Keep `extract` strictly factual (Nova 2 Lite hallucinated ingredients on sparse Vietnamese dish names when generating `vibe_cues`).
+  - **Cohere Multilingual v3 (`int8` 1024-D, 96/batch) + Query-Time HyDE + FTS5 RRF** rescued 8/10 abstract/sparse queries with zero re-extraction, `0` Bedrock throttles (vs. Titan V2 throttling at ~76 RPM on single-item calls), 38–150 ms pure-Node `Int8Array` scan on 10k–35k nearby dishes, and ~265 MB / ~$1.38 for 250k Santa Clara County dishes.
+  - Planned integration: **Option 4 (Grounded Hybrid)** in `server/` + **Choice C3** instant results with grounded dish filter chips in `client/`.
 
 ## Quick Start & EC2 Full-County Runbook
 
@@ -53,7 +64,8 @@ node dist/cli.js --db data/scc-menus.db extract --concurrency 4 --max-budget 150
 node dist/cli.js --db data/scc-menus.db report
 node dist/cli.js --db data/scc-menus.db export
 
-# Search indexed dishes (English, Vietnamese diacritics, or CJK)
+# Search indexed dishes (English, unaccented Vietnamese incl. Đ/đ, or CJK)
+node dist/cli.js --db data/scc-menus.db query "bun dau mam tom" --zip 95122
 node dist/cli.js --db data/scc-menus.db query "sup cua" --zip 95122
 node dist/cli.js --db data/scc-menus.db query "豆腐"
 ```

@@ -16,6 +16,15 @@ export function normalizeText(input: string): string {
     .replace(/\s+/g, ' ');
 }
 
+/**
+ * Fold Vietnamese Đ/đ (U+0110/U+0111) to D/d for SQLite FTS5 indexing and
+ * querying, since SQLite's `unicode61 remove_diacritics 2` strips combining
+ * marks but treats Đ/đ as a distinct base character.
+ */
+export function foldVietnameseD(input: string): string {
+  return input.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+}
+
 export function normalizePhone(phone: string | null | undefined): string {
   if (!phone) return '';
   const digits = phone.replace(/\D+/g, '');
