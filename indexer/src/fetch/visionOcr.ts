@@ -7,7 +7,7 @@ import {
   ConverseCommand,
 } from '@aws-sdk/client-bedrock-runtime';
 import { config } from '../config.js';
-import type { BudgetTracker } from '../utils/budget.js';
+import type { BudgetTracker } from '../budget.js';
 import { sha256 } from '../utils/text.js';
 
 const execFileAsync = promisify(execFile);

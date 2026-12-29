@@ -7,12 +7,12 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
+import { extractJsonFromText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
-  extractJsonFromText,
   findMatchingCitation,
   type CitationCandidate,
-} from '../utils/text.js';
+} from './dishMatcher.js';
 
 let bedrockClient: BedrockRuntimeClient | null = null;
 

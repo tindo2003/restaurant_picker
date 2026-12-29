@@ -3,21 +3,19 @@ import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import {
   classifyHostSourceType,
-  getRegistrableHost,
   isCrawlableSourceType,
   isLinkHubUrl,
   isSpaLikelyUrl,
 } from '../discover/hostPolicy.js';
-import { normalizeBrandKey } from '../seed/filters.js';
 import {
   extractMenuImageUrls,
   extractPdfLinks,
   selectMenuSubLinks,
 } from '../discover/menuLinks.js';
-import type { BudgetTracker } from '../utils/budget.js';
-import { sha256 } from '../utils/text.js';
+import type { BudgetTracker } from '../budget.js';
+import { CrawlBlockedError, getRegistrableHost } from '../net/guard.js';
+import { normalizeBrandKey, sha256 } from '../utils/text.js';
 import {
-  CrawlBlockedError,
   DomainRateLimiter,
   RobotsCache,
 } from './robots.js';
@@ -578,46 +576,19 @@ export async function runCrawlStage(
 
       // $0 regional chain reuse: clone extracted dishes or snapshots from sibling sharing brand + official domain
       if (siblingKey) {
-        const sibling = store.findReusableSibling(r);
-        if (sibling) {
-          if (sibling.crawlStatus === 'extracted') {
-            const clonedDishes = store.cloneDishesFromRestaurant(
-              r.id,
-              sibling.sourceRestaurantId,
-            );
-            if (clonedDishes > 0) {
-              summary.succeeded++;
-              summary.clonedFromSibling++;
-              summary.snapshotsSaved++;
-              summary.byTier['chain_clone'] =
-                (summary.byTier['chain_clone'] ?? 0) + 1;
-              store.updateRestaurantCrawlStatus(r.id, 'extracted', null);
-              store.updateJob(r.id, 'crawl', 'done');
-              store.updateJob(r.id, 'extract', 'done');
-              options.onProgress?.(
-                `[crawl:clone-dishes] ${r.name} -> ${clonedDishes} dishes ($0 cloned from ${sibling.sourceName})`,
-              );
-              continue;
-            }
-          } else {
-            const clonedSnaps = store.cloneSnapshotsFromSibling(
-              r.id,
-              sibling.sourceRestaurantId,
-            );
-            if (clonedSnaps > 0) {
-              summary.succeeded++;
-              summary.clonedFromSibling++;
-              summary.snapshotsSaved += clonedSnaps;
-              summary.byTier['chain_clone'] =
-                (summary.byTier['chain_clone'] ?? 0) + 1;
-              store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
-              store.updateJob(r.id, 'crawl', 'done');
-              options.onProgress?.(
-                `[crawl:clone-snaps] ${r.name} -> ${clonedSnaps} snapshot(s) ($0 cloned from ${sibling.sourceName})`,
-              );
-              continue;
-            }
-          }
+        const reused = store.tryReuseSiblingMenu(r);
+        if (reused) {
+          summary.succeeded++;
+          summary.clonedFromSibling++;
+          summary.snapshotsSaved += reused.kind === 'dishes' ? 1 : reused.count;
+          summary.byTier['chain_clone'] =
+            (summary.byTier['chain_clone'] ?? 0) + 1;
+          options.onProgress?.(
+            reused.kind === 'dishes'
+              ? `[crawl:clone-dishes] ${r.name} -> ${reused.count} dishes ($0 cloned from ${reused.sourceName})`
+              : `[crawl:clone-snaps] ${r.name} -> ${reused.count} snapshot(s) ($0 cloned from ${reused.sourceName})`,
+          );
+          continue;
         }
       }
 

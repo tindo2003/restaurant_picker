@@ -9,7 +9,6 @@ import {
   isNationalFastFoodChain,
   isNonRestaurantName,
   isSantaClaraCountyZip,
-  normalizeBrandKey,
   sampleStratifiedCanary,
   sampleStratifiedPilot,
   type RawSccBusiness,
@@ -26,8 +25,8 @@ import {
   matchRestaurantToOverture,
   type OverturePlace,
 } from './discover/overture.js';
-import { AsyncSemaphore } from './fetch/playwrightFetcher.js';
-import { isPrivateIp, looksLikeWafChallenge } from './fetch/robots.js';
+import { AsyncSemaphore, isPrivateIp } from './net/guard.js';
+import { looksLikeWafChallenge } from './fetch/robots.js';
 import {
   GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID,
   asHttpUrl,
@@ -46,14 +45,16 @@ import {
 } from './extract/dishExtractor.js';
 import {
   buildDishEmbeddingText,
-  computeL2NormInt8,
-  cosineSimilarityInt8,
-  quantizeToInt8,
   runEmbedStage,
   type EmbedBatchFn,
 } from './embed/dishEmbedder.js';
-import { BudgetCapError, BudgetTracker } from './utils/budget.js';
-import { normalizeText, sha256 } from './utils/text.js';
+import {
+  computeL2NormInt8,
+  cosineSimilarityInt8,
+  quantizeToInt8,
+} from './db/vector.js';
+import { BudgetCapError, BudgetTracker } from './budget.js';
+import { normalizeBrandKey, normalizeText, sha256 } from './utils/text.js';
 
 describe('Stage 1 — SCC DEH hygiene filter & stratified sampler', () => {
   it('filters out convenience, liquor, schools, hospitals, storage, gas stations, marts, and care centers', () => {
@@ -530,20 +531,48 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
     const sem = new AsyncSemaphore(2);
     let active = 0;
     let peak = 0;
+    const releases: Array<() => void> = [];
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 4; i++) {
+        await Promise.resolve();
+      }
+    };
 
     const runTask = async () => {
       await sem.acquire();
       try {
         active++;
         peak = Math.max(peak, active);
-        await new Promise((r) => setTimeout(r, 20));
+        await new Promise<void>((resolve) => {
+          releases.push(resolve);
+        });
       } finally {
         active--;
         sem.release();
       }
     };
 
-    await Promise.all([runTask(), runTask(), runTask(), runTask(), runTask()]);
+    const allDone = Promise.all([
+      runTask(),
+      runTask(),
+      runTask(),
+      runTask(),
+      runTask(),
+    ]);
+
+    await flushMicrotasks();
+    assert.equal(active, 2);
+    assert.equal(sem.inFlight, 2);
+    assert.equal(releases.length, 2);
+
+    while (releases.length > 0) {
+      const release = releases.shift()!;
+      release();
+      await flushMicrotasks();
+      assert.ok(active <= 2);
+    }
+
+    await allDone;
     assert.equal(peak, 2);
     assert.equal(sem.inFlight, 0);
   });
@@ -637,7 +666,7 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
         estimated_cost_usd: 0,
         duration_ms: 1200,
       });
-      assert.equal(store.getTotalSerpApiCalls(), 6);
+      assert.equal(store.getRunTotals().serpApiCalls, 6);
     } finally {
       store.close();
     }
@@ -902,18 +931,17 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
       );
       store.updateRestaurantCrawlStatus(id1, 'extracted', null);
 
-      const sib2 = store.findReusableSibling(store.getRestaurantById(id2)!);
-      assert.ok(sib2);
-      assert.equal(sib2.sourceRestaurantId, id1);
-      assert.equal(sib2.crawlStatus, 'extracted');
-
       // Distinct first_party_ordering Toast URL must NOT match sibling reuse
-      const sibToast = store.findReusableSibling(store.getRestaurantById(idToast)!);
-      assert.equal(sibToast, null);
+      const toastReuse = store.tryReuseSiblingMenu(store.getRestaurantById(idToast)!);
+      assert.equal(toastReuse, null);
 
-      const clonedCount = store.cloneDishesFromRestaurant(id2, id1);
-      assert.equal(clonedCount, 5);
-      store.updateRestaurantCrawlStatus(id2, 'extracted', null);
+      const reused = store.tryReuseSiblingMenu(store.getRestaurantById(id2)!);
+      assert.ok(reused);
+      assert.equal(reused.kind, 'dishes');
+      assert.equal(reused.sourceRestaurantId, id1);
+      assert.equal(reused.count, 5);
+      assert.equal(store.getRestaurantById(id2)?.crawl_status, 'extracted');
+
       const searchHits = store.searchDishes('Big Sur', { zip: '95014' });
       assert.equal(searchHits.length, 1);
       assert.equal(searchHits[0].restaurant_id, id2);
@@ -991,7 +1019,10 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
 
       // Unrelated brand sharing the same hospitality-group URL hash must NOT cross-clone
       assert.equal(
-        store.findExtractedByCombinedHash(combinedHash, idOther, 'Shabuway'),
+        store.tryReuseSiblingMenu(store.getRestaurantById(idOther)!, {
+          combinedHash,
+          requireExtracted: true,
+        }),
         null,
       );
 

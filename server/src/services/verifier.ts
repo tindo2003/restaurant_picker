@@ -5,11 +5,11 @@ import type {
 } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
+import { normalizeText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
   findVariantInText,
-  normalizeText,
-} from '../utils/text.js';
+} from './dishMatcher.js';
 import {
   extractDishFromMenuMedia,
   invokeBedrockJson,

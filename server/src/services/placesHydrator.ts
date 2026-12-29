@@ -8,8 +8,8 @@ import type {
 import { config } from '../config.js';
 import type { CachedPlace, DishCacheStore } from '../db/cache.js';
 import { haversineMiles } from '../utils/geo.js';
-import { isOpenLateHours, normalizeText } from '../utils/text.js';
-import { extractCityFromAddress } from './places.js';
+import { normalizeText } from '../utils/text.js';
+import { extractCityFromAddress, isOpenLateHours } from './places.js';
 import type { LocalMatchedRestaurant } from './localMenuIndex.js';
 
 interface LightGooglePlace {

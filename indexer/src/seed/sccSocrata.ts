@@ -141,9 +141,15 @@ export async function runSeedStage(
           );
     pilotSampled = selected.length;
 
-    store.runInTransaction(() => {
-      for (const r of selected) {
-        store.upsertRestaurant({
+    store.upsertRestaurants(
+      selected.map((r) => {
+        if (r.postal_code) {
+          byZip[r.postal_code] = (byZip[r.postal_code] ?? 0) + 1;
+        }
+        if (r.city) {
+          byCity[r.city] = (byCity[r.city] ?? 0) + 1;
+        }
+        return {
           external_id: r.external_id,
           source: 'scc_deh',
           name: r.name,
@@ -154,82 +160,74 @@ export async function runSeedStage(
           lng: r.lng,
           phone: r.phone,
           is_golden: false,
-        });
-        if (r.postal_code) {
-          byZip[r.postal_code] = (byZip[r.postal_code] ?? 0) + 1;
-        }
-        if (r.city) {
-          byCity[r.city] = (byCity[r.city] ?? 0) + 1;
-        }
-      }
-    });
+        };
+      }),
+    );
   }
 
   let goldenUpserted = 0;
   let goldenMergedIntoScc = 0;
   const existingRestaurants = store.getAllRestaurants();
 
-  store.runInTransaction(() => {
-    for (const g of GOLDEN_SEED_RESTAURANTS) {
-      const gNorm = normalizeText(g.name);
-      const matchedExisting = existingRestaurants.find((r) => {
-        if (r.external_id === g.external_id) return false;
-        const dist =
-          r.lat !== null && r.lng !== null
-            ? haversineMeters(r.lat, r.lng, g.lat, g.lng)
-            : 9999;
-        if (dist > 100) return false;
-        const sim = tokenSimilarity(r.name, g.name);
-        const prefix =
-          r.normalized_name.startsWith(gNorm) ||
-          gNorm.startsWith(r.normalized_name);
-        return sim >= 0.6 || prefix;
-      });
+  const goldenBatch = GOLDEN_SEED_RESTAURANTS.map((g) => {
+    const gNorm = normalizeText(g.name);
+    const matchedExisting = existingRestaurants.find((r) => {
+      if (r.external_id === g.external_id) return false;
+      const dist =
+        r.lat !== null && r.lng !== null
+          ? haversineMeters(r.lat, r.lng, g.lat, g.lng)
+          : 9999;
+      if (dist > 100) return false;
+      const sim = tokenSimilarity(r.name, g.name);
+      const prefix =
+        r.normalized_name.startsWith(gNorm) ||
+        gNorm.startsWith(r.normalized_name);
+      return sim >= 0.6 || prefix;
+    });
 
-      if (matchedExisting) {
-        store.upsertRestaurant({
-          external_id: matchedExisting.external_id,
-          source: matchedExisting.source,
-          name: matchedExisting.name,
-          address: matchedExisting.address || g.address,
-          city: matchedExisting.city || g.city,
-          postal_code: matchedExisting.postal_code || g.postal_code,
-          lat: matchedExisting.lat ?? g.lat,
-          lng: matchedExisting.lng ?? g.lng,
-          phone: matchedExisting.phone ?? g.phone ?? null,
-          website_url: g.website_url ?? matchedExisting.website_url,
-          website_source: g.website_url
-            ? (g.website_source ?? 'golden_seed')
-            : matchedExisting.website_source,
-          source_type: g.website_url
-            ? (g.source_type ?? 'official_site')
-            : matchedExisting.source_type,
-          is_golden: true,
-          golden_note: g.golden_note,
-        });
-        goldenMergedIntoScc++;
-        continue;
-      }
-
-      store.upsertRestaurant({
-        external_id: g.external_id,
-        source: 'golden_seed',
-        name: g.name,
-        address: g.address,
-        city: g.city,
-        postal_code: g.postal_code,
-        lat: g.lat,
-        lng: g.lng,
-        phone: g.phone ?? null,
-        website_url: g.website_url,
-        website_source: g.website_source ?? null,
-        source_type: g.source_type ?? null,
+    if (matchedExisting) {
+      goldenMergedIntoScc++;
+      return {
+        external_id: matchedExisting.external_id,
+        source: matchedExisting.source,
+        name: matchedExisting.name,
+        address: matchedExisting.address || g.address,
+        city: matchedExisting.city || g.city,
+        postal_code: matchedExisting.postal_code || g.postal_code,
+        lat: matchedExisting.lat ?? g.lat,
+        lng: matchedExisting.lng ?? g.lng,
+        phone: matchedExisting.phone ?? g.phone ?? null,
+        website_url: g.website_url ?? matchedExisting.website_url,
+        website_source: g.website_url
+          ? (g.website_source ?? 'golden_seed')
+          : matchedExisting.website_source,
+        source_type: g.website_url
+          ? (g.source_type ?? 'official_site')
+          : matchedExisting.source_type,
         is_golden: true,
         golden_note: g.golden_note,
-      });
-      goldenUpserted++;
+      };
     }
+
+    goldenUpserted++;
+    return {
+      external_id: g.external_id,
+      source: 'golden_seed',
+      name: g.name,
+      address: g.address,
+      city: g.city,
+      postal_code: g.postal_code,
+      lat: g.lat,
+      lng: g.lng,
+      phone: g.phone ?? null,
+      website_url: g.website_url,
+      website_source: g.website_source ?? null,
+      source_type: g.source_type ?? null,
+      is_golden: true,
+      golden_note: g.golden_note,
+    };
   });
+  store.upsertRestaurants(goldenBatch);
 
   return {
     mode: isCanaryMode ? 'canary' : isAllMode ? 'all' : 'pilot',

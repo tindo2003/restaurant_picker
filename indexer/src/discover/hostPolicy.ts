@@ -152,17 +152,6 @@ function hostMatchesList(hostname: string, domains: string[]): boolean {
   return domains.some((d) => lower === d || lower.endsWith(`.${d}`));
 }
 
-export function getRegistrableHost(hostname: string): string {
-  const clean = hostname.toLowerCase().replace(/^www\./, '').replace(/\.$/, '');
-  const parts = clean.split('.');
-  if (parts.length <= 2) return clean;
-  const lastTwo = parts.slice(-2).join('.');
-  if (['co.uk', 'com.au', 'co.jp', 'com.tw', 'com.vn'].includes(lastTwo)) {
-    return parts.slice(-3).join('.');
-  }
-  return lastTwo;
-}
-
 export function normalizeUrl(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const trimmed = raw.trim();

@@ -1,8 +1,8 @@
 import * as cheerio from 'cheerio';
 import { config } from '../config.js';
+import { getRegistrableHost } from '../net/guard.js';
 import {
   classifyHostSourceType,
-  getRegistrableHost,
   isCrawlableSourceType,
   isFirstPartyOrderingUrl,
   isLinkHubUrl,

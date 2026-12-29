@@ -4,10 +4,9 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
-import type { BudgetTracker } from '../utils/budget.js';
+import type { BudgetTracker } from '../budget.js';
 import {
   normalizeText,
-  parsePriceCentsList,
   sha256,
 } from '../utils/text.js';
 import type {
@@ -15,6 +14,20 @@ import type {
   ExtractedDish,
   MenuSnapshotRecord,
 } from '../types.js';
+
+function parsePriceCentsList(priceRaw: string | null | undefined): number[] {
+  if (!priceRaw) return [];
+  const matches = priceRaw.match(/\d{1,3}(?:\.\d{1,2})?/g);
+  if (!matches) return [];
+  const values: number[] = [];
+  for (const m of matches) {
+    const num = Number(m);
+    if (Number.isFinite(num) && num > 0 && num <= 500) {
+      values.push(Math.round(num * 100));
+    }
+  }
+  return values;
+}
 
 export interface ExtractStageSummary {
   processed: number;
@@ -596,14 +609,8 @@ export async function runExtractStage(
       if (snapshots.length === 0) continue;
 
       const combinedHash = computeSnapshotsCombinedHash(snapshots);
-      const prevState = store.getExtractionState(r.id);
 
-      if (
-        !options.force &&
-        prevState &&
-        prevState.dish_count > 0 &&
-        prevState.combined_hash === combinedHash
-      ) {
+      if (!options.force && store.isExtractionUnchanged(r.id, combinedHash)) {
         summary.skippedUnchanged++;
         store.updateJob(r.id, 'extract', 'done');
         continue;
@@ -620,37 +627,19 @@ export async function runExtractStage(
 
       // $0 cross-restaurant reuse: identical snapshot content hash (same brand) OR extracted regional sibling
       if (!options.force) {
-        const hashMatch = store.findExtractedByCombinedHash(
+        const reused = store.tryReuseSiblingMenu(r, {
           combinedHash,
-          r.id,
-          r.name,
-        );
-        const siblingMatch = hashMatch
-          ? null
-          : store.findReusableSibling(r, { requireExtracted: true });
-        const reuseSource = hashMatch ?? siblingMatch;
-
-        if (reuseSource) {
-          const clonedCount = store.cloneDishesFromRestaurant(
-            r.id,
-            reuseSource.sourceRestaurantId,
-            {
-              combinedHash,
-              primarySnapshotId: snapshots[0].id,
-              ensureSnapshot: false,
-            },
+          primarySnapshotId: snapshots[0].id,
+          requireExtracted: true,
+        });
+        if (reused) {
+          summary.extracted++;
+          summary.cloned++;
+          summary.totalDishes += reused.count;
+          options.onProgress?.(
+            `[extract:clone] ${r.name} -> ${reused.count} dishes ($0 reused from ${reused.sourceName})`,
           );
-          if (clonedCount > 0) {
-            summary.extracted++;
-            summary.cloned++;
-            summary.totalDishes += clonedCount;
-            store.updateRestaurantCrawlStatus(r.id, 'extracted', null);
-            store.updateJob(r.id, 'extract', 'done');
-            options.onProgress?.(
-              `[extract:clone] ${r.name} -> ${clonedCount} dishes ($0 reused from ${reuseSource.sourceName})`,
-            );
-            continue;
-          }
+          continue;
         }
       }
 

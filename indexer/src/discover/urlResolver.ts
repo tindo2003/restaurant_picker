@@ -4,7 +4,8 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
-import type { BudgetTracker } from '../utils/budget.js';
+import type { BudgetTracker } from '../budget.js';
+import { assertSafeUrl, AsyncSemaphore } from '../net/guard.js';
 import {
   classifyHostSourceType,
   hostPriority,
@@ -18,8 +19,6 @@ import {
   matchRestaurantToOverture,
   type OvertureSpatialIndex,
 } from './overture.js';
-import { assertSafeUrl } from '../fetch/robots.js';
-import { AsyncSemaphore } from '../fetch/playwrightFetcher.js';
 import type { HostSourceType, RestaurantRecord } from '../types.js';
 
 export interface ResolveStageSummary {

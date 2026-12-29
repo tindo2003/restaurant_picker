@@ -2,23 +2,28 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { initSchema } from './schema.js';
-import { getRegistrableHost } from '../discover/hostPolicy.js';
-import { normalizeBrandKey } from '../seed/filters.js';
 import {
+  computeGeoBoundingBox,
   containsCjk,
   foldVietnameseD,
+  HYBRID_FTS_STOP_WORDS,
+  safeParseStringArray,
+  tokenizeCjkForIndex,
+  tokenizeCjkForQuery,
+} from './fts.js';
+import { getRegistrableHost } from '../net/guard.js';
+import {
   haversineMeters,
+  normalizeBrandKey,
   normalizeText,
   sha256,
   tokenSimilarity,
-  tokenizeCjkForIndex,
-  tokenizeCjkForQuery,
 } from '../utils/text.js';
 import {
   blobToInt8Array,
   computeL2NormInt8,
   cosineSimilarityInt8,
-} from '../embed/dishEmbedder.js';
+} from './vector.js';
 import type {
   CrawlStatus,
   DishEmbeddingUpsert,
@@ -103,6 +108,13 @@ export interface HybridDishSearchResult extends DishSearchResult {
   match_source: 'hybrid' | 'vector' | 'fts';
 }
 
+export interface SiblingReuseResult {
+  kind: 'dishes' | 'snapshots';
+  count: number;
+  sourceRestaurantId: number;
+  sourceName: string;
+}
+
 export class MenuStore {
   public readonly db: DatabaseSync;
   public readonly dbPath: string;
@@ -184,7 +196,14 @@ export class MenuStore {
     return row.id;
   }
 
-  public ensureJob(
+  public upsertRestaurants(inputs: UpsertRestaurantInput[]): number[] {
+    if (inputs.length === 0) return [];
+    return this.runInTransaction(() =>
+      inputs.map((input) => this.upsertRestaurant(input)),
+    );
+  }
+
+  private ensureJob(
     restaurantId: number,
     stage: JobStage,
     status: JobStatus = 'pending',
@@ -272,7 +291,7 @@ export class MenuStore {
   }
 
   public getRestaurantsForStage(
-    stage: JobStage,
+    stage: JobStage | 'serpapi_backfill',
     options: {
       limit?: number;
       onlyGolden?: boolean;
@@ -281,6 +300,10 @@ export class MenuStore {
       restaurantIds?: number[];
     } = {},
   ): RestaurantRecord[] {
+    if (stage === 'serpapi_backfill') {
+      return this.selectForSerpApiBackfill(options);
+    }
+
     const clauses: string[] = [];
     const params: Array<string | number> = [];
 
@@ -379,7 +402,7 @@ export class MenuStore {
    * prioritizes golden edge cases first, then no_website / marketplace_only / failed / empty_menu spots
    * that do not already have extracted dishes (or a prior serpapi_google snapshot).
    */
-  public getRestaurantsForSerpApiBackfill(
+  private selectForSerpApiBackfill(
     options: {
       limit?: number;
       onlyGolden?: boolean;
@@ -503,7 +526,17 @@ export class MenuStore {
       .all(restaurantId) as unknown as MenuSnapshotRecord[];
   }
 
-  public getExtractionState(
+  public isExtractionUnchanged(
+    restaurantId: number,
+    combinedHash: string,
+  ): boolean {
+    const prev = this.getExtractionState(restaurantId);
+    return Boolean(
+      prev && prev.dish_count > 0 && prev.combined_hash === combinedHash,
+    );
+  }
+
+  private getExtractionState(
     restaurantId: number,
   ): { combined_hash: string; dish_count: number } | undefined {
     return this.db
@@ -557,8 +590,8 @@ export class MenuStore {
           foldVietnameseD(row.canonical_name),
           foldVietnameseD(row.native_name ?? ''),
           foldVietnameseD(row.description ?? ''),
-          foldVietnameseD(safeParseArray(row.flavor_tags).join(' ')),
-          foldVietnameseD(safeParseArray(row.dietary_tags).join(' ')),
+          foldVietnameseD(safeParseStringArray(row.flavor_tags).join(' ')),
+          foldVietnameseD(safeParseStringArray(row.dietary_tags).join(' ')),
         );
         deleteCjk.run(row.id);
       }
@@ -733,8 +766,8 @@ export class MenuStore {
         for (const row of rows) {
           resultsById.set(row.dish_id, {
             ...row,
-            flavor_tags: safeParseArray(row.flavor_tags),
-            dietary_tags: safeParseArray(row.dietary_tags),
+            flavor_tags: safeParseStringArray(row.flavor_tags),
+            dietary_tags: safeParseStringArray(row.dietary_tags),
           });
         }
       }
@@ -782,8 +815,8 @@ export class MenuStore {
           if (!existing || row.rank < existing.rank) {
             resultsById.set(row.dish_id, {
               ...row,
-              flavor_tags: safeParseArray(row.flavor_tags),
-              dietary_tags: safeParseArray(row.dietary_tags),
+              flavor_tags: safeParseStringArray(row.flavor_tags),
+              dietary_tags: safeParseStringArray(row.dietary_tags),
             });
           }
         }
@@ -1019,8 +1052,8 @@ export class MenuStore {
         price_min_cents: row.price_min_cents,
         price_max_cents: row.price_max_cents,
         variants_json: row.variants_json,
-        flavor_tags: safeParseArray(row.flavor_tags),
-        dietary_tags: safeParseArray(row.dietary_tags),
+        flavor_tags: safeParseStringArray(row.flavor_tags),
+        dietary_tags: safeParseStringArray(row.dietary_tags),
         source_url: row.source_url,
         source_type: row.source_type,
         rank: row.rank,
@@ -1301,21 +1334,21 @@ export class MenuStore {
       );
   }
 
-  public getTotalSpendUsd(): number {
+  public getRunTotals(): { spendUsd: number; serpApiCalls: number } {
     const row = this.db
-      .prepare(`SELECT COALESCE(SUM(estimated_cost_usd), 0) AS total FROM run_metrics`)
-      .get() as { total: number };
-    return row.total ?? 0;
+      .prepare(
+        `SELECT COALESCE(SUM(estimated_cost_usd), 0) AS spend_usd,
+                COALESCE(SUM(serpapi_calls), 0) AS serpapi_calls
+         FROM run_metrics`,
+      )
+      .get() as { spend_usd: number; serpapi_calls: number };
+    return {
+      spendUsd: row.spend_usd ?? 0,
+      serpApiCalls: row.serpapi_calls ?? 0,
+    };
   }
 
-  public getTotalSerpApiCalls(): number {
-    const row = this.db
-      .prepare(`SELECT COALESCE(SUM(serpapi_calls), 0) AS total FROM run_metrics`)
-      .get() as { total: number };
-    return row.total ?? 0;
-  }
-
-  public runInTransaction<T>(fn: () => T): T {
+  private runInTransaction<T>(fn: () => T): T {
     this.db.exec('BEGIN');
     try {
       const result = fn();
@@ -1359,12 +1392,103 @@ export class MenuStore {
   }
 
   /**
+   * Attempts $0 menu reuse for a restaurant from either:
+   *  1. An already-extracted same-brand restaurant with an identical snapshot `combinedHash` (when provided), or
+   *  2. A sibling location sharing the exact same canonical brand key and official registrable domain.
+   *
+   * When a match is found, clones its extracted dishes (or crawled snapshots) and updates
+   * `crawl_status` and stage job rows atomically so callers do not leak DB choreography.
+   */
+  public tryReuseSiblingMenu(
+    restaurant: Pick<RestaurantRecord, 'id' | 'name' | 'website_url' | 'source_type'>,
+    options: {
+      combinedHash?: string;
+      primarySnapshotId?: number;
+      requireExtracted?: boolean;
+      minDishes?: number;
+    } = {},
+  ): SiblingReuseResult | null {
+    if (options.combinedHash) {
+      const hashMatch = this.findExtractedByCombinedHash(
+        options.combinedHash,
+        restaurant.id,
+        restaurant.name,
+      );
+      const siblingMatch = hashMatch
+        ? null
+        : this.findReusableSibling(restaurant, {
+            requireExtracted: true,
+            minDishes: options.minDishes,
+          });
+      const source = hashMatch ?? siblingMatch;
+      if (!source) return null;
+
+      const clonedDishes = this.cloneDishesFromRestaurant(
+        restaurant.id,
+        source.sourceRestaurantId,
+        {
+          combinedHash: options.combinedHash,
+          primarySnapshotId: options.primarySnapshotId,
+          ensureSnapshot: options.primarySnapshotId === undefined,
+        },
+      );
+      if (clonedDishes <= 0) return null;
+
+      this.updateRestaurantCrawlStatus(restaurant.id, 'extracted', null);
+      this.updateJob(restaurant.id, 'extract', 'done');
+      return {
+        kind: 'dishes',
+        count: clonedDishes,
+        sourceRestaurantId: source.sourceRestaurantId,
+        sourceName: source.sourceName,
+      };
+    }
+
+    const sibling = this.findReusableSibling(restaurant, {
+      requireExtracted: options.requireExtracted,
+      minDishes: options.minDishes,
+    });
+    if (!sibling) return null;
+
+    if (sibling.crawlStatus === 'extracted') {
+      const clonedDishes = this.cloneDishesFromRestaurant(
+        restaurant.id,
+        sibling.sourceRestaurantId,
+      );
+      if (clonedDishes <= 0) return null;
+      this.updateRestaurantCrawlStatus(restaurant.id, 'extracted', null);
+      this.updateJob(restaurant.id, 'crawl', 'done');
+      this.updateJob(restaurant.id, 'extract', 'done');
+      return {
+        kind: 'dishes',
+        count: clonedDishes,
+        sourceRestaurantId: sibling.sourceRestaurantId,
+        sourceName: sibling.sourceName,
+      };
+    }
+
+    const clonedSnaps = this.cloneSnapshotsFromSibling(
+      restaurant.id,
+      sibling.sourceRestaurantId,
+    );
+    if (clonedSnaps <= 0) return null;
+    this.updateRestaurantCrawlStatus(restaurant.id, 'crawled', null);
+    this.updateJob(restaurant.id, 'crawl', 'done');
+    return {
+      kind: 'snapshots',
+      count: clonedSnaps,
+      sourceRestaurantId: sibling.sourceRestaurantId,
+      sourceName: sibling.sourceName,
+    };
+  }
+
+  /**
    * Finds an already-extracted (or crawled) sibling location of a regional multi-location brand
    * sharing the exact same canonical brand name AND official registrable domain.
    * Deliberately skips first_party_ordering (e.g. distinct Toast/Square/Menufy store slugs)
    * and link_hub / third_party_marketplace URLs.
    */
-  public findReusableSibling(
+  private findReusableSibling(
     restaurant: Pick<RestaurantRecord, 'id' | 'name' | 'website_url' | 'source_type'>,
     options: { requireExtracted?: boolean; minDishes?: number } = {},
   ): {
@@ -1451,7 +1575,7 @@ export class MenuStore {
    * combined_hash so Stage 4 can reuse extracted dishes at $0 Bedrock cost without cross-cloning
    * unrelated brands that happen to share a hospitality-group or mall directory URL.
    */
-  public findExtractedByCombinedHash(
+  private findExtractedByCombinedHash(
     combinedHash: string,
     excludeRestaurantId: number,
     targetRestaurantName?: string,
@@ -1503,7 +1627,7 @@ export class MenuStore {
    * Copies menu snapshots from a sibling location (marked as fetch_tier = 'chain_clone')
    * so the target location skips redundant HTTP/Playwright/OCR fetching.
    */
-  public cloneSnapshotsFromSibling(
+  private cloneSnapshotsFromSibling(
     targetRestaurantId: number,
     sourceRestaurantId: number,
   ): number {
@@ -1533,7 +1657,7 @@ export class MenuStore {
    * Clones extracted dishes from an already-extracted source restaurant into targetRestaurantId,
    * syncing both FTS5 indexes atomically at $0 Bedrock cost.
    */
-  public cloneDishesFromRestaurant(
+  private cloneDishesFromRestaurant(
     targetRestaurantId: number,
     sourceRestaurantId: number,
     options: {
@@ -1598,10 +1722,10 @@ export class MenuStore {
       price_max_cents: d.price_max_cents,
       variants: safeParseVariants(d.variants_json),
       is_addon: d.is_addon === 1,
-      flavor_tags: safeParseArray(d.flavor_tags),
-      dietary_tags: safeParseArray(d.dietary_tags),
+      flavor_tags: safeParseStringArray(d.flavor_tags),
+      dietary_tags: safeParseStringArray(d.dietary_tags),
       source_url: d.source_url,
-      source_urls: safeParseArray(d.source_urls_json),
+      source_urls: safeParseStringArray(d.source_urls_json),
     }));
 
     return this.replaceDishesForRestaurant(
@@ -1610,15 +1734,6 @@ export class MenuStore {
       combinedHash,
       extracted,
     );
-  }
-}
-
-function safeParseArray(raw: string): string[] {
-  try {
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed.map(String) : [];
-  } catch {
-    return [];
   }
 }
 
@@ -1637,50 +1752,4 @@ function safeParseVariants(raw: string): ExtractedDish['variants'] {
   } catch {
     return [];
   }
-}
-
-const HYBRID_FTS_STOP_WORDS = new Set([
-  'a',
-  'an',
-  'the',
-  'and',
-  'or',
-  'with',
-  'without',
-  'for',
-  'of',
-  'in',
-  'on',
-  'to',
-  'at',
-  'near',
-  'me',
-  'my',
-  'something',
-  'craving',
-  'want',
-  'like',
-  'best',
-  'good',
-  'great',
-  'food',
-  'dish',
-  'day',
-]);
-
-function computeGeoBoundingBox(
-  lat: number,
-  lng: number,
-  radiusMiles: number,
-): { minLat: number; maxLat: number; minLng: number; maxLng: number } {
-  const paddedMiles = Math.max(0.1, radiusMiles) * 1.02;
-  const latDelta = paddedMiles / 69.0548;
-  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
-  const lngDelta = paddedMiles / (69.172 * cosLat);
-  return {
-    minLat: lat - latDelta,
-    maxLat: lat + latDelta,
-    minLng: lng - lngDelta,
-    maxLng: lng + lngDelta,
-  };
 }

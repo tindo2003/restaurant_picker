@@ -5,8 +5,9 @@ import {
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import type { DishEmbeddingUpsert, DishForEmbeddingRow } from '../types.js';
-import type { BudgetTracker } from '../utils/budget.js';
+import type { BudgetTracker } from '../budget.js';
 import { normalizeText, sha256 } from '../utils/text.js';
+import { computeL2NormInt8, int8ToBlob, quantizeToInt8 } from '../db/vector.js';
 
 export interface DishEmbeddingTextInput {
   raw_name: string;
@@ -147,65 +148,6 @@ export function buildDishEmbeddingText(dish: DishEmbeddingTextInput): string {
 
 export function hashEmbeddingText(text: string): string {
   return sha256(text);
-}
-
-/**
- * Clamps numeric values to signed 8-bit integer range [-128, 127].
- */
-export function quantizeToInt8(values: ArrayLike<number>): Int8Array {
-  const out = new Int8Array(values.length);
-  for (let i = 0; i < values.length; i++) {
-    const v = Math.round(Number(values[i]) || 0);
-    out[i] = v < -128 ? -128 : v > 127 ? 127 : v;
-  }
-  return out;
-}
-
-/**
- * Converts an Int8Array into a Uint8Array view over the exact same bytes for SQLite BLOB storage.
- */
-export function int8ToBlob(vec: Int8Array): Uint8Array {
-  return new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
-}
-
-/**
- * Views a SQLite BLOB (Uint8Array / Buffer) as a signed Int8Array without copying bytes.
- */
-export function blobToInt8Array(blob: Uint8Array): Int8Array {
-  return new Int8Array(blob.buffer, blob.byteOffset, blob.byteLength);
-}
-
-export function computeL2NormInt8(vec: Int8Array): number {
-  let sumSq = 0;
-  for (let i = 0; i < vec.length; i++) {
-    const v = vec[i];
-    sumSq += v * v;
-  }
-  return Math.sqrt(sumSq);
-}
-
-/**
- * Pure-Node Int8Array cosine similarity with precomputed L2 norms.
- */
-export function cosineSimilarityInt8(
-  queryVec: Int8Array,
-  queryNorm: number,
-  docVec: Int8Array,
-  docNorm: number,
-): number {
-  if (
-    queryNorm <= 0 ||
-    docNorm <= 0 ||
-    queryVec.length === 0 ||
-    queryVec.length !== docVec.length
-  ) {
-    return 0;
-  }
-  let dot = 0;
-  for (let i = 0; i < queryVec.length; i++) {
-    dot += queryVec[i] * docVec[i];
-  }
-  return dot / (queryNorm * docNorm);
 }
 
 function estimateTokensFromTexts(texts: string[]): number {

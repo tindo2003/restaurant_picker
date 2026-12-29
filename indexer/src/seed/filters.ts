@@ -336,19 +336,6 @@ export function isNationalFastFoodChain(name: string): boolean {
 }
 
 /**
- * Canonical brand key used for regional multi-location sibling matching:
- * strips trailing store numbers (#123, #045), legal suffixes (LLC, Inc), and punctuation.
- */
-export function normalizeBrandKey(name: string): string {
-  return normalizeText(name)
-    .replace(/\b(llc|inc|corp|corporation|co|ltd)\b/g, ' ')
-    .replace(/\b(no|store|unit|ste|suite|loc)\s*\d+\b/g, ' ')
-    .replace(/\s+#?\d+\s*$/g, '')
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
-/**
  * Returns true if the facility name looks like a non-restaurant
  * (convenience store, liquor store, school, hospital, storage/commissary, corporate cafe,
  * retail store, gym, Stanford dorm/frat, stadium suite, etc.).

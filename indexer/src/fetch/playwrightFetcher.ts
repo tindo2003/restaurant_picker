@@ -2,7 +2,10 @@ import { chromium, type Browser } from 'playwright-core';
 import { config } from '../config.js';
 import {
   assertSafeUrl,
+  AsyncSemaphore,
   CrawlBlockedError,
+} from '../net/guard.js';
+import {
   DomainRateLimiter,
   looksLikeWafChallenge,
   RobotsCache,
@@ -27,46 +30,6 @@ export interface PlaywrightFetchOutcome {
   discoveredPdfUrls: string[];
   discoveredImageUrls: string[];
   discoveredMenuUrls: string[];
-}
-
-/**
- * Simple FIFO async semaphore used to strictly cap concurrent Playwright pages
- * (independent of higher static-HTTP crawl concurrency) so headless Chromium
- * cannot OOM during multi-thousand restaurant runs.
- */
-export class AsyncSemaphore {
-  private active = 0;
-  private readonly queue: Array<() => void> = [];
-
-  constructor(private readonly maxConcurrent: number) {}
-
-  public get inFlight(): number {
-    return this.active;
-  }
-
-  public async acquire(): Promise<void> {
-    if (this.active < this.maxConcurrent) {
-      this.active++;
-      return;
-    }
-    await new Promise<void>((resolve) => this.queue.push(resolve));
-    this.active++;
-  }
-
-  public release(): void {
-    this.active = Math.max(0, this.active - 1);
-    const next = this.queue.shift();
-    if (next) next();
-  }
-
-  public async use<T>(fn: () => Promise<T>): Promise<T> {
-    await this.acquire();
-    try {
-      return await fn();
-    } finally {
-      this.release();
-    }
-  }
 }
 
 let sharedBrowser: Browser | null = null;

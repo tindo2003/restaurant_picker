@@ -4,7 +4,6 @@ import { DuckDBInstance } from '@duckdb/node-api';
 import { config } from '../config.js';
 import {
   haversineMeters,
-  normalizePhone,
   normalizeText,
   tokenSimilarity,
 } from '../utils/text.js';
@@ -15,6 +14,15 @@ import {
   normalizeUrl,
 } from './hostPolicy.js';
 import type { HostSourceType, RestaurantRecord } from '../types.js';
+
+function normalizePhone(phone: string | null | undefined): string {
+  if (!phone) return '';
+  const digits = phone.replace(/\D+/g, '');
+  if (digits.length === 11 && digits.startsWith('1')) {
+    return digits.slice(1);
+  }
+  return digits;
+}
 
 export interface OverturePlace {
   id: string;

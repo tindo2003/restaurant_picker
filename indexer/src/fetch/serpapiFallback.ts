@@ -1,6 +1,6 @@
 import { config } from '../config.js';
 import type { MenuStore } from '../db/store.js';
-import type { BudgetTracker } from '../utils/budget.js';
+import type { BudgetTracker } from '../budget.js';
 import { isSantaClaraCountyZip } from '../seed/filters.js';
 import { normalizeText, sha256, tokenSimilarity } from '../utils/text.js';
 import { DomainRateLimiter, RobotsCache, safeFetchBuffer } from './robots.js';
@@ -386,7 +386,7 @@ export async function runSerpApiBackfillStage(
     return summary;
   }
 
-  const targets = store.getRestaurantsForSerpApiBackfill({
+  const targets = store.getRestaurantsForStage('serpapi_backfill', {
     limit: options.limit,
     onlyGolden: options.onlyGolden,
     force: options.force,

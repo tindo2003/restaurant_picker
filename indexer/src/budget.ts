@@ -1,4 +1,4 @@
-import { estimateBedrockCostUsd, estimateEmbedCostUsd } from '../config.js';
+import { estimateBedrockCostUsd, estimateEmbedCostUsd } from './config.js';
 
 export class BudgetCapError extends Error {
   constructor(

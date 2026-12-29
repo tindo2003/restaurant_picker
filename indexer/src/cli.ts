@@ -21,7 +21,7 @@ import {
   queryIndexHybrid,
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
-import { BudgetCapError, BudgetTracker } from './utils/budget.js';
+import { BudgetCapError, BudgetTracker } from './budget.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -127,7 +127,7 @@ program
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let processed = 0;
 
@@ -190,7 +190,7 @@ program
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let processed = 0;
 
@@ -286,7 +286,7 @@ program
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let processed = 0;
     let serpCalls = 0;
@@ -347,7 +347,7 @@ program
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let processed = 0;
 
@@ -428,7 +428,7 @@ async function runSinglePipelineBatch(params: {
   if (!shouldStop()) {
     console.log('\n=== Stage 2: Resolve ===');
     const resolveStart = Date.now();
-    const resolveBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const resolveBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     let processed = 0;
     try {
       const resolveRes = await runResolveStage(store, resolveBudget, {
@@ -460,7 +460,7 @@ async function runSinglePipelineBatch(params: {
   if (!shouldStop()) {
     console.log('\n=== Stage 3: Crawl ===');
     const crawlStart = Date.now();
-    const crawlBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const crawlBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     let processed = 0;
     try {
       const crawlRes = await runCrawlStage(store, crawlBudget, {
@@ -493,7 +493,7 @@ async function runSinglePipelineBatch(params: {
   if (useSerpApi && serpApiRemaining && serpApiRemaining.value >= 2 && !shouldStop()) {
     console.log('\n=== Stage 3B: SerpApi Tier 4 Backfill ===');
     const serpStart = Date.now();
-    const serpBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const serpBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     let processed = 0;
     let calls = 0;
     try {
@@ -532,7 +532,7 @@ async function runSinglePipelineBatch(params: {
   if (!shouldStop()) {
     console.log('\n=== Stage 4: Extract ===');
     const extractStart = Date.now();
-    const extractBudget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const extractBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     let processed = 0;
     try {
       const extractRes = await runExtractStage(store, extractBudget, {
@@ -608,7 +608,7 @@ program
       console.log('Reports:', reportPaths);
       console.log('Exports:', exportPaths);
       console.log(
-        `Total cumulative spend: $${store.getTotalSpendUsd().toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getTotalSerpApiCalls()}`,
+        `Total cumulative spend: $${store.getRunTotals().spendUsd.toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getRunTotals().serpApiCalls}`,
       );
     } catch (err) {
       if (err instanceof BudgetCapError) {
@@ -722,7 +722,7 @@ program
         batchNum++;
         const batchStart = Date.now();
         console.log(
-          `\n================ Batch ${batchNum} (size=${batchSize}, spend=$${store.getTotalSpendUsd().toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
+          `\n================ Batch ${batchNum} (size=${batchSize}, spend=$${store.getRunTotals().spendUsd.toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
         );
 
         const { workDone, crawlClones, extractClones } = await runSinglePipelineBatch({
@@ -745,7 +745,7 @@ program
         if (workDone > 0) {
           const totalRows = store.getAllRestaurants();
           const extractedRows = totalRows.filter((r) => r.crawl_status === 'extracted').length;
-          const totalSpend = store.getTotalSpendUsd();
+          const totalSpend = store.getRunTotals().spendUsd;
           const batchMin = ((Date.now() - batchStart) / 60_000).toFixed(1);
           const totalMin = ((Date.now() - runStart) / 60_000).toFixed(1);
           const costPerIndexed = extractedRows > 0 ? totalSpend / extractedRows : 0;
@@ -775,7 +775,7 @@ program
       console.log('Reports:', reportPaths);
       console.log('Exports:', exportPaths);
       console.log(
-        `Total cumulative spend: $${store.getTotalSpendUsd().toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getTotalSerpApiCalls()}`,
+        `Total cumulative spend: $${store.getRunTotals().spendUsd.toFixed(4)} / $${capUsd.toFixed(2)} | SerpApi calls: ${store.getRunTotals().serpApiCalls}`,
       );
     } catch (err) {
       if (err instanceof BudgetCapError) {
@@ -808,7 +808,7 @@ program
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
-    const budget = new BudgetTracker(capUsd, store.getTotalSpendUsd());
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let embedded = 0;
 
