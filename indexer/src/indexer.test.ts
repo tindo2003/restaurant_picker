@@ -1516,4 +1516,140 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
       store.close();
     }
   });
+
+  it('uses maps_first 1-2 call strategy, skips closed & non-food places after 1 call, and respects verifiedOnly ROI order', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const wafId = store.upsertRestaurant({
+        external_id: 'waf-1',
+        name: 'Nick The Greek',
+        address: '100 S 2nd St',
+        city: 'SAN JOSE',
+        postal_code: '95113',
+      });
+      store.updateRestaurantCrawlStatus(wafId, 'failed', 'blocked_waf: 403');
+
+      const closedId = store.upsertRestaurant({
+        external_id: 'closed-1',
+        name: 'Old Closed Diner',
+        address: '200 Main St',
+        city: 'SAN JOSE',
+        postal_code: '95113',
+      });
+      store.updateRestaurantCrawlStatus(closedId, 'no_website', 'marketplace_only');
+
+      const hardwareId = store.upsertRestaurant({
+        external_id: 'hw-1',
+        name: 'Ace Hardware',
+        address: '300 Main St',
+        city: 'SAN JOSE',
+        postal_code: '95113',
+        overture_id: 'ov-hw-1',
+      });
+      store.updateRestaurantCrawlStatus(hardwareId, 'failed', 'empty_menu: 0 dishes');
+
+      const unverifiedJunkId = store.upsertRestaurant({
+        external_id: 'junk-1',
+        name: 'Unverified Herb Shop',
+        address: '400 Main St',
+        city: 'SAN JOSE',
+        postal_code: '95113',
+      });
+      store.updateRestaurantCrawlStatus(unverifiedJunkId, 'no_website', 'no_website');
+
+      // verifiedOnly skips unverifiedJunkId and orders blocked_waf -> marketplace_only -> overture empty_menu
+      const ordered = store.getRestaurantsForStage('serpapi_backfill', {
+        verifiedOnly: true,
+      });
+      assert.deepEqual(
+        ordered.map((r) => r.id),
+        [wafId, closedId, hardwareId],
+      );
+
+      let sawGoogleEngine = false;
+      const mockFetch: FetchLike = async (input) => {
+        const url = new URL(typeof input === 'string' ? input : input.toString());
+        const engine = url.searchParams.get('engine');
+        if (engine === 'google') sawGoogleEngine = true;
+        const q = url.searchParams.get('q') ?? '';
+        if (engine === 'google_maps') {
+          if (q.includes('Nick The Greek')) {
+            return new Response(
+              JSON.stringify({
+                place_results: {
+                  title: 'Nick The Greek',
+                  address: '100 S 2nd St, San Jose, CA 95113',
+                  data_id: 'data_ntg',
+                  type: 'Greek restaurant',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (q.includes('Old Closed Diner')) {
+            return new Response(
+              JSON.stringify({
+                place_results: {
+                  title: 'Old Closed Diner',
+                  address: '200 Main St, San Jose, CA 95113',
+                  data_id: 'data_closed',
+                  type: 'Diner',
+                  open_state: 'Permanently closed',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (q.includes('Ace Hardware')) {
+            return new Response(
+              JSON.stringify({
+                place_results: {
+                  title: 'Ace Hardware',
+                  address: '300 Main St, San Jose, CA 95113',
+                  data_id: 'data_hw',
+                  type: 'Hardware store',
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+        }
+        if (engine === 'google_maps_photos' && url.searchParams.get('data_id') === 'data_ntg') {
+          return new Response(
+            JSON.stringify({
+              photos: [{ image: 'https://lh5.googleusercontent.com/p/ntg-menu-1' }],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      };
+
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runSerpApiBackfillStage(store, budget, {
+        apiKey: 'test-key',
+        maxCalls: 10,
+        verifiedOnly: true,
+        strategy: 'maps_first',
+        fetchImpl: mockFetch,
+        ocrPhotoImpl: async (_id, urls) => ({
+          photosOcrd: urls.length,
+          combinedText:
+            '--- GOOGLE MENU PHOTO 1 ---\nBeef/Lamb Gyro Pita $13.95\nFalafel Plate $16.95\nLoukoumades $7.50',
+        }),
+      });
+
+      assert.equal(sawGoogleEngine, false);
+      // 2 calls for Nick The Greek + 1 for closed + 1 for Ace Hardware = 4 total!
+      assert.equal(summary.serpApiCalls, 4);
+      assert.equal(summary.recoveredMapsPhotosOcr, 1);
+      assert.equal(summary.skippedClosed, 1);
+      assert.equal(summary.skippedNonFood, 1);
+      assert.equal(store.getRestaurantById(wafId)?.crawl_status, 'crawled');
+      assert.equal(store.getRestaurantById(closedId)?.error_reason, 'permanently_closed');
+      assert.ok(store.getRestaurantById(hardwareId)?.error_reason?.startsWith('non_restaurant_maps:'));
+    } finally {
+      store.close();
+    }
+  });
 });

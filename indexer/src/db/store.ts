@@ -297,6 +297,7 @@ export class MenuStore {
       onlyGolden?: boolean;
       onlyFailed?: boolean;
       force?: boolean;
+      verifiedOnly?: boolean;
       restaurantIds?: number[];
     } = {},
   ): RestaurantRecord[] {
@@ -407,11 +408,13 @@ export class MenuStore {
       limit?: number;
       onlyGolden?: boolean;
       force?: boolean;
+      verifiedOnly?: boolean;
       restaurantIds?: number[];
     } = {},
   ): RestaurantRecord[] {
     const clauses: string[] = [
       `COALESCE(r.error_reason, '') NOT LIKE 'permanently_closed%'`,
+      `COALESCE(r.error_reason, '') NOT LIKE 'non_restaurant_maps%'`,
     ];
     const params: Array<string | number> = [];
 
@@ -423,6 +426,15 @@ export class MenuStore {
     }
     if (options.onlyGolden) {
       clauses.push('r.is_golden = 1');
+    }
+    if (options.verifiedOnly) {
+      clauses.push(
+        `(r.is_golden = 1
+          OR r.overture_id IS NOT NULL
+          OR COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
+          OR COALESCE(r.error_reason, '') LIKE 'blocked_robots%'
+          OR COALESCE(r.error_reason, '') LIKE 'marketplace_only%')`,
+      );
     }
     if (!options.force) {
       clauses.push(`r.crawl_status IN ('no_website', 'failed')`);
@@ -448,11 +460,14 @@ export class MenuStore {
       ORDER BY
         r.is_golden DESC,
         CASE
-          WHEN r.crawl_status = 'no_website' THEN 1
-          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%' THEN 2
-          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_robots%' THEN 3
-          WHEN COALESCE(r.error_reason, '') LIKE 'empty_menu%' THEN 4
-          ELSE 5
+          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%' THEN 1
+          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_robots%' THEN 2
+          WHEN COALESCE(r.error_reason, '') LIKE 'marketplace_only%' THEN 3
+          WHEN r.crawl_status = 'no_website' AND r.overture_id IS NOT NULL THEN 4
+          WHEN COALESCE(r.error_reason, '') LIKE 'empty_menu%' AND r.overture_id IS NOT NULL THEN 5
+          WHEN r.crawl_status = 'no_website' THEN 6
+          WHEN COALESCE(r.error_reason, '') LIKE 'empty_menu%' THEN 7
+          ELSE 8
         END ASC,
         r.id ASC
       ${limitSql}

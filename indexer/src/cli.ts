@@ -273,10 +273,12 @@ program
 program
   .command('backfill-serpapi')
   .description(
-    'Stage 3B (Opt-in): Quota-capped Tier 4 SerpApi Google Place Menu backfill for golden/no_website/blocked/empty restaurants',
+    'Stage 3B (Opt-in): Quota-capped Tier 4 SerpApi Google Place Menu / Maps Menu Photos backfill for golden/blocked/marketplace/no_website/empty restaurants',
   )
   .option('--limit <n>', 'Max restaurants to inspect')
   .option('--golden-only', 'Only backfill golden edge-case restaurants')
+  .option('--verified-only', 'Only backfill golden, blocked_waf/robots, marketplace_only, or Overture-verified restaurants (skip unverified DEH junk)')
+  .option('--maps-first', 'Start directly with engine=google_maps -> google_maps_photos (1-2 calls/spot, skips closed & non-food after 1 call)')
   .option('--force', 'Re-attempt even if previously missed or already has a SerpApi snapshot')
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls for this run', String(config.maxSerpApiCalls))
   .option('--keep-media', 'Keep raw downloaded Google menu photos after OCR')
@@ -295,6 +297,8 @@ program
       const summary = await runSerpApiBackfillStage(store, budget, {
         limit: parseIntOpt(opts.limit),
         onlyGolden: Boolean(opts.goldenOnly),
+        verifiedOnly: Boolean(opts.verifiedOnly),
+        strategy: opts.mapsFirst ? 'maps_first' : 'google_first',
         force: Boolean(opts.force),
         maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
         keepMedia: opts.keepMedia ? true : undefined,

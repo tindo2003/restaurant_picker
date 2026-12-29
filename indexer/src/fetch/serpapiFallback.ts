@@ -15,6 +15,8 @@ export interface SerpApiBackfillSummary {
   recoveredStructured: number;
   recoveredPhotoOcr: number;
   recoveredMapsPhotosOcr: number;
+  skippedClosed: number;
+  skippedNonFood: number;
   missed: number;
   rateLimited: number;
   errors: number;
@@ -44,20 +46,21 @@ interface SerpApiGoogleSearchPayload {
   };
 }
 
+interface SerpApiGoogleMapsCandidate {
+  title?: unknown;
+  address?: unknown;
+  data_id?: unknown;
+  website?: unknown;
+  type?: unknown;
+  types?: unknown;
+  open_state?: unknown;
+  business_status?: unknown;
+}
+
 interface SerpApiGoogleMapsPayload {
   error?: unknown;
-  place_results?: {
-    title?: unknown;
-    address?: unknown;
-    data_id?: unknown;
-    website?: unknown;
-  };
-  local_results?: Array<{
-    title?: unknown;
-    address?: unknown;
-    data_id?: unknown;
-    website?: unknown;
-  }>;
+  place_results?: SerpApiGoogleMapsCandidate;
+  local_results?: SerpApiGoogleMapsCandidate[];
 }
 
 interface SerpApiGoogleMapsPhotosPayload {
@@ -304,14 +307,47 @@ async function fetchJson<T>(
   }
 }
 
+export interface MatchedMapsPlace {
+  dataId: string;
+  title: string | null;
+  address: string | null;
+  website: string | null;
+  primaryType: string | null;
+  types: string[];
+  permanentlyClosed: boolean;
+  nonFood: boolean;
+}
+
+const FOOD_TYPE_ALLOW_RE =
+  /\b(restaurant|cafe|coffee|bakery|bar|pub|grill|bistro|diner|taqueria|pizzeria|pizza|sushi|ramen|noodle|pho|bbq|barbecue|steakhouse|seafood|taco|burger|sandwich|deli|donut|doughnut|ice cream|gelato|dessert|boba|bubble tea|tea house|juice|smoothie|fast food|food court|food truck|caterer|buffet|izakaya|dim sum|dumpling|curry|kitchen|eatery|brewery|taproom|winery|patisserie|creperie|poke|wing|chicken|hot pot|shabu)\b/i;
+
+const NON_FOOD_TYPE_BLOCK_RE =
+  /\b(hardware store|department store|grocery store|supermarket|convenience store|movie theater|cinema|school|college|university|hospital|medical|clinic|pharmacy|drug store|gas station|fuel|gym|fitness|hotel|motel|lodging|liquor store|wine store|herbal|herb shop|church|temple|golf|stadium|bowling|car wash|auto|bank|office|apartment|community center|assisted living|nursing home|airport lounge)\b/i;
+
+function isPermanentlyClosedMapsPlace(c: SerpApiGoogleMapsCandidate): boolean {
+  const openState = asTrimmedString(c.open_state) ?? '';
+  const bizStatus = asTrimmedString(c.business_status) ?? '';
+  return (
+    /permanently closed/i.test(openState) ||
+    /CLOSED_PERMANENTLY/i.test(bizStatus)
+  );
+}
+
+function isNonFoodMapsPlace(primaryType: string | null, types: string[]): boolean {
+  const combined = [primaryType ?? '', ...types].join(' ').trim();
+  if (!combined) return false;
+  if (FOOD_TYPE_ALLOW_RE.test(combined)) return false;
+  return NON_FOOD_TYPE_BLOCK_RE.test(combined);
+}
+
 /**
- * Extracts a matching Google Maps data_id from a google_maps search payload.
+ * Extracts a matching Google Maps place (including data_id, closed status, and non-food classification).
  */
-export function extractMatchingMapsDataId(
+export function extractMatchingMapsPlace(
   restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
   payload: SerpApiGoogleMapsPayload,
-): string | null {
-  const candidates: Array<{ title?: unknown; address?: unknown; data_id?: unknown }> = [];
+): MatchedMapsPlace | null {
+  const candidates: SerpApiGoogleMapsCandidate[] = [];
   if (payload.place_results) candidates.push(payload.place_results);
   if (Array.isArray(payload.local_results)) candidates.push(...payload.local_results);
 
@@ -320,18 +356,45 @@ export function extractMatchingMapsDataId(
     if (!dataId) continue;
     const title = asTrimmedString(c.title);
     const address = asTrimmedString(c.address);
-    if (isMatchingKnowledgeGraph(restaurant, title, address)) {
-      return dataId;
-    }
+    if (!isMatchingKnowledgeGraph(restaurant, title, address)) continue;
+    const primaryType = asTrimmedString(c.type);
+    const types = Array.isArray(c.types)
+      ? c.types.map((t) => asTrimmedString(t)).filter((t): t is string => t !== null)
+      : [];
+    return {
+      dataId,
+      title,
+      address,
+      website: asHttpUrl(c.website),
+      primaryType,
+      types,
+      permanentlyClosed: isPermanentlyClosedMapsPlace(c),
+      nonFood: isNonFoodMapsPlace(primaryType, types),
+    };
   }
   return null;
 }
 
 /**
+ * Extracts a matching Google Maps data_id from a google_maps search payload.
+ */
+export function extractMatchingMapsDataId(
+  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
+  payload: SerpApiGoogleMapsPayload,
+): string | null {
+  const place = extractMatchingMapsPlace(restaurant, payload);
+  if (!place || place.permanentlyClosed || place.nonFood) return null;
+  return place.dataId;
+}
+
+/**
  * Opt-in, quota-capped Tier 4A + 4B SerpApi backfill for restaurants that had no crawlable
  * website, WAF blocks, robots blocks, or empty extractions:
- *  - Tier 4A: Google Search (`place_menu_token`) -> Google Place Menu (structured items or menu.images OCR)
- *  - Tier 4B: Google Maps (`data_id`) -> Google Maps Photos (`category_id=CgIYIQ` Menu tab) -> Bedrock Vision OCR
+ *  - `google_first` (default): Tier 4A Google Search (`place_menu_token`) -> Google Place Menu,
+ *    then Tier 4B Google Maps (`data_id`) -> Google Maps Photos (`category_id=CgIYIQ`) -> Vision OCR.
+ *  - `maps_first` (recommended at county scale): starts directly with Google Maps (1 call) to
+ *    skip permanently closed / non-food places after 1 call, then fetches Google Maps Menu Photos
+ *    (Call #2) -> Bedrock Vision OCR (max 2 SerpApi calls/restaurant).
  *
  * Saves recovered menus into `menu_snapshots` and queues the restaurant for `extract`
  * so FTS5 and dish schema stay completely unified.
@@ -345,6 +408,8 @@ export async function runSerpApiBackfillStage(
     limit?: number;
     onlyGolden?: boolean;
     force?: boolean;
+    verifiedOnly?: boolean;
+    strategy?: 'google_first' | 'maps_first';
     keepMedia?: boolean;
     enableMapsPhotosFallback?: boolean;
     restaurantIds?: number[];
@@ -363,12 +428,15 @@ export async function runSerpApiBackfillStage(
   const fetchImpl = options.fetchImpl ?? fetch;
   const keepMedia = options.keepMedia ?? config.keepMediaCache;
   const enableMapsPhotos = options.enableMapsPhotosFallback ?? true;
+  const strategy = options.strategy ?? 'google_first';
 
   const summary: SerpApiBackfillSummary = {
     processed: 0,
     recoveredStructured: 0,
     recoveredPhotoOcr: 0,
     recoveredMapsPhotosOcr: 0,
+    skippedClosed: 0,
+    skippedNonFood: 0,
     missed: 0,
     rateLimited: 0,
     errors: 0,
@@ -390,6 +458,7 @@ export async function runSerpApiBackfillStage(
     limit: options.limit,
     onlyGolden: options.onlyGolden,
     force: options.force,
+    verifiedOnly: options.verifiedOnly,
     restaurantIds: options.restaurantIds,
   });
 
@@ -452,7 +521,7 @@ export async function runSerpApiBackfillStage(
     query: string,
     knownDataId: string | null,
     fallbackMapsUrl: string,
-  ): Promise<'recovered' | 'rate_limited' | 'missed'> => {
+  ): Promise<'recovered' | 'rate_limited' | 'closed' | 'non_food' | 'missed'> => {
     if (!enableMapsPhotos) return 'missed';
 
     let dataId = knownDataId;
@@ -487,8 +556,29 @@ export async function runSerpApiBackfillStage(
         summary.rateLimited++;
         return 'rate_limited';
       }
-      dataId = extractMatchingMapsDataId(r, mapsRes.data);
-      if (!dataId) return 'missed';
+      const place = extractMatchingMapsPlace(r, mapsRes.data);
+      if (!place) return 'missed';
+      if (place.permanentlyClosed) {
+        summary.skippedClosed++;
+        store.updateRestaurantCrawlStatus(r.id, 'failed', 'permanently_closed');
+        options.onProgress?.(
+          `[serpapi:skip-closed] ${r.name} -> permanently closed on Google Maps (saved Call #2)`,
+        );
+        return 'closed';
+      }
+      if (place.nonFood) {
+        summary.skippedNonFood++;
+        store.updateRestaurantCrawlStatus(
+          r.id,
+          'failed',
+          `non_restaurant_maps: ${place.primaryType ?? place.types[0] ?? 'non_food'}`,
+        );
+        options.onProgress?.(
+          `[serpapi:skip-nonfood] ${r.name} -> ${place.primaryType ?? place.types[0]} (saved Call #2)`,
+        );
+        return 'non_food';
+      }
+      dataId = place.dataId;
     }
 
     if (summary.serpApiCalls + 1 > maxCalls) {
@@ -570,6 +660,30 @@ export async function runSerpApiBackfillStage(
         .filter(Boolean)
         .join(' ');
       const fallbackMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
+
+      if (strategy === 'maps_first') {
+        const mapsOutcome = await tryTier4BMapsMenuPhotos(
+          r,
+          query,
+          null,
+          fallbackMapsUrl,
+        );
+        if (mapsOutcome === 'recovered' || mapsOutcome === 'closed' || mapsOutcome === 'non_food') {
+          continue;
+        }
+        if (mapsOutcome === 'rate_limited') {
+          options.onProgress?.(`[serpapi:rate-limited] Stopping SerpApi backfill (maps_first).`);
+          break;
+        }
+        summary.missed++;
+        store.updateRestaurantCrawlStatus(
+          r.id,
+          r.crawl_status === 'no_website' ? 'no_website' : 'failed',
+          'serpapi_miss: no_maps_menu_photos',
+        );
+        options.onProgress?.(`[serpapi:miss] ${r.name} (no_maps_menu_photos)`);
+        continue;
+      }
 
       const searchUrl = `https://serpapi.com/search.json?${new URLSearchParams({
         engine: 'google',
@@ -698,7 +812,7 @@ export async function runSerpApiBackfillStage(
         kgMatches ? kgDataId : null,
         fallbackMapsUrl,
       );
-      if (tier4b === 'recovered') {
+      if (tier4b === 'recovered' || tier4b === 'closed' || tier4b === 'non_food') {
         continue;
       }
       if (tier4b === 'rate_limited') {
