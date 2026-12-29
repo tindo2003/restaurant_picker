@@ -352,27 +352,27 @@ export class LocalMenuIndex {
         return;
       }
 
+      // Derive coverage bounding box dynamically from actual indexed restaurants (with ~7 mi edge pad)
+      // so expanding the DB to San Mateo, SF, or Alameda works automatically with zero code changes.
+      const latPad = 0.1;
+      const lngPad = 0.12;
+      const bounds: LocalIndexBounds | null =
+        restStats.min_lat !== null &&
+        restStats.max_lat !== null &&
+        restStats.min_lng !== null &&
+        restStats.max_lng !== null
+          ? {
+              minLat: Number((restStats.min_lat - latPad).toFixed(5)),
+              maxLat: Number((restStats.max_lat + latPad).toFixed(5)),
+              minLng: Number((restStats.min_lng - lngPad).toFixed(5)),
+              maxLng: Number((restStats.max_lng + lngPad).toFixed(5)),
+            }
+          : null;
+
       this.db = db;
       this.statusCache = {
         enabled: true,
-        bounds: {
-          minLat: Math.min(
-            SANTA_CLARA_COUNTY_BOUNDS.minLat,
-            restStats.min_lat ?? SANTA_CLARA_COUNTY_BOUNDS.minLat,
-          ),
-          maxLat: Math.max(
-            SANTA_CLARA_COUNTY_BOUNDS.maxLat,
-            restStats.max_lat ?? SANTA_CLARA_COUNTY_BOUNDS.maxLat,
-          ),
-          minLng: Math.min(
-            SANTA_CLARA_COUNTY_BOUNDS.minLng,
-            restStats.min_lng ?? SANTA_CLARA_COUNTY_BOUNDS.minLng,
-          ),
-          maxLng: Math.max(
-            SANTA_CLARA_COUNTY_BOUNDS.maxLng,
-            restStats.max_lng ?? SANTA_CLARA_COUNTY_BOUNDS.maxLng,
-          ),
-        },
+        bounds,
         restaurantCount,
         dishCount,
         embeddedDishCount,
@@ -399,7 +399,7 @@ export class LocalMenuIndex {
   }
 
   /**
-   * Checks whether (lat, lng) lies within Santa Clara County coverage bounds
+   * Checks whether (lat, lng) lies within the DB's dynamic coverage bounds
    * AND has at least `minCoverageRestaurants` indexed restaurants nearby.
    */
   public isInIndexedCoverage(
@@ -407,13 +407,14 @@ export class LocalMenuIndex {
     lng: number,
     radiusMiles = 5,
   ): boolean {
-    if (!this.db || !this.statusCache.enabled) return false;
+    const bounds = this.statusCache.bounds;
+    if (!this.db || !this.statusCache.enabled || !bounds) return false;
 
     if (
-      lat < SANTA_CLARA_COUNTY_BOUNDS.minLat ||
-      lat > SANTA_CLARA_COUNTY_BOUNDS.maxLat ||
-      lng < SANTA_CLARA_COUNTY_BOUNDS.minLng ||
-      lng > SANTA_CLARA_COUNTY_BOUNDS.maxLng
+      lat < bounds.minLat ||
+      lat > bounds.maxLat ||
+      lng < bounds.minLng ||
+      lng > bounds.maxLng
     ) {
       return false;
     }

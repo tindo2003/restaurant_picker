@@ -22,6 +22,7 @@ import {
 } from './services/places.js';
 import {
   hydrateLocalRestaurants,
+  UNMATCHED_PLACE_LINK_SENTINEL,
   type HydratorFetchFn,
 } from './services/placesHydrator.js';
 import { runDishSearchStream } from './services/searchEngine.js';
@@ -833,6 +834,100 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
         expect(doneEv.stats.searchSource).toBe('local_index');
         expect(doneEv.stats.confirmedCount).toBe(3);
       }
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('expands coverage dynamically to new Bay Area counties from DB bounds and caches unmatched Places misses', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    // Add 3 San Francisco restaurants directly to the fixture DB to verify dynamic bounds
+    const db = new DatabaseSync(fixture.dbPath);
+    for (let i = 1; i <= 3; i++) {
+      const r = db
+        .prepare(
+          `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, website_url, source_type)
+           VALUES (?, ?, 'SAN FRANCISCO', '94103', ?, ?, 'https://sf.example.com/menu', 'official_site') RETURNING id`,
+        )
+        .get(`SF Spot ${i}`, `${100 + i} Mission St`, 37.775 + i * 0.001, -122.419) as {
+        id: number;
+      };
+      const d = db
+        .prepare(
+          `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+           VALUES (?, 'Spicy Dan Dan Noodles', 'Dan Dan Noodles', 'Numbing chili sesame noodles', '$16.00', 1600, 0, '["spicy"]', '[]', 'https://sf.example.com/menu') RETURNING id`,
+        )
+        .get(r.id) as { id: number };
+      db.prepare(
+        `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+         VALUES (?, 'Spicy Dan Dan Noodles', 'Dan Dan Noodles', '', 'Numbing chili sesame noodles', 'spicy', '')`,
+      ).run(d.id);
+    }
+    db.close();
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+    });
+
+    try {
+      // SF is now automatically in coverage without changing hardcoded bounds,
+      // while unindexed Oakland still returns false because nearby count < 3
+      expect(index.isInIndexedCoverage(37.7749, -122.4194, 5)).toBe(true);
+      expect(index.isInIndexedCoverage(37.8044, -122.2712, 5)).toBe(false);
+
+      // Negative reconciliation cache: genuine HTTP 200 empty Places miss caches sentinel for 24h
+      const localRes = await index.searchLocalIndex({
+        query: 'Dan Dan Noodles',
+        lat: 37.7749,
+        lng: -122.4194,
+        radiusMiles: 5,
+        cache,
+        skipLlm: true,
+      });
+      const target = [localRes.restaurants[0]];
+
+      let calls = 0;
+      const transientErrorFetch: HydratorFetchFn = async () => {
+        calls++;
+        return new Response('Service Unavailable', { status: 503 });
+      };
+      // Transient 503 must NOT store a negative sentinel
+      const errRes = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: transientErrorFetch,
+      });
+      expect(errRes.placesApiCalls).toBe(1);
+      expect(await cache.getPlaceLink(target[0].restaurantId)).toBeNull();
+
+      // Genuine 200 with no matching places caches UNMATCHED_PLACE_LINK_SENTINEL
+      const emptyFetch: HydratorFetchFn = async () => {
+        calls++;
+        return new Response(JSON.stringify({ places: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const miss1 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+      });
+      expect(miss1.placesApiCalls).toBe(1);
+      expect((await cache.getPlaceLink(target[0].restaurantId))?.googlePlaceId).toBe(
+        UNMATCHED_PLACE_LINK_SENTINEL,
+      );
+
+      // Repeat hydration hits the 24h negative cache -> 0 Places API calls!
+      const miss2 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+      });
+      expect(miss2.placesApiCalls).toBe(0);
+      expect(miss2.cacheHits).toBe(1);
+      expect(calls).toBe(2);
     } finally {
       index.close();
       fixture.cleanup();

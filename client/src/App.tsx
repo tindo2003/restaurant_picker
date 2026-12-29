@@ -203,6 +203,13 @@ export function App() {
         if (filters.sortBy === 'rating') {
           return (b.rating ?? 0) - (a.rating ?? 0) || a.distanceMiles - b.distanceMiles;
         }
+        // Preserve Tier 0 semantic/RRF ranking from the local menu index
+        if (state.searchSource === 'local_index') {
+          if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
+            return a.evidence.modifierMatch ? -1 : 1;
+          }
+          return 0;
+        }
         const tierRank = {
           confirmed_menu: 0,
           mentioned: 1,
@@ -261,6 +268,7 @@ export function App() {
       state.activeDishChipId,
       state.groundedChips,
       state.restaurants,
+      state.searchSource,
     ]);
 
   const effectiveRadius = state.hasSearched

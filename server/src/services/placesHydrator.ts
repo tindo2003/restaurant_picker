@@ -205,12 +205,19 @@ function buildTimedSignal(
   };
 }
 
+export const UNMATCHED_PLACE_LINK_SENTINEL = '__UNMATCHED__';
+
+interface ReconcilePlaceOutcome {
+  place: CachedPlace | null;
+  transientError: boolean;
+}
+
 async function reconcileRestaurantToPlace(
   r: LocalMatchedRestaurant,
   apiKey: string,
   fetchImpl: HydratorFetchFn,
   externalSignal?: AbortSignal,
-): Promise<CachedPlace | null> {
+): Promise<ReconcilePlaceOutcome> {
   const { signal, cleanup } = buildTimedSignal(
     config.placesTimeoutMs,
     externalSignal,
@@ -239,7 +246,9 @@ async function reconcileRestaurantToPlace(
         }),
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      return { place: null, transientError: true };
+    }
     const data = (await res.json()) as { places?: LightGooglePlace[] };
     const candidates = data.places ?? [];
     const targetPhone = normalizePhoneDigits(r.phone);
@@ -270,9 +279,12 @@ async function reconcileRestaurantToPlace(
       }
     }
 
-    return best ? lightPlaceToCached(best) : null;
+    return {
+      place: best ? lightPlaceToCached(best) : null,
+      transientError: false,
+    };
   } catch {
-    return null;
+    return { place: null, transientError: true };
   } finally {
     cleanup();
   }
@@ -423,7 +435,16 @@ export async function hydrateLocalRestaurants(
 
       try {
         const link = await cache.getPlaceLink(local.restaurantId);
-        if (link) {
+        const isNegativeMissSentinel =
+          link?.googlePlaceId === UNMATCHED_PLACE_LINK_SENTINEL;
+        const isFreshNegativeMiss =
+          isNegativeMissSentinel &&
+          !options.refresh &&
+          Date.now() - link!.matchedAt < config.negativeCacheTtlMs;
+
+        if (isFreshNegativeMiss) {
+          cacheHits++;
+        } else if (link && !isNegativeMissSentinel) {
           if (!options.refresh) {
             cachedPlace = await cache.getPlace(
               link.googlePlaceId,
@@ -446,15 +467,22 @@ export async function hydrateLocalRestaurants(
           }
         } else if (canCallPlaces && !options.signal?.aborted) {
           placesApiCalls++;
-          cachedPlace = await reconcileRestaurantToPlace(
+          const outcome = await reconcileRestaurantToPlace(
             local,
             apiKey,
             fetchImpl,
             options.signal,
           );
-          if (cachedPlace) {
+          if (outcome.place) {
+            cachedPlace = outcome.place;
             await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
             await cache.upsertPlace(cachedPlace);
+          } else if (!outcome.transientError && !options.signal?.aborted) {
+            // Cache genuine no-match for 24h (`negativeCacheTtlMs`) to avoid repeat wasted Places searches
+            await cache.setPlaceLink(
+              local.restaurantId,
+              UNMATCHED_PLACE_LINK_SENTINEL,
+            );
           }
         }
       } catch {
