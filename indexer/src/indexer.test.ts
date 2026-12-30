@@ -20,10 +20,20 @@ import {
 } from './discover/hostPolicy.js';
 import { extractPdfLinks, selectMenuSubLinks } from './discover/menuLinks.js';
 import {
+  OVERTURE_REGION_PRESETS,
+  parseBboxString,
+} from './config.js';
+import {
+  filterAndDedupeOverturePlaces,
+  runOvertureSeedStage,
+} from './seed/overtureSeed.js';
+import {
   buildOvertureSpatialIndex,
   isNonFoodOvertureCategory,
+  isOvertureFoodCategory,
   matchRestaurantToOverture,
   type OverturePlace,
+  type OvertureSeedPlace,
 } from './discover/overture.js';
 import { AsyncSemaphore, isPrivateIp } from './net/guard.js';
 import { looksLikeWafChallenge } from './fetch/robots.js';
@@ -1653,3 +1663,301 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
     }
   });
 });
+
+describe('Phase 2a — Universal Overture Maps Places Seed & Region Presets', () => {
+  it('validates Bay Area region presets and parses custom --bbox strings', () => {
+    for (const key of ['sf', 'san_mateo', 'alameda', 'contra_costa', 'scc', 'bay_area_core5'] as const) {
+      const box = OVERTURE_REGION_PRESETS[key];
+      assert.ok(box.minLon < box.maxLon, `${key} minLon < maxLon`);
+      assert.ok(box.minLat < box.maxLat, `${key} minLat < maxLat`);
+    }
+    const parsed = parseBboxString('-122.52,37.708,-122.355,37.815');
+    assert.deepEqual(parsed, {
+      minLon: -122.52,
+      minLat: 37.708,
+      maxLon: -122.355,
+      maxLat: 37.815,
+    });
+    assert.throws(() => parseBboxString('-122.3,37.7,-122.5,37.8'));
+    assert.throws(() => parseBboxString('bad,bbox'));
+  });
+
+  it('filters Overture places by status/confidence/food category/chains, preserves SF locals, carries crawlable websites, and dedupes 75m keeping richer record', async () => {
+    assert.equal(isOvertureFoodCategory('restaurant', 'vietnamese_restaurant', ['food_and_drink', 'restaurant']), true);
+    assert.equal(isOvertureFoodCategory('casual_eatery', 'bakery', ['food_and_drink', 'bakery']), true);
+    assert.equal(isOvertureFoodCategory('bar', 'cocktail_bar', ['food_and_drink', 'bar']), true);
+    assert.equal(isOvertureFoodCategory('lounge', 'airport_lounge', ['food_and_drink', 'lounge']), false);
+    assert.equal(isOvertureFoodCategory('distillery', 'distillery', ['food_and_drink', 'distillery']), false);
+    assert.equal(isOvertureFoodCategory('grocery_store', 'grocery_store', ['shopping', 'grocery_store']), false);
+
+    // Legacy directory/reservation junk domains caught in SF dry-run must be rejected
+    assert.equal(isRejectedDomain('https://sanfrancisco.menupages.com/restaurants/demo'), true);
+    assert.equal(isRejectedDomain('http://www.citysearch.com/profile/889381/yamo.html'), true);
+    assert.equal(isRejectedDomain('https://www.opentable.com/r/son-and-garden'), true);
+
+    // SF neighborhood/saint names must NOT be falsely filtered by SCC-specific rules
+    assert.equal(isNonRestaurantName('St Francis Fountain', 'SAN FRANCISCO'), false);
+    assert.equal(isNonRestaurantName('Marina Submarine', 'SAN FRANCISCO'), false);
+    assert.equal(isNonRestaurantName('ST-WILBUR HALL', 'STANFORD'), true);
+    assert.equal(isNonRestaurantName('Tartine Restaurant Group, Llc', 'SAN FRANCISCO'), true);
+
+    const samplePlaces: OvertureSeedPlace[] = [
+      // 1. Valid SF spot with official site + DoorDash fallback
+      {
+        id: 'ov-tartine',
+        name: 'Tartine Bakery',
+        normalized_name: normalizeText('Tartine Bakery'),
+        lat: 37.7614,
+        lng: -122.4241,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '600 Guerrero St',
+        city: 'San Francisco',
+        postal_code: '94110-1501',
+        region: 'CA',
+        websites: ['https://www.doordash.com/store/tartine', 'https://tartinebakery.com/'],
+        socials: ['https://www.instagram.com/tartinebakery'],
+        phones: ['4154872600'],
+      },
+      // 2. Duplicate within 75m (missing ZIP, lower confidence, no website) -> must collapse into Tartine Bakery
+      {
+        id: 'ov-tartine-dup',
+        name: 'Tartine Bakery SF',
+        normalized_name: normalizeText('Tartine Bakery SF'),
+        lat: 37.76145,
+        lng: -122.42415,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.82,
+        address: '600 Guerrero St',
+        city: 'SF',
+        postal_code: '',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+      // 2b. Legal-entity LLC duplicate sharing same official URL at same storefront -> must collapse into DBA Tartine Bakery
+      {
+        id: 'ov-tartine-llc',
+        name: '600 Guerrero Holdings Llc',
+        normalized_name: normalizeText('600 Guerrero Holdings Llc'),
+        lat: 37.76142,
+        lng: -122.42412,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '600 Guerrero St',
+        city: 'San Francisco',
+        postal_code: '94110',
+        region: 'CA',
+        websites: ['https://tartinebakery.com/'],
+        socials: [],
+        phones: [],
+      },
+      // 3. Valid SF spot whose `websites[]` only has Instagram -> website_url MUST remain null (resolve pending), Instagram saved in fallback_url
+      {
+        id: 'ov-swan',
+        name: 'Swan Oyster Depot',
+        normalized_name: normalizeText('Swan Oyster Depot'),
+        lat: 37.7897,
+        lng: -122.4206,
+        category: 'seafood_restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'seafood_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant', 'seafood_restaurant'],
+        operating_status: 'open',
+        confidence: 0.98,
+        address: '1517 Polk St',
+        city: 'San Francisco',
+        postal_code: '94109',
+        region: 'CA',
+        websites: ['https://www.instagram.com/swanoysterdepotsf/'],
+        socials: [],
+        phones: ['4156731101'],
+      },
+      // 4. Valid SF local with "St " and "Marina" names -> must NOT be dropped
+      {
+        id: 'ov-st-francis',
+        name: 'St Francis Fountain',
+        normalized_name: normalizeText('St Francis Fountain'),
+        lat: 37.7525,
+        lng: -122.4095,
+        category: 'diner',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'diner',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'diner'],
+        operating_status: 'open',
+        confidence: 0.95,
+        address: '2801 24th St',
+        city: 'San Francisco',
+        postal_code: '94110',
+        region: 'CA',
+        websites: ['https://order.toasttab.com/online/st-francis-fountain'],
+        socials: [],
+        phones: [],
+      },
+      // 5. Filtered out: national chain
+      {
+        id: 'ov-starbucks',
+        name: 'Starbucks',
+        normalized_name: normalizeText('Starbucks'),
+        lat: 37.78,
+        lng: -122.41,
+        category: 'coffee_shop',
+        basic_category: 'coffee_shop',
+        taxonomy_primary: 'coffee_shop',
+        taxonomy_hierarchy: ['food_and_drink', 'coffee_shop'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '100 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: ['https://starbucks.com'],
+        socials: [],
+        phones: [],
+      },
+      // 6. Filtered out: low confidence (< 0.75)
+      {
+        id: 'ov-low-conf',
+        name: 'Ghost Noodle Shop',
+        normalized_name: normalizeText('Ghost Noodle Shop'),
+        lat: 37.781,
+        lng: -122.412,
+        category: 'restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'chinese_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant'],
+        operating_status: 'open',
+        confidence: 0.62,
+        address: '200 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+      // 7. Filtered out: operating_status != 'open'
+      {
+        id: 'ov-closed',
+        name: 'Closed Bistro',
+        normalized_name: normalizeText('Closed Bistro'),
+        lat: 37.782,
+        lng: -122.413,
+        category: 'restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'french_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant'],
+        operating_status: 'permanently_closed',
+        confidence: 0.95,
+        address: '300 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: ['https://closedbistro.example.com'],
+        socials: [],
+        phones: [],
+      },
+      // 8. Filtered out: non-food category
+      {
+        id: 'ov-grocery',
+        name: 'Corner Fresh Market',
+        normalized_name: normalizeText('Corner Fresh Market'),
+        lat: 37.783,
+        lng: -122.414,
+        category: 'grocery_store',
+        basic_category: 'grocery_store',
+        taxonomy_primary: 'grocery_store',
+        taxonomy_hierarchy: ['shopping', 'grocery_store'],
+        operating_status: 'open',
+        confidence: 0.96,
+        address: '400 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+    ];
+
+    const filtered = filterAndDedupeOverturePlaces(samplePlaces, { minConfidence: 0.75 });
+    assert.equal(filtered.accepted.length, 3);
+    assert.equal(filtered.dedupedCount, 2);
+    assert.equal(filtered.nationalChainsExcluded, 1);
+    assert.equal(filtered.filteredNonOpenOrLowConf, 2);
+    assert.equal(filtered.filteredNonFoodCategory, 1);
+    assert.equal(filtered.withCrawlableWebsiteCount, 2);
+    assert.equal(filtered.withMarketplaceFallbackOnlyCount, 1);
+
+    const tartine = filtered.accepted.find((r) => r.overture_id === 'ov-tartine')!;
+    assert.equal(tartine.website_url, 'https://tartinebakery.com/');
+    assert.equal(tartine.website_source, 'overture');
+    assert.equal(tartine.source_type, 'official_site');
+    assert.equal(tartine.fallback_url, 'https://www.doordash.com/store/tartine');
+    assert.equal(tartine.postal_code, '94110');
+
+    const swan = filtered.accepted.find((r) => r.overture_id === 'ov-swan')!;
+    assert.equal(swan.website_url, null);
+    assert.equal(swan.website_source, null);
+    assert.equal(swan.fallback_url, 'https://www.instagram.com/swanoysterdepotsf/');
+
+    // Verify runOvertureSeedStage marks pre-populated official sites as resolved/done (skipping Stage 2 nova_grounding)
+    // while leaving social-only spots pending for Stage 2 resolve, and merges SF golden benchmark spots without duplication.
+    const store = new MenuStore(':memory:');
+    try {
+      const summary = await runOvertureSeedStage(store, {
+        region: 'sf',
+        includeGolden: false,
+        loadPlacesFn: async () => samplePlaces,
+      });
+      assert.equal(summary.seeded, 3);
+      assert.equal(summary.goldenUpserted, 0);
+      assert.equal(summary.withCrawlableWebsite, 2);
+      assert.equal(summary.withMarketplaceFallbackOnly, 1);
+
+      const pendingResolve = store.getRestaurantsForStage('resolve');
+      assert.deepEqual(
+        pendingResolve.map((r) => r.name),
+        ['Swan Oyster Depot'],
+      );
+
+      const pendingCrawl = store.getRestaurantsForStage('crawl');
+      assert.deepEqual(
+        pendingCrawl.map((r) => r.name).sort(),
+        ['St Francis Fountain', 'Tartine Bakery'],
+      );
+
+      // Now run with includeGolden: true -> Tartine Bakery & Swan Oyster Depot merge in-place (is_golden = 1)
+      const goldenSummary = await runOvertureSeedStage(store, {
+        region: 'sf',
+        includeGolden: true,
+        loadPlacesFn: async () => samplePlaces,
+      });
+      assert.equal(goldenSummary.goldenUpserted, 18);
+      const allGolden = store.getAllRestaurants().filter((r) => r.is_golden === 1);
+      assert.equal(allGolden.length, 18);
+      const goldenTartines = store
+        .getAllRestaurants()
+        .filter((r) => r.name === 'Tartine Bakery');
+      assert.equal(goldenTartines.length, 1);
+      assert.equal(goldenTartines[0].is_golden, 1);
+      assert.equal(goldenTartines[0].website_url, 'https://tartinebakery.com/');
+    } finally {
+      store.close();
+    }
+  });
+});
+

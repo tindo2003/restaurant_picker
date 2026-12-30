@@ -20,6 +20,7 @@ interface LightGooglePlace {
   rating?: number;
   userRatingCount?: number;
   priceLevel?: string;
+  businessStatus?: string;
   websiteUri?: string;
   googleMapsUri?: string;
   primaryTypeDisplayName?: { text?: string };
@@ -43,6 +44,7 @@ const RECONCILE_SEARCH_FIELD_MASK = [
   'places.rating',
   'places.userRatingCount',
   'places.priceLevel',
+  'places.businessStatus',
   'places.websiteUri',
   'places.googleMapsUri',
   'places.primaryTypeDisplayName',
@@ -59,6 +61,7 @@ const PLACE_DETAILS_FIELD_MASK = [
   'rating',
   'userRatingCount',
   'priceLevel',
+  'businessStatus',
   'websiteUri',
   'googleMapsUri',
   'primaryTypeDisplayName',
@@ -86,6 +89,8 @@ export interface HydrateLocalOptions {
 export interface HydrateLocalResult {
   restaurants: VerifiedRestaurant[];
   placeIdRemap: Map<string, string>; // `local:<id>` -> resolved placeId
+  excludedLocalPlaceIds: Set<string>; // `local:<id>` filtered out (e.g. CLOSED_PERMANENTLY)
+  closedFilteredCount: number;
   placesApiCalls: number;
   cacheHits: number;
 }
@@ -180,6 +185,7 @@ function lightPlaceToCached(item: LightGooglePlace): CachedPlace | null {
       item.googleMapsUri ??
       `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(item.id)}`,
     cuisineLabel: item.primaryTypeDisplayName?.text ?? 'Restaurant',
+    businessStatus: item.businessStatus ?? null,
     reviews: [],
     updatedAt: Date.now(),
   };
@@ -206,6 +212,32 @@ function buildTimedSignal(
 }
 
 export const UNMATCHED_PLACE_LINK_SENTINEL = '__UNMATCHED__';
+export const CLOSED_PERMANENTLY_LINK_PREFIX = '__CLOSED_PERMANENTLY__';
+
+export function isClosedPermanentlyLink(googlePlaceId: string): boolean {
+  return (
+    googlePlaceId === CLOSED_PERMANENTLY_LINK_PREFIX ||
+    googlePlaceId.startsWith(`${CLOSED_PERMANENTLY_LINK_PREFIX}:`)
+  );
+}
+
+function encodeClosedPermanentlyLink(placeId?: string | null): string {
+  return placeId
+    ? `${CLOSED_PERMANENTLY_LINK_PREFIX}:${placeId}`
+    : CLOSED_PERMANENTLY_LINK_PREFIX;
+}
+
+function extractPlaceIdFromClosedLink(googlePlaceId: string): string | null {
+  if (!googlePlaceId.startsWith(`${CLOSED_PERMANENTLY_LINK_PREFIX}:`)) {
+    return null;
+  }
+  const id = googlePlaceId.slice(CLOSED_PERMANENTLY_LINK_PREFIX.length + 1).trim();
+  return id.length > 0 ? id : null;
+}
+
+function isPermanentlyClosedPlace(place: CachedPlace | null): boolean {
+  return place?.businessStatus === 'CLOSED_PERMANENTLY';
+}
 
 interface ReconcilePlaceOutcome {
   place: CachedPlace | null;
@@ -400,8 +432,9 @@ function toVerifiedFromLocal(
 
 /**
  * Hydrates top Tier 0 winning local restaurants with lightweight live Google Places
- * metadata (`rating`, `userRatingCount`, `currentOpeningHours` / `openNow`, `priceLevel`),
- * persisting 1-to-1 `restaurant_place_links` so each indexed restaurant is reconciled once.
+ * metadata (`rating`, `userRatingCount`, `currentOpeningHours` / `openNow`, `priceLevel`,
+ * `businessStatus`), persisting 1-to-1 `restaurant_place_links` so each indexed restaurant
+ * is reconciled once and any `CLOSED_PERMANENTLY` spot is cached and filtered out.
  */
 export async function hydrateLocalRestaurants(
   localRestaurants: LocalMatchedRestaurant[],
@@ -418,6 +451,8 @@ export async function hydrateLocalRestaurants(
     localRestaurants.length,
   ).fill(null);
   const placeIdRemap = new Map<string, string>();
+  const excludedLocalPlaceIds = new Set<string>();
+  let closedFilteredCount = 0;
   let placesApiCalls = 0;
   let cacheHits = 0;
   let cursor = 0;
@@ -428,9 +463,13 @@ export async function hydrateLocalRestaurants(
       const idx = cursor++;
       const local = localRestaurants[idx];
       let cachedPlace: CachedPlace | null = null;
+      let isPermanentlyClosed = false;
 
       try {
         const link = await cache.getPlaceLink(local.restaurantId);
+        const isClosedSentinel = Boolean(
+          link && isClosedPermanentlyLink(link.googlePlaceId),
+        );
         const isNegativeMissSentinel =
           link?.googlePlaceId === UNMATCHED_PLACE_LINK_SENTINEL;
         const isFreshNegativeMiss =
@@ -438,7 +477,38 @@ export async function hydrateLocalRestaurants(
           !options.refresh &&
           Date.now() - link!.matchedAt < config.negativeCacheTtlMs;
 
-        if (isFreshNegativeMiss) {
+        if (isClosedSentinel && !options.refresh) {
+          cacheHits++;
+          isPermanentlyClosed = true;
+        } else if (isClosedSentinel && options.refresh) {
+          const priorPlaceId = extractPlaceIdFromClosedLink(link!.googlePlaceId);
+          if (priorPlaceId && canCallPlaces && !options.signal?.aborted) {
+            placesApiCalls++;
+            cachedPlace = await fetchLightweightPlaceDetails(
+              priorPlaceId,
+              apiKey,
+              fetchImpl,
+              options.signal,
+            );
+            if (cachedPlace) {
+              await cache.upsertPlace(cachedPlace);
+              if (isPermanentlyClosedPlace(cachedPlace)) {
+                await cache.setPlaceLink(
+                  local.restaurantId,
+                  encodeClosedPermanentlyLink(cachedPlace.placeId),
+                );
+                isPermanentlyClosed = true;
+              } else {
+                // Reopened / operational again: restore active link
+                await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
+              }
+            } else {
+              isPermanentlyClosed = true;
+            }
+          } else {
+            isPermanentlyClosed = true;
+          }
+        } else if (isFreshNegativeMiss) {
           cacheHits++;
         } else if (link && !isNegativeMissSentinel) {
           if (!options.refresh) {
@@ -461,6 +531,13 @@ export async function hydrateLocalRestaurants(
               await cache.upsertPlace(cachedPlace);
             }
           }
+          if (isPermanentlyClosedPlace(cachedPlace)) {
+            await cache.setPlaceLink(
+              local.restaurantId,
+              encodeClosedPermanentlyLink(cachedPlace!.placeId),
+            );
+            isPermanentlyClosed = true;
+          }
         } else if (canCallPlaces && !options.signal?.aborted) {
           placesApiCalls++;
           const outcome = await reconcileRestaurantToPlace(
@@ -471,8 +548,16 @@ export async function hydrateLocalRestaurants(
           );
           if (outcome.place) {
             cachedPlace = outcome.place;
-            await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
             await cache.upsertPlace(cachedPlace);
+            if (isPermanentlyClosedPlace(cachedPlace)) {
+              await cache.setPlaceLink(
+                local.restaurantId,
+                encodeClosedPermanentlyLink(cachedPlace.placeId),
+              );
+              isPermanentlyClosed = true;
+            } else {
+              await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
+            }
           } else if (!outcome.transientError && !options.signal?.aborted) {
             // Cache genuine no-match for 24h (`negativeCacheTtlMs`) to avoid repeat wasted Places searches
             await cache.setPlaceLink(
@@ -483,6 +568,12 @@ export async function hydrateLocalRestaurants(
         }
       } catch {
         // Non-fatal: fall back cleanly to local metadata
+      }
+
+      if (isPermanentlyClosed) {
+        closedFilteredCount++;
+        excludedLocalPlaceIds.add(local.placeId);
+        continue;
       }
 
       const verified = toVerifiedFromLocal(local, cachedPlace, modifiers);
@@ -519,20 +610,35 @@ export async function hydrateLocalRestaurants(
   return {
     restaurants: finalList,
     placeIdRemap,
+    excludedLocalPlaceIds,
+    closedFilteredCount,
     placesApiCalls,
     cacheHits,
   };
 }
 
 /**
- * Remaps temporary `local:<id>` placeIds inside Choice C3 chips to hydrated Google Place IDs.
+ * Remaps temporary `local:<id>` placeIds inside Choice C3 chips to hydrated Google Place IDs,
+ * dropping any excluded (e.g. `CLOSED_PERMANENTLY`) spots and pruning empty chips.
  */
 export function remapGroundedChipPlaceIds(
   chips: GroundedDishChip[],
   placeIdRemap: Map<string, string>,
+  excludedLocalPlaceIds?: Set<string>,
 ): GroundedDishChip[] {
-  return chips.map((chip) => ({
-    ...chip,
-    placeIds: chip.placeIds.map((pid) => placeIdRemap.get(pid) ?? pid),
-  }));
+  const updated = chips
+    .map((chip) => {
+      const placeIds = chip.placeIds
+        .filter((pid) => !excludedLocalPlaceIds?.has(pid))
+        .map((pid) => placeIdRemap.get(pid) ?? pid);
+      return {
+        ...chip,
+        placeIds,
+        restaurantCount: placeIds.length,
+      };
+    })
+    .filter((chip) => chip.restaurantCount > 0);
+
+  // Preserve Choice C3 invariant: only show chips when >= 2 distinct clusters remain
+  return updated.length >= 2 ? updated : [];
 }

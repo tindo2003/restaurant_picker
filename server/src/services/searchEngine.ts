@@ -251,10 +251,11 @@ export async function runDishSearchStream(
       stats.checkedCount = hydrated.restaurants.length;
       stats.remainingUnchecked = 0;
 
-      // Remap C3 chip placeIds to hydrated Google Place IDs and emit chips before cards
+      // Remap C3 chip placeIds to hydrated Google Place IDs (dropping any CLOSED_PERMANENTLY filtered spots)
       const remappedChips = remapGroundedChipPlaceIds(
         bestLocal.chips,
         hydrated.placeIdRemap,
+        hydrated.excludedLocalPlaceIds,
       );
       if (remappedChips.length > 0) {
         emit({

@@ -134,6 +134,16 @@ export const REJECTED_JUNK_DOMAINS = [
   '76.com',
   'uber.com',
   'clubdemo.com',
+  // Legacy directory/aggregator & reservation-only domains caught in SF Overture dry-run
+  'menupages.com',
+  'placestars.com',
+  'yahoo.com',
+  'citysearch.com',
+  'locu.com',
+  'superpages.com',
+  'manta.com',
+  'merchantcircle.com',
+  'opentable.com',
 ];
 
 export const SPA_LIKELY_DOMAINS = [

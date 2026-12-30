@@ -31,6 +31,7 @@ export interface CachedPlace {
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;
+  businessStatus?: string | null;
   reviews: CachedPlaceReview[];
   updatedAt: number;
 }

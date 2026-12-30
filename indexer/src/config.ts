@@ -36,6 +36,98 @@ function detectChromiumPath(): string | undefined {
   return candidates.find((p) => fs.existsSync(p));
 }
 
+export interface BboxSpec {
+  minLon: number;
+  minLat: number;
+  maxLon: number;
+  maxLat: number;
+}
+
+export type OvertureRegionPreset =
+  | 'sf'
+  | 'san_mateo'
+  | 'alameda'
+  | 'contra_costa'
+  | 'scc'
+  | 'bay_area_core5';
+
+export const OVERTURE_REGION_PRESETS: Record<OvertureRegionPreset, BboxSpec> = {
+  // San Francisco City & County (incl. Treasure Island; north of Daly City border ~37.708)
+  sf: {
+    minLon: -122.52,
+    minLat: 37.708,
+    maxLon: -122.355,
+    maxLat: 37.815,
+  },
+  // San Mateo County (Daly City / SSF / San Bruno / Millbrae / San Mateo / Redwood City / Menlo Park / Coast)
+  san_mateo: {
+    minLon: -122.53,
+    minLat: 37.1,
+    maxLon: -122.08,
+    maxLat: 37.708,
+  },
+  // Alameda County (Berkeley / Oakland / Alameda / San Leandro / Hayward / Fremont / Tri-Valley)
+  alameda: {
+    minLon: -122.36,
+    minLat: 37.45,
+    maxLon: -121.47,
+    maxLat: 37.91,
+  },
+  // Contra Costa County (Richmond / Walnut Creek / Concord / San Ramon / Antioch / Brentwood)
+  contra_costa: {
+    minLon: -122.43,
+    minLat: 37.72,
+    maxLon: -121.53,
+    maxLat: 38.1,
+  },
+  // Full Santa Clara County bounding box (Palo Alto / Mountain View / Sunnyvale / Cupertino / SJ / Milpitas / Morgan Hill / Gilroy)
+  scc: {
+    minLon: -122.21,
+    minLat: 36.89,
+    maxLon: -121.2,
+    maxLat: 37.49,
+  },
+  // Union of Bay Area Core 5 counties (SF + San Mateo + Santa Clara + Alameda + Contra Costa)
+  bay_area_core5: {
+    minLon: -122.53,
+    minLat: 36.89,
+    maxLon: -121.2,
+    maxLat: 38.1,
+  },
+};
+
+export function isOvertureRegionPreset(raw: string): raw is OvertureRegionPreset {
+  return Object.prototype.hasOwnProperty.call(OVERTURE_REGION_PRESETS, raw);
+}
+
+/**
+ * Parses a `--bbox <minLng,minLat,maxLng,maxLat>` CLI value into a validated BboxSpec.
+ */
+export function parseBboxString(raw: string): BboxSpec {
+  const parts = raw
+    .split(',')
+    .map((p) => Number(p.trim()));
+  if (parts.length !== 4 || parts.some((n) => !Number.isFinite(n))) {
+    throw new Error(
+      `Invalid --bbox "${raw}". Expected 4 comma-separated numbers: minLng,minLat,maxLng,maxLat`,
+    );
+  }
+  const [minLon, minLat, maxLon, maxLat] = parts;
+  if (
+    minLon < -180 ||
+    maxLon > 180 ||
+    minLat < -90 ||
+    maxLat > 90 ||
+    minLon >= maxLon ||
+    minLat >= maxLat
+  ) {
+    throw new Error(
+      `Invalid --bbox "${raw}". Require -180 <= minLng < maxLng <= 180 and -90 <= minLat < maxLat <= 90`,
+    );
+  }
+  return { minLon, minLat, maxLon, maxLat };
+}
+
 export const config = {
   projectRoot: PROJECT_ROOT,
   dataDir: path.join(PROJECT_ROOT, 'data'),
@@ -71,6 +163,7 @@ export const config = {
   // Seed & Overture Maps
   sccSocrataUrl: 'https://data.sccgov.org/resource/vuw7-jmjk.json',
   overtureRelease: process.env.OVERTURE_RELEASE || '2026-12-16.0',
+  overtureSeedMinConfidence: envNumber('OVERTURE_SEED_MIN_CONFIDENCE', 0.75, 0),
   // San Jose pilot bounding box
   sanJoseBbox: {
     minLon: -122.06,
@@ -79,12 +172,7 @@ export const config = {
     maxLat: 37.47,
   },
   // Full Santa Clara County bounding box (Palo Alto / Mountain View / Sunnyvale / Cupertino / SJ / Milpitas / Morgan Hill / Gilroy)
-  santaClaraBbox: {
-    minLon: -122.21,
-    maxLon: -121.20,
-    minLat: 36.89,
-    maxLat: 37.49,
-  },
+  santaClaraBbox: OVERTURE_REGION_PRESETS.scc,
 
   // Crawl & politeness guardrails
   userAgent:

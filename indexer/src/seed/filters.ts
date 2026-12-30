@@ -159,7 +159,7 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\bchildcare\b/i,
   /\bmontessori\b/i,
   /\bbowling\b/i,
-  /\bmarina\b/i,
+  /\bmarina\s+(?:harbor|yacht|boat|fuel|dock|slip|berth)\b/i,
   /\bfairgrounds?\b/i,
   /\bshell\s*station\b/i,
   /\bquick\s*stop\b/i,
@@ -179,7 +179,6 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\bbest\s*buy\b/i,
   /\bpetco\b/i,
   /\bpetsmart\b/i,
-  /^st[\s-]/i,
   /\bdining\s*hall\b/i,
   /^suites?\b/i,
   /\bconcessions?\b/i,
@@ -224,6 +223,10 @@ const NON_RESTAURANT_PATTERNS: RegExp[] = [
   /\b(?:scu|stanford)\s*benson\b/i,
   /\barbuckle\s*dining\b/i,
   /\brv\s*park\b/i,
+  // Overture corporate holding entities & supermarket grab-and-go kiosks caught in SF dry-run
+  /\brestaurant\s*group\b/i,
+  /\bhospitality\s*group\b/i,
+  /\bzenshi\s+handcrafted\s+sushi\b/i,
 ];
 
 /**
@@ -294,12 +297,24 @@ const VALID_SCC_CITIES = new Set([
   'SUNNYVALE',
 ]);
 
-export function normalizeCityName(raw: string | undefined): string {
-  const upper = (raw ?? 'SAN JOSE').trim().toUpperCase().replace(/\s+/g, ' ');
+export function normalizeCityName(
+  raw: string | undefined,
+  defaultCity = 'SAN JOSE',
+): string {
+  const trimmed = (raw ?? '').trim();
+  const upper = (trimmed || defaultCity).toUpperCase().replace(/\s+/g, ' ');
   if (upper === 'MOUNTIAN VIEW' || upper === 'MTN VIEW' || upper === 'MT VIEW') {
     return 'MOUNTAIN VIEW';
   }
   if (upper === 'SAN JOSE CA') return 'SAN JOSE';
+  if (
+    upper === 'SF' ||
+    upper === 'SAN FRANCSICO' ||
+    upper === 'SAN FRANCISO' ||
+    upper === 'SAN FRANCISCO CA'
+  ) {
+    return 'SAN FRANCISCO';
+  }
   return upper;
 }
 
@@ -346,7 +361,11 @@ export function isNonRestaurantName(name: string, city?: string): boolean {
   for (const pattern of NON_RESTAURANT_PATTERNS) {
     if (pattern.test(trimmed)) return true;
   }
-  if (city && normalizeCityName(city) === 'STANFORD' && STANFORD_GREEK_OR_DORM_RE.test(trimmed)) {
+  if (
+    city &&
+    normalizeCityName(city, '') === 'STANFORD' &&
+    (STANFORD_GREEK_OR_DORM_RE.test(trimmed) || /^st[\s-]/i.test(trimmed))
+  ) {
     return true;
   }
   return false;
@@ -364,6 +383,147 @@ export function parseCoord(raw: string | undefined): number | null {
   return Number.isFinite(n) && n !== 0 ? n : null;
 }
 
+const DEDUPE_GRID_DEG = 0.002; // ~220m lat / ~175m lon at Bay Area latitude
+
+function dedupeCellKey(latIdx: number, lngIdx: number): string {
+  return `${latIdx}:${lngIdx}`;
+}
+
+export interface DedupeOptions<T extends CleanSeedRestaurant> {
+  /** Comparator applied before deduplicating; earlier entries win on collision. */
+  sortBeforeDedupe?: (a: T, b: T) => number;
+  /** Optional extra duplicate predicate for two records already within 75m / same address (e.g. matching official URL for DBA vs LLC). */
+  isExtraDuplicate?: (existing: T, candidate: T) => boolean;
+  /** Optional custom merge hook when a duplicate is collapsed into an existing winner. */
+  mergeIntoExisting?: (existing: T, duplicate: T) => void;
+}
+
+/**
+ * Universal O(N) spatial + address 75m deduplicator shared by SCC DEH and Overture seeds.
+ * Uses a 0.002-degree spatial grid (checking 3x3 neighbor cells) so duplicates across ZIP
+ * boundaries or with missing postal codes are still reliably merged.
+ */
+export function dedupeCleanRestaurants75m<T extends CleanSeedRestaurant>(
+  candidates: T[],
+  options: DedupeOptions<T> = {},
+): {
+  accepted: T[];
+  dedupedCount: number;
+} {
+  const ordered = [...candidates].sort(
+    options.sortBeforeDedupe ??
+      ((a, b) => a.external_id.localeCompare(b.external_id)),
+  );
+
+  interface Entry {
+    record: T;
+    normAddr: string;
+  }
+
+  const accepted: T[] = [];
+  const byGrid = new Map<string, Entry[]>();
+  const byAddr = new Map<string, Entry[]>();
+  let dedupedCount = 0;
+
+  for (const cand of ordered) {
+    const candAddr = normalizeText(cand.address);
+    const nearby = new Set<Entry>();
+
+    if (cand.lat !== null && cand.lng !== null) {
+      const baseLat = Math.floor(cand.lat / DEDUPE_GRID_DEG);
+      const baseLng = Math.floor(cand.lng / DEDUPE_GRID_DEG);
+      for (let dLat = -1; dLat <= 1; dLat++) {
+        for (let dLng = -1; dLng <= 1; dLng++) {
+          const cell = byGrid.get(dedupeCellKey(baseLat + dLat, baseLng + dLng));
+          if (cell) {
+            for (const e of cell) nearby.add(e);
+          }
+        }
+      }
+    }
+
+    if (candAddr.length > 0) {
+      const addrBucket = byAddr.get(`${cand.postal_code || '__no_zip__'}::${candAddr}`);
+      if (addrBucket) {
+        for (const e of addrBucket) nearby.add(e);
+      }
+    }
+
+    let isDuplicate = false;
+
+    for (const entry of nearby) {
+      const existing = entry.record;
+      const closeByGeo =
+        cand.lat !== null &&
+        cand.lng !== null &&
+        existing.lat !== null &&
+        existing.lng !== null &&
+        Math.abs(cand.lat - existing.lat) <= 0.001 &&
+        Math.abs(cand.lng - existing.lng) <= 0.001 &&
+        haversineMeters(cand.lat, cand.lng, existing.lat, existing.lng) <= 75;
+
+      const sameAddress = candAddr.length > 0 && candAddr === entry.normAddr;
+
+      if (!closeByGeo && !sameAddress) continue;
+
+      const sim = tokenSimilarity(cand.name, existing.name);
+      const prefixOverlap =
+        existing.normalized_name.startsWith(cand.normalized_name) ||
+        cand.normalized_name.startsWith(existing.normalized_name);
+
+      if (
+        sim >= 0.6 ||
+        prefixOverlap ||
+        Boolean(options.isExtraDuplicate?.(existing, cand))
+      ) {
+        isDuplicate = true;
+        // Preserve phone/address/postal/coords on the kept record if missing
+        if (!existing.phone && cand.phone) existing.phone = cand.phone;
+        if (!existing.address && cand.address) existing.address = cand.address;
+        if (!existing.postal_code && cand.postal_code) {
+          existing.postal_code = cand.postal_code;
+        }
+        if (existing.lat === null && cand.lat !== null) {
+          existing.lat = cand.lat;
+          existing.lng = cand.lng;
+        }
+        options.mergeIntoExisting?.(existing, cand);
+        break;
+      }
+    }
+
+    if (isDuplicate) {
+      dedupedCount++;
+    } else {
+      const entry: Entry = { record: cand, normAddr: candAddr };
+      accepted.push(cand);
+      if (cand.lat !== null && cand.lng !== null) {
+        const key = dedupeCellKey(
+          Math.floor(cand.lat / DEDUPE_GRID_DEG),
+          Math.floor(cand.lng / DEDUPE_GRID_DEG),
+        );
+        let cell = byGrid.get(key);
+        if (!cell) {
+          cell = [];
+          byGrid.set(key, cell);
+        }
+        cell.push(entry);
+      }
+      if (candAddr.length > 0) {
+        const aKey = `${cand.postal_code || '__no_zip__'}::${candAddr}`;
+        let bucket = byAddr.get(aKey);
+        if (!bucket) {
+          bucket = [];
+          byAddr.set(aKey, bucket);
+        }
+        bucket.push(entry);
+      }
+    }
+  }
+
+  return { accepted, dedupedCount };
+}
+
 export interface FilterSccOptions {
   /** Keep top ~25 national fast-food/coffee chains (default: false — exclude them). */
   includeNationalChains?: boolean;
@@ -375,7 +535,6 @@ export interface FilterSccOptions {
  * Normalize raw SCC DEH rows, remove non-restaurants (and by default top ~25 national
  * QSR/coffee chains + out-of-county ZIPs), and collapse duplicate permits at the same address
  * (normalized name overlap + <= 75m proximity).
- * Uses postal_code buckets so full-county deduplication runs in O(N).
  */
 export function filterAndDedupeSccRecords(
   rows: RawSccBusiness[],
@@ -390,7 +549,6 @@ export function filterAndDedupeSccRecords(
   const enforceSccGeography = options.enforceSccGeography ?? true;
   let filteredOutCount = 0;
   let nationalChainsExcluded = 0;
-  let dedupedCount = 0;
   const candidates: CleanSeedRestaurant[] = [];
 
   for (const r of rows) {
@@ -443,63 +601,7 @@ export function filterAndDedupeSccRecords(
     });
   }
 
-  // Deterministic ordering by external_id before deduplication
-  candidates.sort((a, b) => a.external_id.localeCompare(b.external_id));
-
-  const accepted: CleanSeedRestaurant[] = [];
-  const byZip = new Map<string, Array<{ record: CleanSeedRestaurant; normAddr: string }>>();
-
-  for (const cand of candidates) {
-    const candAddr = normalizeText(cand.address);
-    const zipKey = cand.postal_code || '__no_zip__';
-    let bucket = byZip.get(zipKey);
-    if (!bucket) {
-      bucket = [];
-      byZip.set(zipKey, bucket);
-    }
-
-    let isDuplicate = false;
-
-    for (const entry of bucket) {
-      const existing = entry.record;
-      const closeByGeo =
-        cand.lat !== null &&
-        cand.lng !== null &&
-        existing.lat !== null &&
-        existing.lng !== null &&
-        Math.abs(cand.lat - existing.lat) <= 0.001 &&
-        Math.abs(cand.lng - existing.lng) <= 0.001 &&
-        haversineMeters(cand.lat, cand.lng, existing.lat, existing.lng) <= 75;
-
-      const sameAddress = candAddr.length > 0 && candAddr === entry.normAddr;
-
-      if (!closeByGeo && !sameAddress) continue;
-
-      const sim = tokenSimilarity(cand.name, existing.name);
-      const prefixOverlap =
-        existing.normalized_name.startsWith(cand.normalized_name) ||
-        cand.normalized_name.startsWith(existing.normalized_name);
-
-      if (sim >= 0.6 || prefixOverlap) {
-        isDuplicate = true;
-        // Preserve phone/coords on the kept record if missing
-        if (!existing.phone && cand.phone) existing.phone = cand.phone;
-        if (existing.lat === null && cand.lat !== null) {
-          existing.lat = cand.lat;
-          existing.lng = cand.lng;
-        }
-        break;
-      }
-    }
-
-    if (isDuplicate) {
-      dedupedCount++;
-    } else {
-      accepted.push(cand);
-      bucket.push({ record: cand, normAddr: candAddr });
-    }
-  }
-
+  const { accepted, dedupedCount } = dedupeCleanRestaurants75m(candidates);
   return { accepted, filteredOutCount, nationalChainsExcluded, dedupedCount };
 }
 
@@ -555,16 +657,16 @@ export function sampleStratifiedPilot(
  * Deterministic proportional stratified sample across all Santa Clara County cities
  * (used for Wave 0 cross-county canary validation before launching full Waves 1-3).
  */
-export function sampleStratifiedCanary(
-  restaurants: CleanSeedRestaurant[],
+export function sampleStratifiedCanary<T extends CleanSeedRestaurant>(
+  restaurants: T[],
   targetCount: number,
   seed = 'scc-canary-v1',
-): CleanSeedRestaurant[] {
+): T[] {
   if (targetCount <= 0 || restaurants.length <= targetCount) {
     return [...restaurants];
   }
 
-  const byCity = new Map<string, CleanSeedRestaurant[]>();
+  const byCity = new Map<string, T[]>();
   for (const r of restaurants) {
     const city = r.city || 'UNKNOWN';
     let arr = byCity.get(city);
@@ -585,7 +687,7 @@ export function sampleStratifiedCanary(
   }
 
   const total = restaurants.length;
-  const picked: CleanSeedRestaurant[] = [];
+  const picked: T[] = [];
   const pickedIds = new Set<string>();
   const cities = [...byCity.keys()].sort();
 

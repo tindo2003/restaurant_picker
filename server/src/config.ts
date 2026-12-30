@@ -38,12 +38,18 @@ function resolveLocalMenuDbPath(s3Uri: string | null): string | null {
   if (raw.length > 0) {
     return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
   }
-  const defaultDataPath = path.join(repoRoot, 'data', 'scc-menus-compact.db');
   if (s3Uri) {
-    return defaultDataPath;
+    const uriBase = path.posix.basename(s3Uri.trim());
+    const targetName =
+      uriBase && uriBase.endsWith('.db') && !uriBase.includes('..')
+        ? uriBase
+        : 'scc-menus-compact.db';
+    return path.join(repoRoot, 'data', targetName);
   }
   const candidates = [
-    defaultDataPath,
+    path.join(repoRoot, 'data', 'bay-area-menus-compact.db'),
+    path.join(repoRoot, 'indexer', 'data', 'bay-area-menus-compact.db'),
+    path.join(repoRoot, 'data', 'scc-menus-compact.db'),
     path.join(repoRoot, 'indexer', 'data', 'scc-menus-compact.db'),
   ];
   return candidates.find((p) => fs.existsSync(p)) ?? null;

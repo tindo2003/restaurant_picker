@@ -423,11 +423,16 @@ export class LocalMenuIndex {
   /**
    * Checks whether (lat, lng) lies within the DB's dynamic coverage bounds
    * AND has at least `minCoverageRestaurants` indexed restaurants nearby.
+   *
+   * Uses a bounded 5-mile Haversine probe around `(lat, lng)` (rather than scaling
+   * up to wide search radii like 15 mi or relying on square bbox corners) so unindexed
+   * gaps between two indexed counties (e.g. San Mateo between SF & SCC, or Oakland across
+   * the Bay) cleanly fall back to the live pipeline instead of starving local results.
    */
   public isInIndexedCoverage(
     lat: number,
     lng: number,
-    radiusMiles = 5,
+    _radiusMiles = 5,
   ): boolean {
     const bounds = this.statusCache.bounds;
     if (!this.db || !this.statusCache.enabled || !bounds) return false;
@@ -441,25 +446,34 @@ export class LocalMenuIndex {
       return false;
     }
 
-    const checkRadius = Math.max(radiusMiles, 5);
-    const box = circleToBoundingBox(lat, lng, checkRadius);
-    const row = this.db
-      .prepare(
-        `SELECT COUNT(*) AS cnt
-         FROM restaurants r
-         WHERE r.lat IS NOT NULL AND r.lng IS NOT NULL
-           AND r.lat BETWEEN ? AND ?
-           AND r.lng BETWEEN ? AND ?
-           AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = r.id AND +d.is_addon = 0)`,
-      )
-      .get(
-        box.low.latitude,
-        box.high.latitude,
-        box.low.longitude,
-        box.high.longitude,
-      ) as { cnt: number };
+    const probeRadiusMiles = 5;
+    const box = circleToBoundingBox(lat, lng, probeRadiusMiles);
+    const stmt = this.db.prepare(
+      `SELECT r.lat, r.lng
+       FROM restaurants r
+       WHERE r.lat IS NOT NULL AND r.lng IS NOT NULL
+         AND r.lat BETWEEN ? AND ?
+         AND r.lng BETWEEN ? AND ?
+         AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = r.id AND +d.is_addon = 0)`,
+    );
 
-    return (row.cnt ?? 0) >= this.minCoverageRestaurants;
+    let nearbyCount = 0;
+    for (const rawRow of stmt.iterate(
+      box.low.latitude,
+      box.high.latitude,
+      box.low.longitude,
+      box.high.longitude,
+    )) {
+      const row = rawRow as { lat: number; lng: number };
+      if (haversineMiles(lat, lng, row.lat, row.lng) <= probeRadiusMiles) {
+        nearbyCount++;
+        if (nearbyCount >= this.minCoverageRestaurants) {
+          return true;
+        }
+      }
+    }
+
+    return false;
   }
 
   private getFromLru(key: string): LruHydeEntry | null {
@@ -1147,7 +1161,7 @@ export class LocalMenuIndex {
 
 function formatCityTitle(city: string): string {
   const cleaned = city.trim();
-  if (!cleaned) return 'San Jose';
+  if (!cleaned) return '';
   return cleaned
     .toLowerCase()
     .split(/\s+/)
