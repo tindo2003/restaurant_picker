@@ -247,9 +247,10 @@ export function App() {
       state.searchSource,
     ]);
 
-  const effectiveRadius = state.hasSearched
-    ? state.effectiveRadiusMiles
-    : radiusMiles;
+  const effectiveRadius =
+    state.hasSearched && !state.vibePicker
+      ? state.effectiveRadiusMiles
+      : radiusMiles;
 
   return (
     <div className="app-shell">
@@ -321,9 +322,9 @@ export function App() {
             total={state.total}
             error={geoError || state.error}
             onToggleVibeDish={toggleVibeDish}
-            onConfirmVibeSelection={confirmVibeSelection}
-            onSearchVibeAsLiteral={searchVibeAsLiteral}
-            onRefreshVibeIdeas={refreshVibeIdeas}
+            onConfirmVibeSelection={() => confirmVibeSelection(radiusMiles)}
+            onSearchVibeAsLiteral={() => searchVibeAsLiteral(radiusMiles)}
+            onRefreshVibeIdeas={() => refreshVibeIdeas(radiusMiles)}
           />
 
           {state.hasSearched && !state.vibePicker && (

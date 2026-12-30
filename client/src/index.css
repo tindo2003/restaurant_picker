@@ -299,6 +299,10 @@ a:focus-visible {
   background: var(--cab);
 }
 
+.zine-chip.yellow:hover:not(.active) {
+  background: #f2efe8;
+}
+
 .zine-chip.active {
   background: var(--ink);
   color: var(--chalk);
@@ -308,6 +312,11 @@ a:focus-visible {
   background: var(--cab);
   color: var(--ink);
   font-weight: 800;
+  box-shadow: 2px 2px 0 var(--ink);
+}
+
+.zine-chip.yellow.active:hover {
+  background: var(--cab);
 }
 
 .zine-select {

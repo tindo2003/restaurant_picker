@@ -410,35 +410,53 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     });
   }, []);
 
-  const confirmVibeSelection = useCallback(() => {
-    if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
-    const { pendingParams, selectedDishes } = state.vibePicker;
-    startStream(
-      {
-        ...pendingParams,
-        dishes: selectedDishes,
-      },
-      { refresh: false, offset: 0, append: false },
-    );
-  }, [startStream, state.vibePicker]);
+  const confirmVibeSelection = useCallback(
+    (radiusOverride?: number) => {
+      if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
+      const { pendingParams, selectedDishes } = state.vibePicker;
+      startStream(
+        {
+          ...pendingParams,
+          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+          dishes: selectedDishes,
+        },
+        { refresh: false, offset: 0, append: false },
+      );
+    },
+    [startStream, state.vibePicker],
+  );
 
-  const searchVibeAsLiteral = useCallback(() => {
-    if (!state.vibePicker) return;
-    const { pendingParams } = state.vibePicker;
-    startStream(
-      {
-        ...pendingParams,
-        dishes: undefined,
-        literal: true,
-      },
-      { refresh: false, offset: 0, append: false },
-    );
-  }, [startStream, state.vibePicker]);
+  const searchVibeAsLiteral = useCallback(
+    (radiusOverride?: number) => {
+      if (!state.vibePicker) return;
+      const { pendingParams } = state.vibePicker;
+      startStream(
+        {
+          ...pendingParams,
+          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+          dishes: undefined,
+          literal: true,
+        },
+        { refresh: false, offset: 0, append: false },
+      );
+    },
+    [startStream, state.vibePicker],
+  );
 
-  const refreshVibeIdeas = useCallback(() => {
-    if (!state.vibePicker) return;
-    void search(state.vibePicker.pendingParams, { refreshExpand: true });
-  }, [search, state.vibePicker]);
+  const refreshVibeIdeas = useCallback(
+    (radiusOverride?: number) => {
+      if (!state.vibePicker) return;
+      const { pendingParams } = state.vibePicker;
+      void search(
+        {
+          ...pendingParams,
+          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+        },
+        { refreshExpand: true },
+      );
+    },
+    [search, state.vibePicker],
+  );
 
   const refreshLive = useCallback(() => {
     if (!lastParamsRef.current) return;
