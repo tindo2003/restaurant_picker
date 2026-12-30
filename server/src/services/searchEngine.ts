@@ -126,8 +126,11 @@ export async function runDishSearchStream(
   // =========================================================================
   // Tier 0 (Option 4 Grounded Hybrid): Local SQLite menu index inside coverage
   // =========================================================================
-  const localIndex =
-    deps.localIndex !== undefined ? deps.localIndex : getLocalMenuIndex();
+  const localIndex = mockMode
+    ? null
+    : deps.localIndex !== undefined
+      ? deps.localIndex
+      : getLocalMenuIndex();
   const canUseTier0 =
     !mockMode &&
     req.offset === 0 &&

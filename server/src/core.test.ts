@@ -1054,4 +1054,113 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       'mentioned-close',
     ]);
   });
+
+  it('ranks strict all-term AND FTS5 dish matches ahead of relaxed OR partial matches', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-exact-and-test-'));
+    const dbPath = path.join(dir, 'scc-menus-compact.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL, vibe_cues TEXT
+        );
+      `);
+
+      const addRow = (
+        restName: string,
+        dishes: Array<{ name: string; vec: number[] }>,
+      ) => {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '1111 Story Rd', 'SAN JOSE', '95122', 37.3328, -121.8563, 'official_site') RETURNING id`,
+          )
+          .get(restName) as { id: number };
+        for (const d of dishes) {
+          const dRow = db
+            .prepare(
+              `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+               VALUES (?, ?, ?, 0, 'https://example.com') RETURNING id`,
+            )
+            .get(r.id, d.name, d.name) as { id: number };
+          const folded = d.name.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+          db.prepare(
+            `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+             VALUES (?, ?, ?, '', '', '', '')`,
+          ).run(dRow.id, folded, folded);
+          const v = new Int8Array(d.vec);
+          db.prepare(
+            `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+             VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+          ).run(
+            dRow.id,
+            `h-${dRow.id}`,
+            new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+            computeL2NormInt8(v),
+          );
+        }
+      };
+
+      // Restaurant A only matches 1 term via OR ("Dau") across 2 dishes, with high vector score
+      addRow('Nuoc Mia Stall', [
+        { name: 'Mia Dau', vec: [120, 0, 0, 0] },
+        { name: 'Mia Thom', vec: [115, 10, 0, 0] },
+      ]);
+      // Restaurant B has the exact 4-term Vietnamese dish (matching strict AND) with lower vector score
+      addRow('Buon Me Cafe', [
+        { name: 'Bún Đậu Mắm Tôm', vec: [40, 90, 0, 0] },
+      ]);
+      // Third restaurant so coverage >= 3
+      addRow('Dong Phuong Tofu', [
+        { name: 'Bún Mắm', vec: [60, 60, 0, 0] },
+      ]);
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const qVec = new Int8Array([120, 0, 0, 0]);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      embedQueryFn: async () => ({
+        vector: qVec,
+        l2Norm: computeL2NormInt8(qVec),
+      }),
+      hydeFn: async () => null,
+    });
+
+    try {
+      const res = await idx.searchLocalIndex({
+        query: 'bun dau mam tom',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 8,
+        cache,
+      });
+      expect(res.restaurants.length).toBeGreaterThanOrEqual(2);
+      expect(res.restaurants[0].name).toBe('Buon Me Cafe');
+      expect(res.restaurants[0].matchedDishes[0].name).toBe('Bún Đậu Mắm Tôm');
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

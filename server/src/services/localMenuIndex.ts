@@ -322,7 +322,7 @@ export class LocalMenuIndex {
              MAX(lng) AS max_lng
            FROM restaurants
            WHERE lat IS NOT NULL AND lng IS NOT NULL
-             AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = restaurants.id AND d.is_addon = 0)`,
+             AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = restaurants.id AND +d.is_addon = 0)`,
         )
         .get() as {
         cnt: number;
@@ -428,7 +428,7 @@ export class LocalMenuIndex {
          WHERE r.lat IS NOT NULL AND r.lng IS NOT NULL
            AND r.lat BETWEEN ? AND ?
            AND r.lng BETWEEN ? AND ?
-           AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = r.id AND d.is_addon = 0)`,
+           AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = r.id AND +d.is_addon = 0)`,
       )
       .get(
         box.low.latitude,
@@ -471,19 +471,24 @@ export class LocalMenuIndex {
     poolSize: number;
   }): {
     rankedDishIds: Array<[number, number]>;
+    exactMatchDishIds: Set<number>;
     hydrated: Map<number, { row: RawJoinedDishRow; distMiles: number }>;
   } {
     const db = this.db!;
     const box = circleToBoundingBox(params.lat, params.lng, params.radiusMiles);
     const sqlLimit = params.poolSize * 3;
     const ftsScores = new Map<number, number>();
+    const exactMatchDishIds = new Set<number>();
     const hydrated = new Map<number, { row: RawJoinedDishRow; distMiles: number }>();
 
-    const collect = (rows: RawJoinedDishRow[]) => {
+    const collect = (rows: RawJoinedDishRow[], isStrictAnd: boolean) => {
       for (const row of rows) {
         if (row.lat === null || row.lng === null) continue;
         const distMiles = haversineMiles(params.lat, params.lng, row.lat, row.lng);
         if (distMiles > params.radiusMiles) continue;
+        if (isStrictAnd) {
+          exactMatchDishIds.add(row.dish_id);
+        }
         const prev = ftsScores.get(row.dish_id);
         if (prev === undefined || row.rank < prev) {
           ftsScores.set(row.dish_id, row.rank);
@@ -533,9 +538,9 @@ export class LocalMenuIndex {
           };
 
           const beforeCount = ftsScores.size;
-          collect(runCjk(' AND '));
+          collect(runCjk(' AND '), true);
           if (ftsScores.size - beforeCount < 5 && cjkTerms.length >= 2) {
-            collect(runCjk(' OR '));
+            collect(runCjk(' OR '), false);
           }
         }
       }
@@ -571,14 +576,14 @@ export class LocalMenuIndex {
               .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
 
           const beforeCount = ftsScores.size;
-          collect(runLatin(terms.map((t) => `"${t}"*`).join(' AND ')));
+          collect(runLatin(terms.map((t) => `"${t}"*`).join(' AND ')), true);
           if (ftsScores.size - beforeCount < 5 && terms.length >= 2) {
             const sig = terms.filter(
               (t) => t.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(t.toLowerCase()),
             );
             const relaxed = sig.length > 0 ? sig : terms;
             if (relaxed.length > 0) {
-              collect(runLatin(relaxed.map((t) => `"${t}"*`).join(' OR ')));
+              collect(runLatin(relaxed.map((t) => `"${t}"*`).join(' OR ')), false);
             }
           }
         }
@@ -589,7 +594,7 @@ export class LocalMenuIndex {
       .sort((a, b) => a[1] - b[1])
       .slice(0, params.poolSize);
 
-    return { rankedDishIds, hydrated };
+    return { rankedDishIds, exactMatchDishIds, hydrated };
   }
 
   public async searchLocalIndex(params: {
@@ -632,7 +637,11 @@ export class LocalMenuIndex {
     // 1. Run FTS5 immediately (~10 ms)
     const ftsQueries =
       params.dishes && params.dishes.length > 0 ? params.dishes : [cleanedQuery];
-    const { rankedDishIds: ftsRanked, hydrated } = this.runFtsLeg({
+    const {
+      rankedDishIds: ftsRanked,
+      exactMatchDishIds,
+      hydrated,
+    } = this.runFtsLeg({
       queries: ftsQueries,
       lat: params.lat,
       lng: params.lng,
@@ -727,51 +736,76 @@ export class LocalMenuIndex {
           params.lng,
           params.radiusMiles,
         );
-        const embRows = this.db
+
+        // Two-step geo pre-filter:
+        // 1) Resolve exact in-circle restaurant IDs once via idx_restaurants_lat_lng + Haversine.
+        // 2) Stream matching dish_embeddings via stmt.iterate() in bounded ID chunks with `+d.is_addon = 0`
+        //    so SQLite uses idx_dishes_restaurant (never idx_dishes_addon) and peak RSS stays flat on t4g.small.
+        const candidateRests = this.db
           .prepare(
-            `SELECT de.dish_id, de.vector_i8, de.l2_norm, r.lat, r.lng
-             FROM dish_embeddings de
-             JOIN dishes d ON d.id = de.dish_id
-             JOIN restaurants r ON r.id = d.restaurant_id
-             WHERE d.is_addon = 0
-               AND r.lat IS NOT NULL AND r.lng IS NOT NULL
-               AND r.lat BETWEEN ? AND ?
-               AND r.lng BETWEEN ? AND ?`,
+            `SELECT id, lat, lng
+             FROM restaurants
+             WHERE lat IS NOT NULL AND lng IS NOT NULL
+               AND lat BETWEEN ? AND ?
+               AND lng BETWEEN ? AND ?`,
           )
           .all(
             box.low.latitude,
             box.high.latitude,
             box.low.longitude,
             box.high.longitude,
-          ) as Array<{
-          dish_id: number;
-          vector_i8: Uint8Array;
-          l2_norm: number;
-          lat: number;
-          lng: number;
-        }>;
+          ) as Array<{ id: number; lat: number; lng: number }>;
 
-        for (const row of embRows) {
-          const distMiles = haversineMiles(
-            params.lat,
-            params.lng,
-            row.lat,
-            row.lng,
+        const distByRestId = new Map<number, number>();
+        for (const r of candidateRests) {
+          const distMiles = haversineMiles(params.lat, params.lng, r.lat, r.lng);
+          if (distMiles <= params.radiusMiles) {
+            distByRestId.set(r.id, distMiles);
+          }
+        }
+
+        const inCircleIds = Array.from(distByRestId.keys());
+        const CHUNK_SIZE = 500;
+        let minTopScore = 0.05;
+
+        for (let offset = 0; offset < inCircleIds.length; offset += CHUNK_SIZE) {
+          const chunk = inCircleIds.slice(offset, offset + CHUNK_SIZE);
+          const stmt = this.db.prepare(
+            `SELECT de.dish_id, d.restaurant_id, de.vector_i8, de.l2_norm
+             FROM dishes d
+             JOIN dish_embeddings de ON de.dish_id = d.id
+             WHERE d.restaurant_id IN (${chunk.map(() => '?').join(',')})
+               AND +d.is_addon = 0`,
           );
-          if (distMiles > params.radiusMiles) continue;
-          const docVec = new Int8Array(
-            row.vector_i8.buffer,
-            row.vector_i8.byteOffset,
-            row.vector_i8.byteLength,
-          );
-          const sim = cosineSimilarityInt8(
-            queryVector,
-            qNorm,
-            docVec,
-            row.l2_norm,
-          );
-          if (sim > 0.05) {
-            vectorRanked.push({ dish_id: row.dish_id, score: sim, distMiles });
+
+          for (const rawRow of stmt.iterate(...chunk)) {
+            const row = rawRow as unknown as {
+              dish_id: number;
+              restaurant_id: number;
+              vector_i8: Uint8Array;
+              l2_norm: number;
+            };
+            const docVec = new Int8Array(
+              row.vector_i8.buffer,
+              row.vector_i8.byteOffset,
+              row.vector_i8.byteLength,
+            );
+            const sim = cosineSimilarityInt8(
+              queryVector,
+              qNorm,
+              docVec,
+              row.l2_norm,
+            );
+            if (sim > 0.05 && (vectorRanked.length < poolSize || sim >= minTopScore)) {
+              const distMiles =
+                distByRestId.get(row.restaurant_id) ?? params.radiusMiles;
+              vectorRanked.push({ dish_id: row.dish_id, score: sim, distMiles });
+              if (vectorRanked.length >= poolSize * 4) {
+                vectorRanked.sort((a, b) => b.score - a.score);
+                vectorRanked.length = poolSize;
+                minTopScore = Math.max(0.05, vectorRanked[poolSize - 1].score);
+              }
+            }
           }
         }
 
@@ -817,9 +851,11 @@ export class LocalMenuIndex {
       number,
       { rrf: number; vecScore: number | null }
     >();
+    const exactMatchBonus = !isVibe ? 1 / (rrfK + 1) : 0;
     for (let i = 0; i < ftsRanked.length; i++) {
       const [dishId] = ftsRanked[i];
-      rrfByDish.set(dishId, { rrf: 1 / (rrfK + i + 1), vecScore: null });
+      const bonus = exactMatchDishIds.has(dishId) ? exactMatchBonus : 0;
+      rrfByDish.set(dishId, { rrf: 1 / (rrfK + i + 1) + bonus, vecScore: null });
     }
     for (let i = 0; i < vectorRanked.length; i++) {
       const v = vectorRanked[i];
