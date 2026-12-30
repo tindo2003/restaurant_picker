@@ -6,9 +6,12 @@ import { Readable } from 'node:stream';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   getEtagSidecarPath,
+  isS3NotFoundError,
   normalizeEtag,
   parseS3Uri,
+  startPeriodicMenuDbSync,
   syncLocalMenuDbFromS3,
+  syncLocalMenuShardsFromS3,
   type S3SyncAdapter,
 } from './services/localMenuDbSync.js';
 import { LocalMenuIndex } from './services/localMenuIndex.js';
@@ -358,5 +361,203 @@ describe('Section 5 Step 3 — S3 startup sync for LocalMenuIndex', () => {
     expect(index.isAvailable()).toBe(true);
     expect(index.getStatus().restaurantCount).toBe(3);
     index.close();
+  });
+
+  it('rejects valid SQLite files missing required tables or with 0 rows BEFORE rename, preserving existing DB', async () => {
+    const dir = makeTempDir();
+    const targetPath = path.join(dir, 'la-menus-compact.db');
+    const s3Uri = 's3://dishmap-index-bucket/la-menus-compact.db';
+    const validDb = buildFixtureSqliteBytes(['Spot 1', 'Spot 2', 'Spot 3']);
+
+    // Build a valid SQLite file missing dishes_fts
+    const missingTablePath = path.join(dir, 'missing-table.db');
+    const badDb = new DatabaseSync(missingTablePath);
+    badDb.exec('CREATE TABLE restaurants (id INTEGER PRIMARY KEY, name TEXT);');
+    badDb.close();
+    const missingTableBytes = fs.readFileSync(missingTablePath);
+
+    // Build a valid SQLite file with schema intact but 0 rows
+    const emptyDbBytes = buildFixtureSqliteBytes([]);
+
+    // Seed initial valid DB
+    await syncLocalMenuDbFromS3({
+      s3Uri,
+      targetPath,
+      adapter: {
+        async headObject() {
+          return { etag: '"v1"', contentLength: validDb.length };
+        },
+        async getObject() {
+          return { etag: '"v1"', contentLength: validDb.length, body: validDb };
+        },
+      },
+    });
+
+    // Reject missing-table SQLite before rename
+    const resMissing = await syncLocalMenuDbFromS3({
+      s3Uri,
+      targetPath,
+      adapter: {
+        async headObject() {
+          return { etag: '"v2-missing"', contentLength: missingTableBytes.length };
+        },
+        async getObject() {
+          return {
+            etag: '"v2-missing"',
+            contentLength: missingTableBytes.length,
+            body: missingTableBytes,
+          };
+        },
+      },
+    });
+    expect(resMissing.status).toBe('failed');
+    expect(resMissing.error).toMatch(/missing required table/i);
+
+    // Reject empty SQLite before rename
+    const resEmpty = await syncLocalMenuDbFromS3({
+      s3Uri,
+      targetPath,
+      adapter: {
+        async headObject() {
+          return { etag: '"v3-empty"', contentLength: emptyDbBytes.length };
+        },
+        async getObject() {
+          return {
+            etag: '"v3-empty"',
+            contentLength: emptyDbBytes.length,
+            body: emptyDbBytes,
+          };
+        },
+      },
+    });
+    expect(resEmpty.status).toBe('failed');
+    expect(resEmpty.error).toMatch(/empty menu index/i);
+
+    // Original valid DB remains intact and no orphan .tmp files exist
+    expect(fs.readFileSync(targetPath).equals(validDb)).toBe(true);
+    expect(fs.readdirSync(dir).some((f) => f.endsWith('.tmp'))).toBe(false);
+  });
+
+  it('handles optional shard NoSuchKey/404 as non-fatal missing status and syncs multiple shards sequentially with hot-reload callback', async () => {
+    const dir = makeTempDir();
+    const bayPath = path.join(dir, 'bay-area-menus-compact.db');
+    const laPath = path.join(dir, 'la-menus-compact.db');
+    const sdPath = path.join(dir, 'sd-menus-compact.db');
+
+    const bayV1 = buildFixtureSqliteBytes(['Bay 1', 'Bay 2', 'Bay 3']);
+    const bayV2 = buildFixtureSqliteBytes(['Bay 1', 'Bay 2', 'Bay 3', 'Bay 4']);
+
+    let bayBytes = bayV1;
+    let bayEtag = '"bay-v1"';
+    let laUploaded = false;
+    const syncedCallbacks: Array<{ shardId: string; status: string }> = [];
+
+    const notFoundErr = Object.assign(new Error('NotFound'), {
+      name: 'NotFound',
+      $metadata: { httpStatusCode: 404 },
+    });
+    expect(isS3NotFoundError(notFoundErr)).toBe(true);
+    expect(isS3NotFoundError({ Code: 'NoSuchKey' })).toBe(true);
+    expect(isS3NotFoundError(new Error('AccessDenied'))).toBe(false);
+
+    const adapter: S3SyncAdapter = {
+      async headObject(_bucket, key) {
+        if (key === 'bay-area-menus-compact.db') {
+          return { etag: bayEtag, contentLength: bayBytes.length };
+        }
+        if (key === 'la-menus-compact.db' && laUploaded) {
+          return { etag: '"la-v1"', contentLength: bayV1.length };
+        }
+        throw notFoundErr;
+      },
+      async getObject(_bucket, key) {
+        if (key === 'bay-area-menus-compact.db') {
+          return { etag: bayEtag, contentLength: bayBytes.length, body: bayBytes };
+        }
+        if (key === 'la-menus-compact.db' && laUploaded) {
+          return { etag: '"la-v1"', contentLength: bayV1.length, body: bayV1 };
+        }
+        throw notFoundErr;
+      },
+    };
+
+    const shards = [
+      {
+        id: 'bay-area',
+        label: 'Bay Area Menu Index',
+        dbPath: bayPath,
+        s3Uri: 's3://dishmap-bucket/bay-area-menus-compact.db',
+        optional: false,
+      },
+      {
+        id: 'la',
+        label: 'LA Menu Index',
+        dbPath: laPath,
+        s3Uri: 's3://dishmap-bucket/la-menus-compact.db',
+        optional: true,
+      },
+      {
+        id: 'sd',
+        label: 'San Diego Menu Index',
+        dbPath: sdPath,
+        s3Uri: 's3://dishmap-bucket/sd-menus-compact.db',
+        optional: true,
+      },
+    ];
+
+    // Startup sync: bay-area downloads, optional la & sd return non-fatal 'missing'
+    const run1 = await syncLocalMenuShardsFromS3({
+      shards,
+      adapter,
+      onShardSynced: (shardId, res) => {
+        syncedCallbacks.push({ shardId, status: res.status });
+      },
+    });
+    expect(run1.status).toBe('downloaded');
+    expect(run1.shards['bay-area'].status).toBe('downloaded');
+    expect(run1.shards.la.status).toBe('missing');
+    expect(run1.shards.sd.status).toBe('missing');
+    expect(syncedCallbacks.length).toBe(3);
+
+    // Disabled periodic sync when intervalMs <= 0
+    expect(startPeriodicMenuDbSync({ shards, intervalMs: 0, adapter })).toBeNull();
+
+    // Enabled periodic sync hot-reloads bay-area v2 and newly uploaded optional la shard
+    const index = new LocalMenuIndex({ shards, minCoverageRestaurants: 3 });
+    expect(index.getStatus().restaurantCount).toBe(3);
+
+    bayBytes = bayV2;
+    bayEtag = '"bay-v2"';
+    laUploaded = true;
+
+    let latestCycleStatus = '';
+    const handle = startPeriodicMenuDbSync({
+      shards,
+      intervalMs: 60_000,
+      adapter,
+      onShardSynced: (shardId, res) => {
+        if (res.status === 'downloaded' && res.dbPath) {
+          index.reloadShard(shardId, res.dbPath);
+        }
+      },
+      onCycleComplete: (cycle) => {
+        latestCycleStatus = cycle.status;
+      },
+    });
+    expect(handle).not.toBeNull();
+    try {
+      const cycleRes = await handle!.triggerNow();
+      expect(cycleRes?.status).toBe('downloaded');
+      expect(cycleRes?.shards['bay-area'].status).toBe('downloaded');
+      expect(cycleRes?.shards.la.status).toBe('downloaded');
+      expect(cycleRes?.shards.sd.status).toBe('missing');
+      expect(latestCycleStatus).toBe('downloaded');
+      // Both bay-area (4 spots) and newly-loaded la (3 spots) are now live!
+      expect(index.getStatus().restaurantCount).toBe(7);
+      expect(index.getStatus().shards?.find((s) => s.id === 'la')?.enabled).toBe(true);
+    } finally {
+      handle?.stop();
+      index.close();
+    }
   });
 });

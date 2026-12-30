@@ -28,6 +28,264 @@ function parseIntClamped(
   return Math.max(min, Math.min(max, parsed));
 }
 
+export const DEFAULT_MENU_SHARD_ID = 'bay-area';
+
+export interface LocalMenuShardConfig {
+  id: string;
+  label: string;
+  dbPath: string | null;
+  s3Uri: string | null;
+  optional: boolean;
+}
+
+const SHARD_ID_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+const FRIENDLY_SHARD_LABELS: Record<string, string> = {
+  'bay-area': 'Bay Area Menu Index',
+  scc: 'Bay Area Menu Index',
+  sf: 'San Francisco Menu Index',
+  la: 'LA Menu Index',
+  oc: 'Orange County Menu Index',
+  sd: 'San Diego Menu Index',
+  nyc: 'NYC Menu Index',
+};
+
+export function inferShardLabel(shardId: string): string {
+  const key = shardId.trim().toLowerCase();
+  return FRIENDLY_SHARD_LABELS[key] ?? 'Local Menu Index';
+}
+
+export function sanitizeShardId(rawId: string): string {
+  const cleaned = rawId.trim().toLowerCase();
+  if (!cleaned || !SHARD_ID_REGEX.test(cleaned)) {
+    throw new Error(
+      `Invalid menu shard ID "${rawId}". Must match ${SHARD_ID_REGEX.source}.`,
+    );
+  }
+  return cleaned;
+}
+
+export function inferShardIdFromFilename(filename: string): string {
+  const base = path.posix.basename(filename.trim().replace(/\\/g, '/'));
+  const stem = base
+    .replace(/\.db$/i, '')
+    .replace(/-compact$/i, '')
+    .replace(/-menus$/i, '')
+    .trim()
+    .toLowerCase();
+  if (!stem || stem === 'scc' || stem === 'default' || stem === 'bay-area') {
+    return DEFAULT_MENU_SHARD_ID;
+  }
+  return sanitizeShardId(stem);
+}
+
+function assertNoPathTraversal(rawPath: string, contextLabel: string): void {
+  const normalized = rawPath.replace(/\\/g, '/');
+  const segments = normalized.split('/');
+  if (segments.includes('..')) {
+    throw new Error(
+      `Path traversal ("..") is not allowed in ${contextLabel}: "${rawPath}"`,
+    );
+  }
+}
+
+function deriveSafeLocalDbPathFromS3Uri(s3Uri: string, dataDir: string): string {
+  const trimmed = s3Uri.trim();
+  const uriBase = path.posix.basename(trimmed);
+  if (
+    !uriBase ||
+    !uriBase.endsWith('.db') ||
+    uriBase.includes('..') ||
+    uriBase.includes('/') ||
+    uriBase.includes('\\')
+  ) {
+    throw new Error(
+      `Invalid S3 DB filename in "${s3Uri}". Expected a .db object basename without path traversal.`,
+    );
+  }
+  const resolvedDataDir = path.resolve(dataDir);
+  const resolvedTarget = path.resolve(resolvedDataDir, uriBase);
+  const rel = path.relative(resolvedDataDir, resolvedTarget);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(
+      `Resolved DB path for "${s3Uri}" escapes data directory "${resolvedDataDir}".`,
+    );
+  }
+  return resolvedTarget;
+}
+
+function resolveShardDbPath(
+  rawDbPath: string | undefined,
+  s3Uri: string | null,
+  dataDir: string,
+  baseRoot: string,
+): string | null {
+  const trimmed = (rawDbPath ?? '').trim();
+  if (trimmed.length > 0) {
+    assertNoPathTraversal(trimmed, 'LOCAL_MENU_SHARDS dbPath');
+    return path.isAbsolute(trimmed)
+      ? path.resolve(trimmed)
+      : path.resolve(baseRoot, trimmed);
+  }
+  if (s3Uri) {
+    return deriveSafeLocalDbPathFromS3Uri(s3Uri, dataDir);
+  }
+  return null;
+}
+
+/**
+ * Parses `LOCAL_MENU_SHARDS` supporting either:
+ * 1) JSON array: `[{"id":"bay-area","s3Uri":"s3://...","optional":false}, ...]`
+ * 2) Compact CSV: `bay-area=s3://bucket/bay-area-menus-compact.db,la=s3://bucket/la-menus-compact.db?optional`
+ *
+ * Enforces shard ID sanitization, path-traversal rejection, and duplicate ID / duplicate dbPath rejection.
+ */
+export function parseLocalMenuShards(
+  rawValue: string,
+  dataDir: string,
+  baseRoot = repoRoot,
+): LocalMenuShardConfig[] {
+  const trimmed = rawValue.trim();
+  if (!trimmed) return [];
+
+  const parsedEntries: LocalMenuShardConfig[] = [];
+
+  if (trimmed.startsWith('[')) {
+    let rawList: unknown;
+    try {
+      rawList = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(
+        `Invalid JSON in LOCAL_MENU_SHARDS: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    if (!Array.isArray(rawList)) {
+      throw new Error('LOCAL_MENU_SHARDS JSON must be an array of shard objects.');
+    }
+
+    for (const item of rawList) {
+      if (!item || typeof item !== 'object') {
+        throw new Error('Each LOCAL_MENU_SHARDS JSON entry must be an object.');
+      }
+      const obj = item as Record<string, unknown>;
+      const s3Uri =
+        typeof obj.s3Uri === 'string' && obj.s3Uri.trim().length > 0
+          ? obj.s3Uri.trim()
+          : null;
+      const rawDbPath =
+        typeof obj.dbPath === 'string' && obj.dbPath.trim().length > 0
+          ? obj.dbPath.trim()
+          : undefined;
+      if (!s3Uri && !rawDbPath) {
+        throw new Error(
+          'Each LOCAL_MENU_SHARDS JSON entry must specify at least `s3Uri` or `dbPath`.',
+        );
+      }
+      const dbPath = resolveShardDbPath(rawDbPath, s3Uri, dataDir, baseRoot);
+      const id =
+        typeof obj.id === 'string' && obj.id.trim().length > 0
+          ? sanitizeShardId(obj.id)
+          : inferShardIdFromFilename(s3Uri ?? rawDbPath ?? '');
+      const label =
+        typeof obj.label === 'string' && obj.label.trim().length > 0
+          ? obj.label.trim()
+          : inferShardLabel(id);
+      const optional = Boolean(obj.optional);
+
+      parsedEntries.push({ id, label, dbPath, s3Uri, optional });
+    }
+  } else {
+    const tokens = trimmed
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+
+    for (const token of tokens) {
+      let explicitId: string | null = null;
+      let targetSpec = token;
+
+      const eqIdx = token.indexOf('=');
+      const s3Idx = token.toLowerCase().indexOf('s3://');
+      const queryIdx = token.indexOf('?');
+      // Treat `=` as `id=spec` only when it appears before any `s3://` and before any `?`
+      if (
+        eqIdx > 0 &&
+        (s3Idx === -1 || eqIdx < s3Idx) &&
+        (queryIdx === -1 || eqIdx < queryIdx)
+      ) {
+        explicitId = token.slice(0, eqIdx).trim();
+        targetSpec = token.slice(eqIdx + 1).trim();
+      }
+
+      if (!targetSpec) {
+        throw new Error(`Empty shard target in LOCAL_MENU_SHARDS entry "${token}".`);
+      }
+
+      let baseTarget = targetSpec;
+      let optional = false;
+      let customLabel: string | null = null;
+
+      const qIdx = targetSpec.indexOf('?');
+      if (qIdx !== -1) {
+        baseTarget = targetSpec.slice(0, qIdx).trim();
+        const queryPart = targetSpec.slice(qIdx + 1).trim();
+        for (const flag of queryPart.split('&').filter(Boolean)) {
+          const [kRaw, vRaw] = flag.split('=');
+          const k = (kRaw ?? '').trim().toLowerCase();
+          const v = (vRaw ?? '').trim();
+          if (k === 'optional') {
+            optional = v === '' ? true : parseBool(v, true);
+          } else if (k === 'label' && v) {
+            customLabel = decodeURIComponent(v);
+          }
+        }
+      }
+
+      if (!baseTarget) {
+        throw new Error(`Missing URI or path in LOCAL_MENU_SHARDS entry "${token}".`);
+      }
+
+      const isS3 = /^s3:\/\//i.test(baseTarget);
+      const s3Uri = isS3 ? baseTarget : null;
+      const rawDbPath = isS3 ? undefined : baseTarget;
+      const dbPath = resolveShardDbPath(rawDbPath, s3Uri, dataDir, baseRoot);
+      const id = explicitId
+        ? sanitizeShardId(explicitId)
+        : inferShardIdFromFilename(baseTarget);
+      const label = customLabel ?? inferShardLabel(id);
+
+      parsedEntries.push({ id, label, dbPath, s3Uri, optional });
+    }
+  }
+
+  // Enforce unique shard IDs and unique resolved dbPaths
+  const seenIds = new Set<string>();
+  const seenDbPaths = new Set<string>();
+  for (const shard of parsedEntries) {
+    if (seenIds.has(shard.id)) {
+      throw new Error(`Duplicate shard ID "${shard.id}" in LOCAL_MENU_SHARDS.`);
+    }
+    seenIds.add(shard.id);
+    if (shard.dbPath) {
+      const resolved = path.resolve(shard.dbPath);
+      if (seenDbPaths.has(resolved)) {
+        throw new Error(
+          `Duplicate local DB path "${resolved}" in LOCAL_MENU_SHARDS (shard "${shard.id}").`,
+        );
+      }
+      seenDbPaths.add(resolved);
+    }
+  }
+
+  return parsedEntries;
+}
+
+const localMenuDataDir = (() => {
+  const raw = (process.env.LOCAL_MENU_DATA_DIR ?? '').trim();
+  if (!raw) return path.join(repoRoot, 'data');
+  return path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(repoRoot, raw);
+})();
+
 const localMenuDbS3Uri = (process.env.LOCAL_MENU_DB_S3_URI ?? '').trim() || null;
 
 function resolveLocalMenuDbPath(s3Uri: string | null): string | null {
@@ -38,15 +296,52 @@ function resolveLocalMenuDbPath(s3Uri: string | null): string | null {
   if (raw.length > 0) {
     return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
   }
-  const defaultDataPath = path.join(repoRoot, 'data', 'scc-menus-compact.db');
   if (s3Uri) {
-    return defaultDataPath;
+    const uriBase = path.posix.basename(s3Uri.trim());
+    const targetName =
+      uriBase && uriBase.endsWith('.db') && !uriBase.includes('..')
+        ? uriBase
+        : 'scc-menus-compact.db';
+    return path.join(localMenuDataDir, targetName);
   }
   const candidates = [
-    defaultDataPath,
+    path.join(localMenuDataDir, 'bay-area-menus-compact.db'),
+    path.join(repoRoot, 'indexer', 'data', 'bay-area-menus-compact.db'),
+    path.join(localMenuDataDir, 'scc-menus-compact.db'),
     path.join(repoRoot, 'indexer', 'data', 'scc-menus-compact.db'),
   ];
   return candidates.find((p) => fs.existsSync(p)) ?? null;
+}
+
+const resolvedSingleLocalMenuDbPath = resolveLocalMenuDbPath(localMenuDbS3Uri);
+
+function resolveConfiguredLocalMenuShards(): LocalMenuShardConfig[] {
+  const rawShards = (process.env.LOCAL_MENU_SHARDS ?? '').trim();
+  if (rawShards.length > 0) {
+    return parseLocalMenuShards(rawShards, localMenuDataDir, repoRoot);
+  }
+  if (!resolvedSingleLocalMenuDbPath) {
+    return [];
+  }
+  // Canonicalize legacy single-DB mode (scc-menus-compact.db / bay-area-menus-compact.db / unnamed)
+  // to 'bay-area' so existing production restaurant_place_links stay 100% warm across Bay Area merges.
+  return [
+    {
+      id: DEFAULT_MENU_SHARD_ID,
+      label: inferShardLabel(DEFAULT_MENU_SHARD_ID),
+      dbPath: resolvedSingleLocalMenuDbPath,
+      s3Uri: localMenuDbS3Uri,
+      optional: false,
+    },
+  ];
+}
+
+const localMenuShards = resolveConfiguredLocalMenuShards();
+
+function parseSyncIntervalMs(raw: string | undefined): number {
+  const parsed = Number.parseInt(raw ?? '', 10);
+  if (Number.isNaN(parsed) || parsed <= 0) return 0;
+  return Math.max(60_000, Math.min(86_400_000, parsed));
 }
 
 const googlePlacesApiKey = (
@@ -122,9 +417,27 @@ export const config = {
     5,
     25,
   ),
-  // Track 3 Option 4 Tier 0 local menu index settings
+  // Track 3 Option 4 Tier 0 local menu index settings (single-DB & multi-shard)
+  localMenuDataDir,
   localMenuDbS3Uri,
-  localMenuDbPath: resolveLocalMenuDbPath(localMenuDbS3Uri),
+  localMenuDbPath: resolvedSingleLocalMenuDbPath,
+  localMenuShards,
+  localMenuSqliteCacheTotalMb: parseIntClamped(
+    process.env.LOCAL_MENU_SQLITE_CACHE_TOTAL_MB,
+    64,
+    16,
+    256,
+  ),
+  localMenuDbSyncIntervalMs: parseSyncIntervalMs(
+    process.env.LOCAL_MENU_DB_SYNC_INTERVAL_MS ??
+      process.env.LOCAL_MENU_SYNC_INTERVAL_MS,
+  ),
+  localMenuMaxVectorScanRestaurants: parseIntClamped(
+    process.env.LOCAL_MENU_MAX_VECTOR_SCAN_RESTAURANTS,
+    3000,
+    500,
+    15_000,
+  ),
   localIndexMinCoverageRestaurants: parseIntClamped(
     process.env.LOCAL_INDEX_MIN_COVERAGE,
     3,

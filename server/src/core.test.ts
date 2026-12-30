@@ -39,6 +39,8 @@ import {
 } from './services/places.js';
 import {
   hydrateLocalRestaurants,
+  isClosedPermanentlyLink,
+  remapGroundedChipPlaceIds,
   UNMATCHED_PLACE_LINK_SENTINEL,
   type HydratorFetchFn,
 } from './services/placesHydrator.js';
@@ -1995,8 +1997,10 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
       tier: 'confirmed_menu' | 'similar_dish',
       dishes: Array<{ id: number; name: string; clusterKey: string; label: string }>,
     ): LocalMatchedRestaurant => ({
+      shardId: 'bay-area',
+      restaurantKey: `bay-area:${id}`,
       restaurantId: id,
-      placeId: `local:${id}`,
+      placeId: `local:bay-area:${id}`,
       matchTier: tier,
       name: `Spot ${id}`,
       address: '100 Main St',
@@ -2118,6 +2122,227 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
     } finally {
       idx.close();
       fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('filters CLOSED_PERMANENTLY restaurants, persists sentinel links, excludes from chips, and skips future API calls', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    let nowMs = Date.now();
+    cache = new DishCacheDb(':memory:', 7 * 24 * 60 * 60 * 1000, 24 * 60 * 60 * 1000, 15 * 60 * 1000, () => nowMs);
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => ({
+        hydeText: 'Spicy noodle soup broth',
+        canonicalTitle: 'Spicy Noodle Soup',
+        modelId: 'test-hyde',
+      }),
+      embedQueryFn: async () => {
+        const vector = new Int8Array([100, 80, 10, 10]);
+        return { vector, l2Norm: computeL2NormInt8(vector) };
+      },
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+        modelId: 'test-haiku',
+      }),
+    });
+
+    try {
+      const localRes = await index.searchLocalIndex({
+        query: 'something noodle soup and spicy',
+        lat: 37.332,
+        lng: -121.86,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(localRes.restaurants.length).toBe(3);
+
+      let apiCalls = 0;
+      const seenFieldMasks: string[] = [];
+      const mockFetch: HydratorFetchFn = async (url, init) => {
+        apiCalls++;
+        const mask = new Headers(init?.headers).get('X-Goog-FieldMask') ?? '';
+        seenFieldMasks.push(mask);
+        if (url.includes(':searchText')) {
+          const body = JSON.parse(String(init?.body ?? '{}')) as { textQuery?: string };
+          const q = (body.textQuery ?? '').toLowerCase();
+          if (q.includes('pho ha noi')) {
+            return new Response(
+              JSON.stringify({
+                places: [
+                  {
+                    id: 'gplace-closed-pho',
+                    displayName: { text: 'Pho Ha Noi' },
+                    formattedAddress: '969 Story Rd, San Jose, CA 95122',
+                    location: { latitude: 37.3316, longitude: -121.8568 },
+                    businessStatus: 'CLOSED_PERMANENTLY',
+                    rating: 4.5,
+                    userRatingCount: 500,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          if (q.includes('an nam')) {
+            return new Response(
+              JSON.stringify({
+                places: [
+                  {
+                    id: 'gplace-open-annam',
+                    displayName: { text: 'Bun Bo Hue An Nam' },
+                    formattedAddress: '740 Story Rd, San Jose, CA 95122',
+                    location: { latitude: 37.3324, longitude: -121.8581 },
+                    businessStatus: 'OPERATIONAL',
+                    rating: 4.4,
+                    userRatingCount: 800,
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              places: [
+                {
+                  id: 'gplace-open-penang',
+                  displayName: { text: 'Penang Curry House' },
+                  formattedAddress: '300 S 2nd St, San Jose, CA 95113',
+                  location: { latitude: 37.3335, longitude: -121.8861 },
+                  businessStatus: 'OPERATIONAL',
+                  rating: 4.3,
+                  userRatingCount: 400,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      };
+
+      const h1 = await hydrateLocalRestaurants(localRes.restaurants, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: mockFetch,
+      });
+
+      expect(seenFieldMasks.some((m) => m.includes('places.businessStatus'))).toBe(true);
+      expect(h1.closedFilteredCount).toBe(1);
+      expect(h1.restaurants.map((r) => r.name)).not.toContain('Pho Ha Noi');
+      expect(h1.restaurants.length).toBe(2);
+
+      const phoLocal = localRes.restaurants.find((r) => r.name === 'Pho Ha Noi')!;
+      const closedLink = await cache.getPlaceLink(phoLocal.restaurantId);
+      expect(closedLink).not.toBeNull();
+      expect(isClosedPermanentlyLink(closedLink!.googlePlaceId)).toBe(true);
+      const cachedClosedPlace = await cache.getPlace('gplace-closed-pho', true);
+      expect(cachedClosedPlace?.businessStatus).toBe('CLOSED_PERMANENTLY');
+
+      const remappedChips = remapGroundedChipPlaceIds(
+        localRes.chips,
+        h1.placeIdRemap,
+        h1.excludedLocalPlaceIds,
+      );
+      for (const chip of remappedChips) {
+        expect(chip.placeIds).not.toContain(phoLocal.placeId);
+        expect(chip.placeIds).not.toContain('gplace-closed-pho');
+        expect(chip.restaurantCount).toBe(chip.placeIds.length);
+      }
+
+      // Past placesHydrationTtlMs (6h) -> Pho Ha Noi MUST NOT be re-hydrated (0 calls)
+      nowMs += 8 * 60 * 60 * 1000;
+      const callsBefore = apiCalls;
+      const h2 = await hydrateLocalRestaurants([phoLocal], cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: mockFetch,
+      });
+      expect(apiCalls).toBe(callsBefore);
+      expect(h2.placesApiCalls).toBe(0);
+      expect(h2.cacheHits).toBe(1);
+      expect(h2.closedFilteredCount).toBe(1);
+      expect(h2.restaurants.length).toBe(0);
+
+      // Place Details reporting CLOSED_PERMANENTLY on an already-linked restaurant filters & persists it
+      const annamLocal = localRes.restaurants.find((r) => r.name === 'Bun Bo Hue An Nam')!;
+      let detailsMask = '';
+      const closingDetailsFetch: HydratorFetchFn = async (url, init) => {
+        expect(url).toContain('/v1/places/gplace-open-annam');
+        detailsMask = new Headers(init?.headers).get('X-Goog-FieldMask') ?? '';
+        return new Response(
+          JSON.stringify({
+            id: 'gplace-open-annam',
+            displayName: { text: 'Bun Bo Hue An Nam' },
+            formattedAddress: '740 Story Rd, San Jose, CA 95122',
+            location: { latitude: 37.3324, longitude: -121.8581 },
+            businessStatus: 'CLOSED_PERMANENTLY',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      };
+      const h3 = await hydrateLocalRestaurants([annamLocal], cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: closingDetailsFetch,
+      });
+      expect(detailsMask).toContain('businessStatus');
+      expect(h3.closedFilteredCount).toBe(1);
+      expect(h3.restaurants.length).toBe(0);
+      const updatedLink = await cache.getPlaceLink(annamLocal.restaurantId);
+      expect(isClosedPermanentlyLink(updatedLink!.googlePlaceId)).toBe(true);
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('prevents multi-county coverage false positives in unindexed San Mateo / Oakland gaps between SF and SCC even at 15-mile radius', () => {
+    const fixture = createFixtureMenuIndexDb();
+
+    // Merge 3 San Francisco spots into the Santa Clara County DB (simulating merged bay-area-menus-compact.db)
+    const db = new DatabaseSync(fixture.dbPath);
+    for (let i = 1; i <= 3; i++) {
+      const r = db
+        .prepare(
+          `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, website_url, source_type)
+           VALUES (?, ?, 'SAN FRANCISCO', '94110', ?, ?, 'https://sf.example.com/menu', 'official_site') RETURNING id`,
+        )
+        .get(`SF Mission Spot ${i}`, `${500 + i} Valencia St`, 37.76 + i * 0.002, -122.421) as {
+        id: number;
+      };
+      const d = db
+        .prepare(
+          `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+           VALUES (?, 'Al Pastor Taco', 'Al Pastor Taco', 'Spit-roasted pork taco', '$4.50', 450, 0, '["savory"]', '[]', 'https://sf.example.com/menu') RETURNING id`,
+        )
+        .get(r.id) as { id: number };
+      db.prepare(
+        `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+         VALUES (?, 'Al Pastor Taco', 'Al Pastor Taco', '', 'Spit-roasted pork taco', 'savory', '')`,
+      ).run(d.id);
+    }
+    db.close();
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+    });
+
+    try {
+      expect(index.isInIndexedCoverage(37.3382, -121.8863, 1)).toBe(true);
+      expect(index.isInIndexedCoverage(37.3382, -121.8863, 15)).toBe(true);
+      expect(index.isInIndexedCoverage(37.762, -122.421, 1)).toBe(true);
+      expect(index.isInIndexedCoverage(37.762, -122.421, 15)).toBe(true);
+
+      // Unindexed gaps INSIDE union bbox must return FALSE even at 15-mile radius
+      expect(index.isInIndexedCoverage(37.563, -122.3255, 5)).toBe(false);
+      expect(index.isInIndexedCoverage(37.563, -122.3255, 15)).toBe(false);
+      expect(index.isInIndexedCoverage(37.5841, -122.3661, 15)).toBe(false);
+      expect(index.isInIndexedCoverage(37.4852, -122.2364, 15)).toBe(false);
+      expect(index.isInIndexedCoverage(37.8044, -122.2712, 15)).toBe(false);
+    } finally {
+      index.close();
+      fixture.cleanup();
     }
   });
 });

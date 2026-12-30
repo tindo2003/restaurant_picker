@@ -46,12 +46,27 @@ export interface LocalIndexBounds {
   maxLng: number;
 }
 
+export interface LocalIndexShardStatus {
+  id: string;
+  label: string;
+  enabled: boolean;
+  bounds: LocalIndexBounds | null;
+  restaurantCount: number;
+  dishCount: number;
+  embeddedDishCount: number;
+  syncStatus?: 'disabled' | 'up_to_date' | 'downloaded' | 'missing' | 'failed';
+  etag?: string | null;
+  lastSyncedAt?: number | null;
+  error?: string;
+}
+
 export interface LocalIndexStatus {
   enabled: boolean;
   bounds: LocalIndexBounds | null;
   restaurantCount: number;
   dishCount: number;
   embeddedDishCount: number;
+  shards?: LocalIndexShardStatus[];
 }
 
 export interface MatchedMenuDish {
@@ -120,6 +135,8 @@ export interface VerifiedRestaurant {
   evidence: DishEvidence;
   matchedDishes?: MatchedMenuDish[];
   indexerRestaurantId?: number;
+  indexerShardId?: string;
+  indexerRestaurantKey?: string;
 }
 
 export interface SearchStats {

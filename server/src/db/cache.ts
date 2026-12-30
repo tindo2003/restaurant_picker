@@ -7,8 +7,59 @@ import type {
   GeocodeResult,
   PriceLevel,
 } from '../../../shared/types.js';
-import { config } from '../config.js';
+import { config, DEFAULT_MENU_SHARD_ID } from '../config.js';
 import { canonicalKey, normalizeText } from '../utils/text.js';
+
+export { DEFAULT_MENU_SHARD_ID };
+
+export type RestaurantLinkKey = string | number;
+
+const SHARD_KEY_PREFIX_REGEX = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+export function formatPlaceLinkKey(
+  shardId: string,
+  restaurantId: number,
+): string {
+  const cleanShard = shardId.trim().toLowerCase();
+  if (!cleanShard || !SHARD_KEY_PREFIX_REGEX.test(cleanShard)) {
+    throw new Error(`Invalid menu shard ID: "${shardId}"`);
+  }
+  return `${cleanShard}:${restaurantId}`;
+}
+
+export function normalizePlaceLinkKey(
+  key: RestaurantLinkKey,
+  defaultShardId = DEFAULT_MENU_SHARD_ID,
+): string {
+  if (typeof key === 'number') {
+    return formatPlaceLinkKey(defaultShardId, key);
+  }
+  const trimmed = key.trim();
+  if (!trimmed) {
+    throw new Error('Restaurant place link key must be non-empty.');
+  }
+  if (/^\d+$/.test(trimmed) || !trimmed.includes(':')) {
+    return `${defaultShardId}:${trimmed}`;
+  }
+  return trimmed;
+}
+
+export function parsePlaceLinkKey(key: string): {
+  shardId: string;
+  indexerRestaurantId: number;
+} {
+  const sep = key.indexOf(':');
+  if (sep === -1) {
+    return {
+      shardId: DEFAULT_MENU_SHARD_ID,
+      indexerRestaurantId: Number.parseInt(key, 10) || 0,
+    };
+  }
+  return {
+    shardId: key.slice(0, sep),
+    indexerRestaurantId: Number.parseInt(key.slice(sep + 1), 10) || 0,
+  };
+}
 
 export interface CachedPlaceReview {
   text: string;
@@ -31,6 +82,7 @@ export interface CachedPlace {
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;
+  businessStatus?: string | null;
   reviews: CachedPlaceReview[];
   updatedAt: number;
 }
@@ -43,6 +95,8 @@ export interface CachedHydeEntry {
 }
 
 export interface RestaurantPlaceLink {
+  restaurantKey: string;
+  shardId: string;
   indexerRestaurantId: number;
   googlePlaceId: string;
   matchedAt: number;
@@ -93,8 +147,9 @@ export interface DishCacheStore {
     queryKey: string,
     entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
   ): Promise<void>;
-  getPlaceLink(indexerRestaurantId: number): Promise<RestaurantPlaceLink | null>;
-  setPlaceLink(indexerRestaurantId: number, googlePlaceId: string): Promise<void>;
+  getPlaceLink(key: RestaurantLinkKey): Promise<RestaurantPlaceLink | null>;
+  setPlaceLink(key: RestaurantLinkKey, googlePlaceId: string): Promise<void>;
+  deletePlaceLinksForShard(shardId: string): Promise<number>;
   getStageBVerdicts(
     normalizedQuery: string,
     mode: StageBMode,
@@ -141,6 +196,7 @@ export class DishCacheDb implements DishCacheStore {
   private negativeTtlMs: number;
   private candidatePoolTtlMs: number;
   private now: () => number;
+  private defaultShardId: string;
 
   constructor(
     dbPath = config.dbPath,
@@ -148,6 +204,7 @@ export class DishCacheDb implements DishCacheStore {
     negativeTtlMs = config.negativeCacheTtlMs,
     candidatePoolTtlMs = config.candidatePoolTtlMs,
     now: () => number = Date.now,
+    defaultShardId = DEFAULT_MENU_SHARD_ID,
   ) {
     if (dbPath !== ':memory:') {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
@@ -157,6 +214,7 @@ export class DishCacheDb implements DishCacheStore {
     this.negativeTtlMs = Math.min(ttlMs, negativeTtlMs);
     this.candidatePoolTtlMs = candidatePoolTtlMs;
     this.now = now;
+    this.defaultShardId = defaultShardId.trim().toLowerCase() || DEFAULT_MENU_SHARD_ID;
     if (dbPath !== ':memory:') {
       this.db.exec('PRAGMA journal_mode = WAL;');
     }
@@ -206,7 +264,7 @@ export class DishCacheDb implements DishCacheStore {
       );
 
       CREATE TABLE IF NOT EXISTS restaurant_place_links (
-        indexer_restaurant_id INTEGER PRIMARY KEY,
+        restaurant_key TEXT PRIMARY KEY,
         google_place_id TEXT NOT NULL,
         matched_at INTEGER NOT NULL
       );
@@ -221,6 +279,65 @@ export class DishCacheDb implements DishCacheStore {
         PRIMARY KEY (normalized_query, mode, dish_signature_hash)
       );
     `);
+
+    this.migrateRestaurantPlaceLinks();
+  }
+
+  /**
+   * Idempotently upgrades legacy `restaurant_place_links(indexer_restaurant_id INTEGER PRIMARY KEY, ...)`
+   * to shard-safe `restaurant_key TEXT PRIMARY KEY` (`<shardId>:<id>`, e.g. `bay-area:42`),
+   * preserving all ChIJ links, `__UNMATCHED__`, and `__CLOSED_PERMANENTLY__*` sentinels verbatim.
+   */
+  private migrateRestaurantPlaceLinks(): void {
+    const cols = this.db
+      .prepare('PRAGMA table_info(restaurant_place_links)')
+      .all() as Array<{ name: string; type: string }>;
+
+    if (cols.length === 0 || cols.some((c) => c.name === 'restaurant_key')) {
+      return;
+    }
+
+    const hasLegacyCol = cols.some((c) => c.name === 'indexer_restaurant_id');
+    if (!hasLegacyCol) {
+      return;
+    }
+
+    this.db.exec('BEGIN IMMEDIATE');
+    try {
+      this.db.exec('DROP TABLE IF EXISTS restaurant_place_links_v2');
+      this.db.exec(`
+        CREATE TABLE restaurant_place_links_v2 (
+          restaurant_key TEXT PRIMARY KEY,
+          google_place_id TEXT NOT NULL,
+          matched_at INTEGER NOT NULL
+        )
+      `);
+      this.db
+        .prepare(
+          `INSERT OR REPLACE INTO restaurant_place_links_v2 (
+             restaurant_key, google_place_id, matched_at
+           )
+           SELECT
+             CASE
+               WHEN typeof(indexer_restaurant_id) = 'text'
+                    AND instr(indexer_restaurant_id, ':') > 0
+                 THEN indexer_restaurant_id
+               ELSE ? || ':' || CAST(indexer_restaurant_id AS TEXT)
+             END,
+             google_place_id,
+             matched_at
+           FROM restaurant_place_links`,
+        )
+        .run(this.defaultShardId);
+      this.db.exec('DROP TABLE restaurant_place_links');
+      this.db.exec(
+        'ALTER TABLE restaurant_place_links_v2 RENAME TO restaurant_place_links',
+      );
+      this.db.exec('COMMIT');
+    } catch (err) {
+      this.db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   async getDishExpansion(
@@ -451,40 +568,60 @@ export class DishCacheDb implements DishCacheStore {
   }
 
   async getPlaceLink(
-    indexerRestaurantId: number,
+    key: RestaurantLinkKey,
   ): Promise<RestaurantPlaceLink | null> {
+    const normalizedKey = normalizePlaceLinkKey(key, this.defaultShardId);
     const row = this.db
       .prepare(
-        'SELECT indexer_restaurant_id, google_place_id, matched_at FROM restaurant_place_links WHERE indexer_restaurant_id = ?',
+        'SELECT restaurant_key, google_place_id, matched_at FROM restaurant_place_links WHERE restaurant_key = ?',
       )
-      .get(indexerRestaurantId) as
+      .get(normalizedKey) as
       | {
-          indexer_restaurant_id: number;
+          restaurant_key: string;
           google_place_id: string;
           matched_at: number;
         }
       | undefined;
     if (!row) return null;
+    const parsed = parsePlaceLinkKey(row.restaurant_key);
     return {
-      indexerRestaurantId: row.indexer_restaurant_id,
+      restaurantKey: row.restaurant_key,
+      shardId: parsed.shardId,
+      indexerRestaurantId: parsed.indexerRestaurantId,
       googlePlaceId: row.google_place_id,
       matchedAt: row.matched_at,
     };
   }
 
   async setPlaceLink(
-    indexerRestaurantId: number,
+    key: RestaurantLinkKey,
     googlePlaceId: string,
   ): Promise<void> {
+    const normalizedKey = normalizePlaceLinkKey(key, this.defaultShardId);
     this.db
       .prepare(
-        `INSERT INTO restaurant_place_links (indexer_restaurant_id, google_place_id, matched_at)
+        `INSERT INTO restaurant_place_links (restaurant_key, google_place_id, matched_at)
          VALUES (?, ?, ?)
-         ON CONFLICT(indexer_restaurant_id) DO UPDATE SET
+         ON CONFLICT(restaurant_key) DO UPDATE SET
            google_place_id = excluded.google_place_id,
            matched_at = excluded.matched_at`,
       )
-      .run(indexerRestaurantId, googlePlaceId, this.now());
+      .run(normalizedKey, googlePlaceId, this.now());
+  }
+
+  async deletePlaceLinksForShard(shardId: string): Promise<number> {
+    const cleanShard = shardId.trim().toLowerCase();
+    if (!cleanShard || !SHARD_KEY_PREFIX_REGEX.test(cleanShard)) {
+      throw new Error(`Invalid menu shard ID: "${shardId}"`);
+    }
+    const lowerBound = `${cleanShard}:`;
+    const upperBound = `${cleanShard};`; // ASCII ';' (59) is immediately after ':' (58)
+    const info = this.db
+      .prepare(
+        'DELETE FROM restaurant_place_links WHERE restaurant_key >= ? AND restaurant_key < ?',
+      )
+      .run(lowerBound, upperBound);
+    return Number(info.changes ?? 0);
   }
 
   async getStageBVerdicts(

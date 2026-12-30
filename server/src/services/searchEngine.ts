@@ -238,7 +238,7 @@ export async function runDishSearchStream(
         suggestedDishes: chipLabels,
         selectedDishes: req.dishes,
         modifiers: tier0Modifiers,
-        inferredCuisine: 'South Bay Menu Index',
+        inferredCuisine: bestLocal.indexLabel || 'Local Menu Index',
         relatedCousins: [],
         openLateRequested,
         searchQueries: [req.query],
@@ -262,7 +262,7 @@ export async function runDishSearchStream(
 
       emit({
         type: 'status',
-        message: `Matched ${bestLocal.confirmedRestaurantCount} confirmed South Bay menus (${stats.localIndexMs} ms) — hydrating live hours & ratings…`,
+        message: `Matched ${bestLocal.confirmedRestaurantCount} confirmed local menu${bestLocal.confirmedRestaurantCount === 1 ? '' : 's'} (${stats.localIndexMs} ms) — hydrating live hours & ratings…`,
         checked: 0,
         total: bestLocal.restaurants.length,
         currentRadiusMiles: bestRadius,
@@ -287,10 +287,11 @@ export async function runDishSearchStream(
       stats.checkedCount = hydrated.restaurants.length;
       stats.remainingUnchecked = 0;
 
-      // Remap C3 chip placeIds to hydrated Google Place IDs and emit chips before cards
+      // Remap C3 chip placeIds to hydrated Google Place IDs (dropping any CLOSED_PERMANENTLY filtered spots)
       const remappedChips = remapGroundedChipPlaceIds(
         bestLocal.chips,
         hydrated.placeIdRemap,
+        hydrated.excludedLocalPlaceIds,
       );
       if (remappedChips.length > 0) {
         emit({
@@ -335,7 +336,7 @@ export async function runDishSearchStream(
 
       emit({
         type: 'status',
-        message: `Matched ${bestLocal.confirmedRestaurantCount} confirmed South Bay menu${bestLocal.confirmedRestaurantCount === 1 ? '' : 's'} — hydrating & backfilling from live sources…`,
+        message: `Matched ${bestLocal.confirmedRestaurantCount} confirmed local menu${bestLocal.confirmedRestaurantCount === 1 ? '' : 's'} — hydrating & backfilling from live sources…`,
         checked: 0,
         total: bestLocal.restaurants.length,
         currentRadiusMiles: bestRadius,
@@ -361,6 +362,7 @@ export async function runDishSearchStream(
       const remappedChips = remapGroundedChipPlaceIds(
         bestLocal.chips,
         hydrated.placeIdRemap,
+        hydrated.excludedLocalPlaceIds,
       );
       if (remappedChips.length > 0) {
         emit({

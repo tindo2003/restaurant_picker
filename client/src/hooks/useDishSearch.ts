@@ -80,12 +80,20 @@ const INITIAL_STATE: DishSearchState = {
 
 const MAX_SELECTED_DISHES = 3;
 
-function isWithinLocalIndexBounds(
+export function isWithinLocalIndexBounds(
   lat: number,
   lng: number,
   status: LocalIndexStatus | null | undefined,
 ): boolean {
-  if (!status?.enabled || !status.bounds) return false;
+  if (!status?.enabled) return false;
+  if (status.shards && status.shards.length > 0) {
+    return status.shards.some((shard) => {
+      if (!shard.enabled || !shard.bounds) return false;
+      const { minLat, maxLat, minLng, maxLng } = shard.bounds;
+      return lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng;
+    });
+  }
+  if (!status.bounds) return false;
   const { minLat, maxLat, minLng, maxLng } = status.bounds;
   return lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng;
 }
