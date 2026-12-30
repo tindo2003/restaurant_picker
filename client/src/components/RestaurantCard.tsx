@@ -1,4 +1,5 @@
-import { ExternalLink, MapPin, Star } from 'lucide-react';
+import { useState } from 'react';
+import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
 
 interface RestaurantCardProps {
@@ -9,6 +10,31 @@ interface RestaurantCardProps {
   onSelect: (placeId: string) => void;
 }
 
+function normalizeDishLabel(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function formatDisplayAddress(address: string): string {
+  return address.replace(/,\s*(?:USA|United States)\s*$/i, '').trim();
+}
+
+function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean {
+  if (!snippet) return true;
+  const trimmed = snippet.trim();
+  return (
+    !trimmed ||
+    /^Indexed menu match\b/i.test(trimmed) ||
+    /^Verified on indexed restaurant menu$/i.test(trimmed)
+  );
+}
+
 export function RestaurantCard({
   restaurant,
   selected,
@@ -16,6 +42,7 @@ export function RestaurantCard({
   activeDishChipId = null,
   onSelect,
 }: RestaurantCardProps) {
+  const [showExtraDishes, setShowExtraDishes] = useState(false);
   const { evidence } = restaurant;
   const matchedDishes = restaurant.matchedDishes ?? [];
 
@@ -27,9 +54,21 @@ export function RestaurantCard({
           : undefined) ?? matchedDishes[0]
       : null;
 
-  const extraDishes = primaryDish
-    ? matchedDishes.filter((d) => d.dishId !== primaryDish.dishId).slice(0, 2)
-    : [];
+  // Deduplicate extra dishes against the primary dish and each other by normalized display name
+  const extraDishes = (() => {
+    if (!primaryDish) return [];
+    const seenNames = new Set<string>([normalizeDishLabel(primaryDish.name)]);
+    const deduped: typeof matchedDishes = [];
+    for (const dish of matchedDishes) {
+      if (dish.dishId === primaryDish.dishId) continue;
+      const key = normalizeDishLabel(dish.name);
+      if (seenNames.has(key)) continue;
+      seenNames.add(key);
+      deduped.push(dish);
+      if (deduped.length >= 2) break;
+    }
+    return deduped;
+  })();
 
   const stampText =
     evidence.tier === 'confirmed_menu'
@@ -46,6 +85,19 @@ export function RestaurantCard({
       : primaryDish?.name || evidence.matchedItemName || restaurant.cuisineLabel;
 
   const bandPrice = primaryDish?.price ?? evidence.price;
+
+  const displayAddress = formatDisplayAddress(restaurant.address);
+
+  const proofText =
+    primaryDish?.description?.trim() ||
+    (evidence.tier !== 'cuisine_only' && !isBoilerplateIndexSnippet(evidence.snippet)
+      ? evidence.snippet
+      : null);
+
+  const sourceLinkLabel =
+    evidence.sourceLabel === 'Menu Index'
+      ? 'Menu'
+      : evidence.sourceLabel || 'Menu';
 
   return (
     <article
@@ -77,30 +129,50 @@ export function RestaurantCard({
               {restaurant.isOpenNow ? 'Open now' : 'Closed'}
             </span>
           )}
-          {restaurant.todayHours && <span>{restaurant.todayHours}</span>}
+          {restaurant.todayHours && (
+            <span className="place-hours">{restaurant.todayHours}</span>
+          )}
         </div>
 
-        <p className="place-address">{restaurant.address}</p>
+        <p className="place-address">{displayAddress}</p>
 
         {evidence.modifierMatch && modifiers.length > 0 && (
           <span className="modifier-chip">Matches {modifiers[0]}</span>
         )}
 
-        {(primaryDish?.description || (evidence.snippet && evidence.tier !== 'cuisine_only')) && (
-          <p className="proof-line">{primaryDish?.description || evidence.snippet}</p>
-        )}
+        {proofText && <p className="proof-line">{proofText}</p>}
 
         {extraDishes.length > 0 && (
-          <ul className="matched-dishes-list" aria-label="Also matched on menu">
-            {extraDishes.map((dish) => (
-              <li key={dish.dishId} className="matched-dish-item">
-                <span className="matched-dish-name">{dish.name}</span>
-                {dish.price && (
-                  <span className="matched-dish-price">{dish.price}</span>
-                )}
-              </li>
-            ))}
-          </ul>
+          <div className="extra-dishes-wrap">
+            <button
+              type="button"
+              className="extra-dishes-toggle"
+              aria-expanded={showExtraDishes}
+              onClick={(e) => {
+                e.stopPropagation();
+                setShowExtraDishes((open) => !open);
+              }}
+            >
+              <span>
+                +{extraDishes.length} more matching{' '}
+                {extraDishes.length === 1 ? 'dish' : 'dishes'}
+              </span>
+              {showExtraDishes ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+            </button>
+
+            {showExtraDishes && (
+              <ul className="matched-dishes-list" aria-label="More matching dishes">
+                {extraDishes.map((dish) => (
+                  <li key={dish.dishId} className="matched-dish-item">
+                    <span className="matched-dish-name">{dish.name}</span>
+                    {dish.price && (
+                      <span className="matched-dish-price">{dish.price}</span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         )}
 
         <div className="clipping-foot">
@@ -116,7 +188,7 @@ export function RestaurantCard({
                   onClick={(e) => e.stopPropagation()}
                 >
                   <ExternalLink size={12} />
-                  {evidence.sourceLabel || 'Open menu'}
+                  {sourceLinkLabel}
                 </a>
               )}
             <a
@@ -126,7 +198,7 @@ export function RestaurantCard({
               onClick={(e) => e.stopPropagation()}
             >
               <MapPin size={12} />
-              Google Maps
+              Maps
             </a>
           </div>
         </div>

@@ -164,6 +164,25 @@ const CURATED_DISHES: Record<string, CuratedDishProfile> = {
 };
 
 /**
+ * Returns curated Bay Area menu variants for known exact dishes (zero-cost, no LLM).
+ * Used by Tier 0 local index FTS5 strict-AND matching so spelling variants like
+ * "Soup Măng Cua" or "Crab Asparagus Soup" match "súp cua" as exact hits.
+ */
+export function getCuratedDishVariants(rawQuery: string): string[] {
+  const { baseQuery } = extractModifiersFromQuery(rawQuery);
+  const normBase = normalizeText(baseQuery);
+  if (!normBase) return [];
+
+  for (const [key, profile] of Object.entries(CURATED_DISHES)) {
+    const normVariants = profile.variants.map((v) => normalizeText(v));
+    if (normBase === key || normVariants.includes(normBase)) {
+      return profile.variants;
+    }
+  }
+  return [];
+}
+
+/**
  * Offline/mock-only vibe profiles (used ONLY when `skipLlm: true`).
  * Live queries always use the LLM expander so vibes receive full culinary reasoning.
  */

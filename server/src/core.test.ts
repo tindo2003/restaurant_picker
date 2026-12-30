@@ -1163,4 +1163,150 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('tightens exact-dish matching (súp cua), deduplicates same-name dishes, and omits boilerplate snippets', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-precision-test-'));
+    const dbPath = path.join(dir, 'scc-menus-compact.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL, vibe_cues TEXT
+        );
+      `);
+
+      const addSpot = (
+        restName: string,
+        dishes: Array<{ raw: string; canon: string; vec: number[] }>,
+      ) => {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '100 Tully Rd', 'SAN JOSE', '95122', 37.3268, -121.8203, 'official_site') RETURNING id`,
+          )
+          .get(restName) as { id: number };
+        for (const d of dishes) {
+          const dRow = db
+            .prepare(
+              `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+               VALUES (?, ?, ?, 0, 'https://example.com') RETURNING id`,
+            )
+            .get(r.id, d.raw, d.canon) as { id: number };
+          const foldedRaw = d.raw.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+          const foldedCanon = d.canon.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+          db.prepare(
+            `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+             VALUES (?, ?, ?, '', '', '', '')`,
+          ).run(dRow.id, foldedRaw, foldedCanon);
+          const v = new Int8Array(d.vec);
+          db.prepare(
+            `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+             VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+          ).run(
+            dRow.id,
+            `h-${dRow.id}`,
+            new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+            computeL2NormInt8(v),
+          );
+        }
+      };
+
+      // True súp cua spot + unrelated noodle soup on same menu + duplicate raw_name with different canonical_name
+      addSpot('DiLac Cuisine', [
+        { raw: 'Súp Măng Cua Chay', canon: 'Crab & Bamboo Shoots Soup', vec: [100, 10, 0, 0] },
+        { raw: 'Súp Măng Cua Chay', canon: 'Vegetarian Crab Soup', vec: [99, 10, 0, 0] },
+        { raw: 'Mì Tôm Cua', canon: 'Shrimp & Crab Noodle Soup', vec: [95, 20, 0, 0] },
+      ]);
+      // Spelled "Soup" instead of "Súp" (matched via curated variant)
+      addSpot('Cha Ca Long Phung', [
+        { raw: 'Soup Măng Cua – Crab Meat w/ Asparagus Soup', canon: 'Crab Meat with Asparagus Soup', vec: [98, 12, 0, 0] },
+      ]);
+      addSpot('Long Phung Restaurant', [
+        { raw: 'Soup Măng Cua – Crab Meat w/ Asparagus Soup', canon: 'Crab Meat with Asparagus Soup', vec: [96, 15, 0, 0] },
+      ]);
+      // Noodle soup + short-token prefix noise that should NOT show up for "súp cua"
+      addSpot('Bun Bo Hue Song Huong', [
+        { raw: 'Bún Riêu Cua Đồng', canon: 'Crab Vermicelli Soup', vec: [97, 14, 0, 0] },
+        { raw: 'Bún Riêu Cua Đồng', canon: 'Savory crab cake tomato noodle soup', vec: [96, 14, 0, 0] },
+      ]);
+      addSpot('La Bodega', [
+        { raw: 'Tarta de Queso de Cuatro Quesos', canon: 'Four Cheese Tart', vec: [20, 90, 0, 0] },
+      ]);
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const qVec = new Int8Array([100, 10, 0, 0]);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      embedQueryFn: async () => ({
+        vector: qVec,
+        l2Norm: computeL2NormInt8(qVec),
+      }),
+      hydeFn: async () => null,
+    });
+
+    try {
+      const res = await idx.searchLocalIndex({
+        query: 'súp cua',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+
+      const names = res.restaurants.map((r) => r.name);
+      expect(names).toContain('DiLac Cuisine');
+      expect(names).toContain('Cha Ca Long Phung');
+      expect(names).toContain('Long Phung Restaurant');
+      // Noodle soups & prefix noise excluded
+      expect(names).not.toContain('Bun Bo Hue Song Huong');
+      expect(names).not.toContain('La Bodega');
+
+      // DiLac should have only 1 deduplicated Súp Măng Cua Chay (no duplicate, no Mì Tôm Cua)
+      const dilac = res.restaurants.find((r) => r.name === 'DiLac Cuisine')!;
+      expect(dilac.matchedDishes.map((d) => d.name)).toEqual(['Súp Măng Cua Chay']);
+
+      // Hydrated evidence omits boilerplate snippet when description is null
+      const hydrated = await hydrateLocalRestaurants(res.restaurants, cache, {
+        skipNetwork: true,
+      });
+      expect(hydrated.restaurants[0].evidence.snippet).toBeNull();
+
+      // Same-name dedupe also works when searching directly for "bún riêu"
+      const rieuRes = await idx.searchLocalIndex({
+        query: 'bún riêu',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      const songHuong = rieuRes.restaurants.find(
+        (r) => r.name === 'Bun Bo Hue Song Huong',
+      )!;
+      expect(songHuong.matchedDishes.length).toBe(1);
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

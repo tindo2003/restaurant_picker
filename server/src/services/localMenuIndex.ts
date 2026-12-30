@@ -15,6 +15,7 @@ import {
   generateHydeQueryExpansion,
   isBedrockConfigured,
 } from './bedrock.js';
+import { getCuratedDishVariants } from './dishExpander.js';
 
 export const SANTA_CLARA_COUNTY_BOUNDS: LocalIndexBounds = {
   minLat: 36.89,
@@ -25,6 +26,27 @@ export const SANTA_CLARA_COUNTY_BOUNDS: LocalIndexBounds = {
 
 const CJK_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
 const CJK_RUN_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g;
+
+// Guards non-noodle exact dish queries (e.g. "súp cua") from matching noodle soups
+// (e.g. Bún Riêu, Bún Bò Huế, Bánh Canh Cua, Mì Tôm Cua, Phở) via OR or vector similarity.
+const NOODLE_CONFLICT_REGEX =
+  /\b(bun\s+(?:bo|rieu|dau|mam|cha|thit|oc|ca|mang|tom|thang)|banh\s+canh|mi\s+(?:tom|quang|xao|vit|hoanh|xa|bo|ga|hai)|mien|hu\s+tieu|pho|ramen|udon|vermicelli|noodle|noodles)\b/i;
+
+function formatFtsTerm(term: string): string {
+  // Avoid prefix-matching short 2-3 char tokens (e.g. "cua"* matching "cuatro", "pho"* matching "photo")
+  return term.length >= 4 ? `"${term}"*` : `"${term}"`;
+}
+
+function countWholeWordMatches(normText: string, terms: string[]): number {
+  if (!normText || terms.length === 0) return 0;
+  let count = 0;
+  for (const term of terms) {
+    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rx = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i');
+    if (rx.test(normText)) count += 1;
+  }
+  return count;
+}
 
 const LOCAL_FTS_STOP_WORDS = new Set([
   'a',
@@ -465,6 +487,7 @@ export class LocalMenuIndex {
 
   private runFtsLeg(params: {
     queries: string[];
+    strictOnlyVariants?: string[];
     lat: number;
     lng: number;
     radiusMiles: number;
@@ -507,84 +530,126 @@ export class LocalMenuIndex {
       box.high.longitude,
     ];
 
-    for (const rawQ of params.queries) {
-      const trimmed = rawQ.trim();
-      if (!trimmed) continue;
+    const runCjkQuery = (cjkTerms: string[], joiner: ' AND ' | ' OR ') => {
+      const matchExpr = cjkTerms
+        .map((t) => `"${t.replace(/"/g, '""')}"`)
+        .join(joiner);
+      return db
+        .prepare(
+          `SELECT
+             d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
+             r.address, r.city, r.postal_code, r.lat, r.lng, r.phone,
+             r.website_url, r.source_type, d.raw_name, d.canonical_name,
+             d.native_name, d.category, d.description, d.price_raw,
+             d.price_min_cents, d.source_url, bm25(dishes_fts_cjk) AS rank
+           FROM dishes_fts_cjk
+           JOIN dishes d ON d.id = dishes_fts_cjk.rowid
+           JOIN restaurants r ON r.id = d.restaurant_id
+           WHERE dishes_fts_cjk MATCH ?
+           ${geoWhere}
+           ORDER BY rank ASC
+           LIMIT ?`,
+        )
+        .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
+    };
+
+    const runLatinQuery = (matchExpr: string) =>
+      db
+        .prepare(
+          `SELECT
+             d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
+             r.address, r.city, r.postal_code, r.lat, r.lng, r.phone,
+             r.website_url, r.source_type, d.raw_name, d.canonical_name,
+             d.native_name, d.category, d.description, d.price_raw,
+             d.price_min_cents, d.source_url,
+             bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
+           FROM dishes_fts
+           JOIN dishes d ON d.id = dishes_fts.rowid
+           JOIN restaurants r ON r.id = d.restaurant_id
+           WHERE dishes_fts MATCH ?
+           ${geoWhere}
+           ORDER BY rank ASC
+           LIMIT ?`,
+        )
+        .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
+
+    const parseLatinTerms = (rawQ: string): string[] => {
+      const latinPart = foldVietnameseD(
+        rawQ.replace(CJK_RUN_REGEX, ' ').trim(),
+      );
+      if (!latinPart) return [];
+      return latinPart
+        .split(/\s+/)
+        .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
+        .filter((t) => t.length > 0);
+    };
+
+    // Pass 1A: Strict AND on primary user queries across all FTS columns
+    const primaryQuerySet = new Set(
+      params.queries.map((q) => q.trim()).filter(Boolean),
+    );
+    for (const trimmed of primaryQuerySet) {
+      if (this.hasCjkTable && CJK_REGEX.test(trimmed)) {
+        const cjkTerms = tokenizeCjkForQuery(trimmed);
+        if (cjkTerms.length > 0) {
+          collect(runCjkQuery(cjkTerms, ' AND '), true);
+        }
+      }
+
+      const terms = parseLatinTerms(trimmed);
+      if (terms.length > 0) {
+        collect(runLatinQuery(terms.map(formatFtsTerm).join(' AND ')), true);
+      }
+    }
+
+    // Pass 1B: Strict AND on curated exact variants restricted to dish-name columns
+    // (prevents broad English aliases like "crab soup" from matching unrelated dish descriptions
+    // such as "Pork & Crab Xiao Long Bao — soup dumplings" or "Caldo Marisquero").
+    for (const rawVariant of params.strictOnlyVariants ?? []) {
+      const trimmed = rawVariant.trim();
+      if (!trimmed || primaryQuerySet.has(trimmed)) continue;
 
       if (this.hasCjkTable && CJK_REGEX.test(trimmed)) {
         const cjkTerms = tokenizeCjkForQuery(trimmed);
         if (cjkTerms.length > 0) {
-          const runCjk = (joiner: ' AND ' | ' OR ') => {
-            const matchExpr = cjkTerms
-              .map((t) => `"${t.replace(/"/g, '""')}"`)
-              .join(joiner);
-            return db
-              .prepare(
-                `SELECT
-                   d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
-                   r.address, r.city, r.postal_code, r.lat, r.lng, r.phone,
-                   r.website_url, r.source_type, d.raw_name, d.canonical_name,
-                   d.native_name, d.category, d.description, d.price_raw,
-                   d.price_min_cents, d.source_url, bm25(dishes_fts_cjk) AS rank
-                 FROM dishes_fts_cjk
-                 JOIN dishes d ON d.id = dishes_fts_cjk.rowid
-                 JOIN restaurants r ON r.id = d.restaurant_id
-                 WHERE dishes_fts_cjk MATCH ?
-                 ${geoWhere}
-                 ORDER BY rank ASC
-                 LIMIT ?`,
-              )
-              .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
-          };
-
-          const beforeCount = ftsScores.size;
-          collect(runCjk(' AND '), true);
-          if (ftsScores.size - beforeCount < 5 && cjkTerms.length >= 2) {
-            collect(runCjk(' OR '), false);
-          }
+          collect(runCjkQuery(cjkTerms, ' AND '), true);
         }
       }
 
-      const latinPart = foldVietnameseD(
-        trimmed.replace(CJK_RUN_REGEX, ' ').trim(),
-      );
-      if (latinPart.length > 0) {
-        const terms = latinPart
-          .split(/\s+/)
-          .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
-          .filter((t) => t.length > 0);
+      const terms = parseLatinTerms(trimmed);
+      if (terms.length > 0) {
+        const innerExpr = terms.map(formatFtsTerm).join(' AND ');
+        collect(
+          runLatinQuery(`{raw_name canonical_name native_name} : (${innerExpr})`),
+          true,
+        );
+      }
+    }
 
-        if (terms.length > 0) {
-          const runLatin = (matchExpr: string) =>
-            db
-              .prepare(
-                `SELECT
-                   d.id AS dish_id, d.restaurant_id, r.name AS restaurant_name,
-                   r.address, r.city, r.postal_code, r.lat, r.lng, r.phone,
-                   r.website_url, r.source_type, d.raw_name, d.canonical_name,
-                   d.native_name, d.category, d.description, d.price_raw,
-                   d.price_min_cents, d.source_url,
-                   bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
-                 FROM dishes_fts
-                 JOIN dishes d ON d.id = dishes_fts.rowid
-                 JOIN restaurants r ON r.id = d.restaurant_id
-                 WHERE dishes_fts MATCH ?
-                 ${geoWhere}
-                 ORDER BY rank ASC
-                 LIMIT ?`,
-              )
-              .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
+    // Pass 2: Relaxed OR ONLY on primary queries if strict AND found < 5 dishes
+    if (ftsScores.size < 5) {
+      for (const rawQ of params.queries) {
+        const trimmed = rawQ.trim();
+        if (!trimmed) continue;
 
-          const beforeCount = ftsScores.size;
-          collect(runLatin(terms.map((t) => `"${t}"*`).join(' AND ')), true);
-          if (ftsScores.size - beforeCount < 5 && terms.length >= 2) {
-            const sig = terms.filter(
-              (t) => t.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(t.toLowerCase()),
+        if (this.hasCjkTable && CJK_REGEX.test(trimmed)) {
+          const cjkTerms = tokenizeCjkForQuery(trimmed);
+          if (cjkTerms.length >= 2) {
+            collect(runCjkQuery(cjkTerms, ' OR '), false);
+          }
+        }
+
+        const terms = parseLatinTerms(trimmed);
+        if (terms.length >= 2) {
+          const sig = terms.filter(
+            (t) => t.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(t.toLowerCase()),
+          );
+          const relaxed = sig.length > 0 ? sig : terms;
+          if (relaxed.length > 0) {
+            collect(
+              runLatinQuery(relaxed.map(formatFtsTerm).join(' OR ')),
+              false,
             );
-            const relaxed = sig.length > 0 ? sig : terms;
-            if (relaxed.length > 0) {
-              collect(runLatin(relaxed.map((t) => `"${t}"*`).join(' OR ')), false);
-            }
           }
         }
       }
@@ -634,15 +699,21 @@ export class LocalMenuIndex {
     const maxRestaurants = params.maxRestaurants ?? config.localIndexMaxHydrate;
     const rrfK = 60;
 
-    // 1. Run FTS5 immediately (~10 ms)
+    // 1. Run FTS5 immediately (~10 ms), including curated exact dish variants for non-vibe queries
     const ftsQueries =
       params.dishes && params.dishes.length > 0 ? params.dishes : [cleanedQuery];
+    const curatedVariants = !isVibe
+      ? Array.from(
+          new Set(ftsQueries.flatMap((q) => getCuratedDishVariants(q))),
+        )
+      : [];
     const {
       rankedDishIds: ftsRanked,
       exactMatchDishIds,
       hydrated,
     } = this.runFtsLeg({
       queries: ftsQueries,
+      strictOnlyVariants: curatedVariants,
       lat: params.lat,
       lng: params.lng,
       radiusMiles: params.radiusMiles,
@@ -869,9 +940,26 @@ export class LocalMenuIndex {
       }
     }
 
+    const queryAllowsNoodles = [...ftsQueries, ...curatedVariants].some((q) =>
+      NOODLE_CONFLICT_REGEX.test(normalizeText(q)),
+    );
+    const significantQueryTerms = Array.from(
+      new Set(
+        ftsQueries
+          .flatMap((q) =>
+            normalizeText(q)
+              .split(/\s+/)
+              .filter(
+                (t) => t.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(t),
+              ),
+          ),
+      ),
+    );
+
     const topDishes = Array.from(rrfByDish.entries())
       .map(([dishId, scores]) => ({
         dishId,
+        isExact: exactMatchDishIds.has(dishId),
         rrf: scores.rrf,
         vecScore: scores.vecScore,
         entry: hydrated.get(dishId),
@@ -881,10 +969,45 @@ export class LocalMenuIndex {
           item,
         ): item is {
           dishId: number;
+          isExact: boolean;
           rrf: number;
           vecScore: number | null;
           entry: { row: RawJoinedDishRow; distMiles: number };
-        } => Boolean(item.entry),
+        } => {
+          if (!item.entry) return false;
+          if (isVibe) return true;
+
+          const { row } = item.entry;
+          const normDishName = normalizeText(
+            `${row.raw_name} ${row.canonical_name} ${row.native_name ?? ''}`,
+          );
+
+          // Reject obvious noodle-dish category mismatches on non-noodle exact dish queries
+          if (!queryAllowsNoodles && NOODLE_CONFLICT_REGEX.test(normDishName)) {
+            return false;
+          }
+
+          if (item.isExact) return true;
+
+          // For non-exact dishes on exact dish queries, require multi-term lexical overlap
+          // or strong semantic similarity so relaxed OR / low-cosine tail noise doesn't leak in.
+          if (significantQueryTerms.length === 0) {
+            return item.vecScore !== null && item.vecScore >= 0.58;
+          }
+          const matchedTerms = countWholeWordMatches(
+            normDishName,
+            significantQueryTerms,
+          );
+          if (matchedTerms >= 2) return true;
+          if (
+            item.vecScore !== null &&
+            item.vecScore >= 0.58 &&
+            (matchedTerms >= 1 || item.vecScore >= 0.68)
+          ) {
+            return true;
+          }
+          return false;
+        },
       )
       .sort((a, b) => {
         if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
@@ -894,10 +1017,13 @@ export class LocalMenuIndex {
       })
       .slice(0, maxDishes);
 
-    // 5. Group top-60 dishes by restaurant (dedupe variants, keep top 1-3 per restaurant)
+    // 5. Group top dishes by restaurant (dedupe by raw/canonical/native name, keep top 1-3 per restaurant)
     const byRestaurant = new Map<
       number,
-      LocalMatchedRestaurant & { seenDishKeys: Set<string> }
+      LocalMatchedRestaurant & {
+        seenDishKeys: Set<string>;
+        hasExactMatch: boolean;
+      }
     >();
 
     for (const item of topDishes) {
@@ -905,7 +1031,15 @@ export class LocalMenuIndex {
       if (row.lat === null || row.lng === null) continue;
 
       const { clusterKey, displayLabel } = buildDishCluster(row);
-      const dedupeKey = canonicalKey(row.canonical_name) || canonicalKey(row.raw_name);
+      const dishKeys = Array.from(
+        new Set(
+          [
+            canonicalKey(row.raw_name),
+            canonicalKey(row.canonical_name),
+            row.native_name ? canonicalKey(row.native_name) : '',
+          ].filter(Boolean),
+        ),
+      );
 
       let rest = byRestaurant.get(row.restaurant_id);
       if (!rest) {
@@ -927,12 +1061,22 @@ export class LocalMenuIndex {
           matchedDishes: [],
           clusterLabels: new Map<string, string>(),
           seenDishKeys: new Set<string>(),
+          hasExactMatch: item.isExact,
         };
         byRestaurant.set(row.restaurant_id, rest);
+      } else if (item.isExact) {
+        rest.hasExactMatch = true;
       }
 
-      if (rest.matchedDishes.length < 3 && !rest.seenDishKeys.has(dedupeKey)) {
-        rest.seenDishKeys.add(dedupeKey);
+      // On exact dish queries, once a restaurant already has exact matches,
+      // do not pad its card with weaker non-exact secondary dishes.
+      if (!isVibe && rest.hasExactMatch && !item.isExact) {
+        continue;
+      }
+
+      const isDuplicate = dishKeys.some((k) => rest!.seenDishKeys.has(k));
+      if (rest.matchedDishes.length < 3 && !isDuplicate) {
+        for (const k of dishKeys) rest.seenDishKeys.add(k);
         rest.matchedDishes.push({
           dishId: row.dish_id,
           name: row.raw_name,
@@ -949,7 +1093,21 @@ export class LocalMenuIndex {
       }
     }
 
-    const rankedRestaurants = Array.from(byRestaurant.values())
+    let restaurantPool = Array.from(byRestaurant.values());
+    if (!isVibe) {
+      const exactRestaurantCount = restaurantPool.filter(
+        (r) => r.hasExactMatch,
+      ).length;
+      if (exactRestaurantCount >= config.localIndexMinMatches) {
+        restaurantPool = restaurantPool.filter(
+          (r) =>
+            r.hasExactMatch ||
+            (r.bestVectorScore !== null && r.bestVectorScore >= 0.62),
+        );
+      }
+    }
+
+    const rankedRestaurants = restaurantPool
       .sort((a, b) => {
         const scoreA = a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
         const scoreB = b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
@@ -957,7 +1115,10 @@ export class LocalMenuIndex {
         return a.distanceMiles - b.distanceMiles;
       })
       .slice(0, maxRestaurants)
-      .map(({ seenDishKeys: _ignored, ...rest }) => rest);
+      .map(
+        ({ seenDishKeys: _ignored, hasExactMatch: _exactIgnored, ...rest }) =>
+          rest,
+      );
 
     // 6. Build grounded dish filter chips (Choice C3) strictly from returned restaurants
     const chips = buildGroundedDishChips(rankedRestaurants);

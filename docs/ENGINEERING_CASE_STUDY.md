@@ -168,3 +168,15 @@ Because county health-permit APIs vary widely (or do not exist), expansion beyon
 1. **Regional read-only SQLite shards** (`bay_area.db`, `la_oc.db`, `san_diego.db`) routed by `(lat, lng)` on a single `t4g.medium` before ever needing Postgres + `pgvector`.
 2. **AWS Bedrock Batch Inference** for 50% token savings and zero RPM throttling at 500k–1.5M+ dish scale.
 3. **Demand-driven auto-growth flywheel:** Logging live-fallback discoveries from user searches into an incremental crawl/embed queue, with `combined_hash` and `text_hash` skipping unchanged menus at `$0`.
+
+---
+
+## 7. Engineering Difficulties & Lessons Learned
+
+### 7.1 Tier 0 Precision Gap & Index Data Sparsity (`scc-menus-compact.db`)
+- **Symptom (`q = "súp cua"`, San Jose 5 mi):** Strict FTS5 `AND` missed spelling variants (`"Soup Măng Cua"`), while `OR` relaxation + bi-encoder RRF returned 18 `"confirmed_menu"` spots including wrong dishes (`Bún Riêu Cua` `0.580`, `Bún Bò Huế` `0.571`, phở `0.568`, plus `"cua"*` → `Cuatro Quesos` and `Sopes`).
+- **Root Causes:**
+  1. *No query-time precision stage:* Bi-encoders capture topical neighborhood (all Vietnamese soups clustered at `0.56–0.59`), not dish equivalence, and rank-only RRF has no relevance floor.
+  2. *Index sparsity & noise:* Across `126,643` main dishes, **50%** (`62,951`) lack descriptions, **59%** (`74,251`) lack `flavor_tags`, and `0` have `vibe_cues`; `@ restaurantName` in `buildDishEmbeddingText` leaks restaurant names into dish vectors; `2,340` duplicate `(restaurant, raw_name)` rows exist (e.g., duplicate `Bún Riêu Cua Đồng` cards); and upstream crawl/extract errors exist (`Bánh Canh` → `"Snail Claypot"`; San Jose `Pho Tay Do`/`Pho Pasteur` crawled from `phopasteurboston.net`).
+- **Lesson & Path Forward:** Dish-specific regexes and curated dictionaries (`NOODLE_CONFLICT_REGEX`, 8-dish map) fix individual cases (18 → 6 clean matches for `"súp cua"`) but do not generalize across cuisines. Replace heuristics with **Retrieve → Rerank** (Bedrock Cross-Encoder or cached fast LLM listwise judge), then address sparsity/bad crawls via offline unique-dish enrichment (`canonical_concept`, `dish_format`, `vibe_cues`) and URL geo-validation on the next index refresh.
+

@@ -1001,22 +1001,48 @@ a:focus-visible {
   font-weight: 700;
 }
 
+.extra-dishes-wrap {
+  margin-top: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.extra-dishes-toggle {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1.5px solid var(--hairline);
+  background: var(--paper-tint);
+  color: var(--ink);
+  font-size: 0.78rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  cursor: pointer;
+}
+
+.extra-dishes-toggle:hover {
+  border-color: var(--ink);
+  background: #fff4cc;
+}
+
 .matched-dishes-list {
   list-style: none;
-  margin: 4px 0 0;
+  margin: 0;
   padding: 7px 9px;
   border: 1.5px solid var(--hairline);
   background: var(--paper-tint);
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 5px;
 }
 
 .matched-dish-item {
   display: flex;
   justify-content: space-between;
   align-items: baseline;
-  gap: 8px;
+  gap: 10px;
   font-size: 0.8rem;
   line-height: 1.35;
 }

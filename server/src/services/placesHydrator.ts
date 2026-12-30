@@ -342,21 +342,17 @@ function buildLocalEvidence(
     );
   });
 
-  const extraCount = Math.max(0, r.matchedDishes.length - 1);
-  const fallbackSnippet =
-    top?.description ||
-    (extraCount > 0
-      ? `Indexed menu match (+${extraCount} more matching dish${extraCount === 1 ? '' : 'es'})`
-      : 'Verified on indexed restaurant menu');
+  const rawDescription = top?.description?.trim() || null;
+  const snippet =
+    rawDescription && rawDescription.length > 180
+      ? `${rawDescription.slice(0, 177).trim()}…`
+      : rawDescription;
 
   return {
     tier: 'confirmed_menu',
     matchedItemName: top?.name || top?.canonicalName || null,
     price: top?.price ?? null,
-    snippet:
-      fallbackSnippet.length > 180
-        ? `${fallbackSnippet.slice(0, 177).trim()}…`
-        : fallbackSnippet,
+    snippet,
     sourceUrl: top?.sourceUrl ?? r.websiteUrl ?? null,
     sourceLabel: 'Menu Index',
     sourceType: 'official_menu',
