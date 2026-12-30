@@ -214,9 +214,11 @@ export function App() {
         .filter(passesDishChip)
         .sort(sortFn);
 
-      const similarList = state.restaurants
+      const similarBeforeChip = state.restaurants
         .filter((r) => r.evidence.tier === 'similar_dish')
-        .filter(passesCommonFilters)
+        .filter(passesCommonFilters);
+
+      const similarList = similarBeforeChip
         .filter(passesDishChip)
         .sort(sortFn);
 
@@ -227,7 +229,7 @@ export function App() {
 
       const pins: VerifiedRestaurant[] = [
         ...verifiedList,
-        ...(verifiedList.length < 3 ? similarList : []),
+        ...similarList,
         ...(showUnverified ? unverifiedList : []),
       ];
 
@@ -236,7 +238,10 @@ export function App() {
         similar: similarList,
         unverified: unverifiedList,
         mapRestaurants: pins,
-        totalGroundedCount: verifiedBeforeChip.length,
+        totalGroundedCount:
+          verifiedBeforeChip.length > 0
+            ? verifiedBeforeChip.length
+            : similarBeforeChip.length,
       };
     }, [
       filters,

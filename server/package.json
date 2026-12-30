@@ -9,7 +9,8 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server/src/index.js",
     "test": "vitest run",
-    "eval": "tsx src/eval/runEval.ts"
+    "eval": "tsx src/eval/runEval.ts",
+    "eval:tier0": "tsx src/eval/runTier0Eval.ts"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.758.0",

@@ -48,6 +48,15 @@ export interface RestaurantPlaceLink {
   matchedAt: number;
 }
 
+export type StageBMode = 'dish' | 'vibe';
+export type StageBVerdict = 'exact' | 'similar' | 'reject';
+
+export interface CachedStageBVerdict {
+  verdict: StageBVerdict;
+  modelId: string;
+  createdAt: number;
+}
+
 export interface DishCacheStore {
   readonly backend: 'sqlite';
   getDishExpansion(
@@ -86,6 +95,21 @@ export interface DishCacheStore {
   ): Promise<void>;
   getPlaceLink(indexerRestaurantId: number): Promise<RestaurantPlaceLink | null>;
   setPlaceLink(indexerRestaurantId: number, googlePlaceId: string): Promise<void>;
+  getStageBVerdicts(
+    normalizedQuery: string,
+    mode: StageBMode,
+    signatureHashes: string[],
+    ttlMs?: number,
+  ): Promise<Map<string, CachedStageBVerdict>>;
+  setStageBVerdicts(
+    normalizedQuery: string,
+    mode: StageBMode,
+    entries: Array<{
+      dishSignatureHash: string;
+      verdict: StageBVerdict;
+      modelId: string;
+    }>,
+  ): Promise<void>;
   close(): void;
 }
 
@@ -185,6 +209,16 @@ export class DishCacheDb implements DishCacheStore {
         indexer_restaurant_id INTEGER PRIMARY KEY,
         google_place_id TEXT NOT NULL,
         matched_at INTEGER NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS stage_b_verdicts (
+        normalized_query TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        dish_signature_hash TEXT NOT NULL,
+        verdict TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        PRIMARY KEY (normalized_query, mode, dish_signature_hash)
       );
     `);
   }
@@ -451,6 +485,85 @@ export class DishCacheDb implements DishCacheStore {
            matched_at = excluded.matched_at`,
       )
       .run(indexerRestaurantId, googlePlaceId, this.now());
+  }
+
+  async getStageBVerdicts(
+    normalizedQuery: string,
+    mode: StageBMode,
+    signatureHashes: string[],
+    ttlMs = 7 * 24 * 60 * 60 * 1000,
+  ): Promise<Map<string, CachedStageBVerdict>> {
+    const out = new Map<string, CachedStageBVerdict>();
+    const key = normalizeText(normalizedQuery);
+    const uniqueHashes = Array.from(new Set(signatureHashes.filter(Boolean)));
+    if (!key || uniqueHashes.length === 0) return out;
+
+    const nowMs = this.now();
+    const CHUNK = 100;
+    for (let i = 0; i < uniqueHashes.length; i += CHUNK) {
+      const chunk = uniqueHashes.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT dish_signature_hash, verdict, model_id, created_at
+           FROM stage_b_verdicts
+           WHERE normalized_query = ? AND mode = ? AND dish_signature_hash IN (${placeholders})`,
+        )
+        .all(key, mode, ...chunk) as Array<{
+        dish_signature_hash: string;
+        verdict: string;
+        model_id: string;
+        created_at: number;
+      }>;
+      for (const row of rows) {
+        if (nowMs - row.created_at > ttlMs) continue;
+        if (
+          row.verdict === 'exact' ||
+          row.verdict === 'similar' ||
+          row.verdict === 'reject'
+        ) {
+          out.set(row.dish_signature_hash, {
+            verdict: row.verdict,
+            modelId: row.model_id,
+            createdAt: row.created_at,
+          });
+        }
+      }
+    }
+    return out;
+  }
+
+  async setStageBVerdicts(
+    normalizedQuery: string,
+    mode: StageBMode,
+    entries: Array<{
+      dishSignatureHash: string;
+      verdict: StageBVerdict;
+      modelId: string;
+    }>,
+  ): Promise<void> {
+    const key = normalizeText(normalizedQuery);
+    if (!key || entries.length === 0) return;
+    const nowMs = this.now();
+    const stmt = this.db.prepare(
+      `INSERT INTO stage_b_verdicts (normalized_query, mode, dish_signature_hash, verdict, model_id, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(normalized_query, mode, dish_signature_hash) DO UPDATE SET
+         verdict = excluded.verdict,
+         model_id = excluded.model_id,
+         created_at = excluded.created_at`,
+    );
+    for (const entry of entries) {
+      if (!entry.dishSignatureHash) continue;
+      stmt.run(
+        key,
+        mode,
+        entry.dishSignatureHash,
+        entry.verdict,
+        entry.modelId,
+        nowMs,
+      );
+    }
   }
 
   close(): void {

@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import type {
@@ -7,15 +8,35 @@ import type {
   MatchedMenuDish,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
-import type { DishCacheStore } from '../db/cache.js';
+import type {
+  DishCacheStore,
+  StageBMode,
+  StageBVerdict,
+} from '../db/cache.js';
 import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
 import { canonicalKey, normalizeText } from '../utils/text.js';
 import {
+  classifyDishCandidatesListwise,
   embedQueryCohereInt8,
   generateHydeQueryExpansion,
   isBedrockConfigured,
+  type StageBCandidateInput,
+  type StageBClassifyParams,
+  type StageBClassifyResult,
 } from './bedrock.js';
-import { getCuratedDishVariants } from './dishExpander.js';
+import {
+  extractModifiersFromQuery,
+  getCuratedDishVariants,
+  stripHoursModifiers,
+} from './dishExpander.js';
+
+export type {
+  StageBCandidateInput,
+  StageBClassifyParams,
+  StageBClassifyResult,
+  StageBMode,
+  StageBVerdict,
+};
 
 export const SANTA_CLARA_COUNTY_BOUNDS: LocalIndexBounds = {
   minLat: 36.89,
@@ -27,25 +48,30 @@ export const SANTA_CLARA_COUNTY_BOUNDS: LocalIndexBounds = {
 const CJK_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]/;
 const CJK_RUN_REGEX = /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g;
 
-// Guards non-noodle exact dish queries (e.g. "súp cua") from matching noodle soups
-// (e.g. Bún Riêu, Bún Bò Huế, Bánh Canh Cua, Mì Tôm Cua, Phở) via OR or vector similarity.
-const NOODLE_CONFLICT_REGEX =
-  /\b(bun\s+(?:bo|rieu|dau|mam|cha|thit|oc|ca|mang|tom|thang)|banh\s+canh|mi\s+(?:tom|quang|xao|vit|hoanh|xa|bo|ga|hai)|mien|hu\s+tieu|pho|ramen|udon|vermicelli|noodle|noodles)\b/i;
-
 function formatFtsTerm(term: string): string {
   // Avoid prefix-matching short 2-3 char tokens (e.g. "cua"* matching "cuatro", "pho"* matching "photo")
   return term.length >= 4 ? `"${term}"*` : `"${term}"`;
 }
 
-function countWholeWordMatches(normText: string, terms: string[]): number {
-  if (!normText || terms.length === 0) return 0;
-  let count = 0;
-  for (const term of terms) {
-    const escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const rx = new RegExp(`(?:^|\\b)${escaped}(?:\\b|$)`, 'i');
-    if (rx.test(normText)) count += 1;
-  }
-  return count;
+/**
+ * Computes a deterministic content-based SHA-256 signature hash for a dish row
+ * (`normalized raw_name | canonical_name | category | description`) so identical
+ * dishes across restaurants share a single Stage B classifier slot and cached
+ * verdicts survive SQLite menu index rebuilds.
+ */
+export function computeDishSignatureHash(dish: {
+  rawName: string;
+  canonicalName: string;
+  category?: string | null;
+  description?: string | null;
+}): string {
+  const payload = [
+    normalizeText(dish.rawName || ''),
+    normalizeText(dish.canonicalName || ''),
+    normalizeText(dish.category || ''),
+    normalizeText(dish.description || ''),
+  ].join(' | ');
+  return crypto.createHash('sha256').update(payload).digest('hex');
 }
 
 const LOCAL_FTS_STOP_WORDS = new Set([
@@ -183,6 +209,7 @@ function buildDishCluster(dish: {
 export interface LocalMatchedRestaurant {
   restaurantId: number;
   placeId: string; // Temporary `local:<id>` until hydrated to Google Place ID
+  matchTier: 'confirmed_menu' | 'similar_dish';
   name: string;
   address: string;
   city: string;
@@ -209,6 +236,10 @@ export interface LocalSearchResult {
   usedVector: boolean;
   usedBedrock: boolean;
   totalDishesMatched: number;
+  confirmedRestaurantCount: number;
+  similarRestaurantCount: number;
+  stageBCacheHits: number;
+  stageBUsed: boolean;
   elapsedMs: number;
 }
 
@@ -222,12 +253,17 @@ export type HydeExpandFn = (
   signal?: AbortSignal,
 ) => Promise<{ hydeText: string; canonicalTitle: string | null; modelId: string } | null>;
 
+export type StageBClassifyFn = (
+  params: StageBClassifyParams,
+) => Promise<StageBClassifyResult | null>;
+
 export interface LocalMenuIndexOptions {
   dbPath?: string | null;
   minCoverageRestaurants?: number;
   cohereModelId?: string;
   embedQueryFn?: QueryEmbedFn;
   hydeFn?: HydeExpandFn;
+  stageBClassifyFn?: StageBClassifyFn;
 }
 
 interface LruHydeEntry {
@@ -238,7 +274,15 @@ interface LruHydeEntry {
   createdAt: number;
 }
 
+interface LruStageBEntry {
+  verdict: StageBVerdict;
+  createdAt: number;
+}
+
 const MAX_LRU_ENTRIES = 256;
+const MAX_STAGE_B_LRU_ENTRIES = 2048;
+const STAGE_B_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const STAGE_B_MAX_SIGNATURES = 40;
 
 interface RawJoinedDishRow {
   dish_id: number;
@@ -266,8 +310,9 @@ interface RawJoinedDishRow {
 /**
  * Track 3 Option 4 Tier 0 Local Menu Index Service.
  * Opens the compacted Santa Clara County SQLite menu DB in read-only mode (`node:sqlite`),
- * runs geo-filtered Dual-FTS5 + pure-Node Int8Array cosine RRF with 7-day HyDE caching,
- * groups top-60 dishes into restaurants with top 1-3 matched items, and emits grounded
+ * runs Stage A geo-filtered Dual-FTS5 + pure-Node Int8Array cosine RRF with 7-day HyDE caching,
+ * classifies deduplicated dish signatures via cached Stage B listwise LLM judging (fail-closed),
+ * groups dishes into `confirmed_menu` and `similar_dish` restaurants, and emits grounded
  * Choice C3 dish filter chips.
  */
 export class LocalMenuIndex {
@@ -277,10 +322,14 @@ export class LocalMenuIndex {
   private readonly cohereModelId: string;
   private readonly embedQueryFn: QueryEmbedFn;
   private readonly hydeFn: HydeExpandFn;
+  private readonly stageBClassifyFn: StageBClassifyFn;
   private readonly hydeLru = new Map<string, LruHydeEntry>();
+  private readonly stageBLru = new Map<string, LruStageBEntry>();
 
   private hasEmbeddingsTable = false;
   private hasCjkTable = false;
+  private ftsBm25Expr = 'bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0)';
+  private ftsVariantColumns = '{raw_name canonical_name native_name}';
   private statusCache: LocalIndexStatus = {
     enabled: false,
     bounds: null,
@@ -305,6 +354,9 @@ export class LocalMenuIndex {
     this.hydeFn =
       options.hydeFn ??
       ((rawQuery, signal) => generateHydeQueryExpansion(rawQuery, { signal }));
+    this.stageBClassifyFn =
+      options.stageBClassifyFn ??
+      ((params) => classifyDishCandidatesListwise(params));
 
     if (this.dbPath && fs.existsSync(this.dbPath)) {
       this.openReadOnly(this.dbPath);
@@ -333,6 +385,36 @@ export class LocalMenuIndex {
 
       this.hasEmbeddingsTable = tableSet.has('dish_embeddings');
       this.hasCjkTable = tableSet.has('dishes_fts_cjk');
+
+      // Dynamically detect 9-column enriched dishes_fts vs legacy 6-column dishes_fts
+      // so bm25() argument count always matches the table schema.
+      try {
+        const ftsCols = db
+          .prepare('PRAGMA table_info(dishes_fts)')
+          .all() as Array<{ name: string }>;
+        const colSet = new Set(ftsCols.map((c) => c.name));
+        if (
+          ftsCols.length === 9 &&
+          colSet.has('canonical_concept') &&
+          colSet.has('aliases_json') &&
+          colSet.has('dish_format')
+        ) {
+          this.ftsBm25Expr =
+            'bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0, 4.5, 3.5, 1.5)';
+          this.ftsVariantColumns =
+            '{raw_name canonical_name native_name canonical_concept aliases_json}';
+        } else if (ftsCols.length === 6) {
+          this.ftsBm25Expr =
+            'bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0)';
+          this.ftsVariantColumns = '{raw_name canonical_name native_name}';
+        } else {
+          this.ftsBm25Expr = 'bm25(dishes_fts)';
+          this.ftsVariantColumns = '{raw_name canonical_name native_name}';
+        }
+      } catch {
+        this.ftsBm25Expr = 'bm25(dishes_fts)';
+        this.ftsVariantColumns = '{raw_name canonical_name native_name}';
+      }
 
       const restStats = db
         .prepare(
@@ -485,6 +567,29 @@ export class LocalMenuIndex {
     this.hydeLru.set(key, entry);
   }
 
+  private getStageBFromLru(key: string): StageBVerdict | null {
+    const entry = this.stageBLru.get(key);
+    if (!entry) return null;
+    if (Date.now() - entry.createdAt > STAGE_B_CACHE_TTL_MS) {
+      this.stageBLru.delete(key);
+      return null;
+    }
+    // Refresh LRU order
+    this.stageBLru.delete(key);
+    this.stageBLru.set(key, entry);
+    return entry.verdict;
+  }
+
+  private setStageBInLru(key: string, entry: LruStageBEntry): void {
+    if (this.stageBLru.has(key)) {
+      this.stageBLru.delete(key);
+    } else if (this.stageBLru.size >= MAX_STAGE_B_LRU_ENTRIES) {
+      const oldestKey = this.stageBLru.keys().next().value;
+      if (oldestKey !== undefined) this.stageBLru.delete(oldestKey);
+    }
+    this.stageBLru.set(key, entry);
+  }
+
   private runFtsLeg(params: {
     queries: string[];
     strictOnlyVariants?: string[];
@@ -562,7 +667,7 @@ export class LocalMenuIndex {
              r.website_url, r.source_type, d.raw_name, d.canonical_name,
              d.native_name, d.category, d.description, d.price_raw,
              d.price_min_cents, d.source_url,
-             bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
+             ${this.ftsBm25Expr} AS rank
            FROM dishes_fts
            JOIN dishes d ON d.id = dishes_fts.rowid
            JOIN restaurants r ON r.id = d.restaurant_id
@@ -602,7 +707,7 @@ export class LocalMenuIndex {
       }
     }
 
-    // Pass 1B: Strict AND on curated exact variants restricted to dish-name columns
+    // Pass 1B: Strict AND on curated exact variants restricted to dish-name/concept columns
     // (prevents broad English aliases like "crab soup" from matching unrelated dish descriptions
     // such as "Pork & Crab Xiao Long Bao — soup dumplings" or "Caldo Marisquero").
     for (const rawVariant of params.strictOnlyVariants ?? []) {
@@ -620,7 +725,7 @@ export class LocalMenuIndex {
       if (terms.length > 0) {
         const innerExpr = terms.map(formatFtsTerm).join(' AND ');
         collect(
-          runLatinQuery(`{raw_name canonical_name native_name} : (${innerExpr})`),
+          runLatinQuery(`${this.ftsVariantColumns} : (${innerExpr})`),
           true,
         );
       }
@@ -687,21 +792,38 @@ export class LocalMenuIndex {
         usedVector: false,
         usedBedrock: false,
         totalDishesMatched: 0,
+        confirmedRestaurantCount: 0,
+        similarRestaurantCount: 0,
+        stageBCacheHits: 0,
+        stageBUsed: false,
         elapsedMs: 0,
       };
     }
 
     const cleanedQuery = params.query.trim();
-    const normQuery = normalizeText(cleanedQuery);
-    const isVibe = !params.dishes?.length && looksLikeVibeQuery(normQuery);
+    const hasSelectedDishes = Boolean(params.dishes && params.dishes.length > 0);
+    const extracted = extractModifiersFromQuery(cleanedQuery);
+    const { strippedQuery: hoursStrippedQuery } = stripHoursModifiers(cleanedQuery);
+    const hasCuratedDish =
+      !hasSelectedDishes && getCuratedDishVariants(cleanedQuery).length > 0;
+    const isVibe =
+      !hasSelectedDishes &&
+      !hasCuratedDish &&
+      looksLikeVibeQuery(normalizeText(hoursStrippedQuery));
+
     const poolSize = 50;
-    const maxDishes = params.maxDishes ?? 60;
+    const maxStageARows = Math.max(params.maxDishes ?? 60, 120);
     const maxRestaurants = params.maxRestaurants ?? config.localIndexMaxHydrate;
     const rrfK = 60;
 
-    // 1. Run FTS5 immediately (~10 ms), including curated exact dish variants for non-vibe queries
-    const ftsQueries =
-      params.dishes && params.dishes.length > 0 ? params.dishes : [cleanedQuery];
+    // 1. Stage A Preprocessing & FTS5 (~10 ms): strip hours & ingredient modifiers
+    // before FTS5 AND/OR queries so menus omitting modifiers still enter Stage A recall,
+    // while keeping curated dish variants as a Stage A recall booster.
+    const ftsQueries = hasSelectedDishes
+      ? params.dishes!.map((d) => extractModifiersFromQuery(d).baseQuery)
+      : isVibe
+        ? [hoursStrippedQuery]
+        : [extracted.baseQuery];
     const curatedVariants = !isVibe
       ? Array.from(
           new Set(ftsQueries.flatMap((q) => getCuratedDishVariants(q))),
@@ -727,11 +849,18 @@ export class LocalMenuIndex {
     let hydeCacheHit = false;
     let usedBedrock = false;
 
+    const embedQueryText = hasSelectedDishes
+      ? ftsQueries.join(' ')
+      : isVibe
+        ? hoursStrippedQuery
+        : extracted.baseQuery;
+    const normEmbedQuery = normalizeText(embedQueryText);
+
     const canUseVectors =
       this.hasEmbeddingsTable && this.statusCache.embeddedDishCount > 0;
-    const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${this.cohereModelId}::${normQuery}`;
+    const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${this.cohereModelId}::${normEmbedQuery}`;
 
-    if (canUseVectors && cleanedQuery && !params.signal?.aborted) {
+    if (canUseVectors && embedQueryText && !params.signal?.aborted) {
       if (!params.refresh) {
         const lruHit = this.getFromLru(cacheKey);
         if (lruHit) {
@@ -762,13 +891,13 @@ export class LocalMenuIndex {
       // On cache miss, invoke HyDE (for vibes / sparse FTS) + Cohere search_query embedder
       const needsHyde = isVibe || ftsRanked.length < 5;
       if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
-        let textToEmbed = cleanedQuery;
+        let textToEmbed = embedQueryText;
         if (needsHyde) {
-          const hydeRes = await this.hydeFn(cleanedQuery, params.signal);
+          const hydeRes = await this.hydeFn(embedQueryText, params.signal);
           if (hydeRes?.hydeText) {
             hydeText = hydeRes.hydeText;
             canonicalTitle = hydeRes.canonicalTitle;
-            textToEmbed = `${cleanedQuery}. ${hydeRes.hydeText}`;
+            textToEmbed = `${embedQueryText}. ${hydeRes.hydeText}`;
             usedBedrock = true;
           }
         }
@@ -778,7 +907,7 @@ export class LocalMenuIndex {
           if (emb && emb.vector.length > 0) {
             queryVector = emb.vector;
             usedBedrock = true;
-            const storedText = hydeText ?? cleanedQuery;
+            const storedText = hydeText ?? embedQueryText;
             this.setInLru(cacheKey, {
               hydeText: storedText,
               canonicalTitle,
@@ -917,7 +1046,7 @@ export class LocalMenuIndex {
       }
     }
 
-    // 4. Reciprocal Rank Fusion (k = 60) -> top-60 dishes
+    // 4. Stage A Reciprocal Rank Fusion (k = 60) -> dedupe top-40 unique dish signatures
     const rrfByDish = new Map<
       number,
       { rrf: number; vecScore: number | null }
@@ -940,26 +1069,10 @@ export class LocalMenuIndex {
       }
     }
 
-    const queryAllowsNoodles = [...ftsQueries, ...curatedVariants].some((q) =>
-      NOODLE_CONFLICT_REGEX.test(normalizeText(q)),
-    );
-    const significantQueryTerms = Array.from(
-      new Set(
-        ftsQueries
-          .flatMap((q) =>
-            normalizeText(q)
-              .split(/\s+/)
-              .filter(
-                (t) => t.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(t),
-              ),
-          ),
-      ),
-    );
-
-    const topDishes = Array.from(rrfByDish.entries())
+    const rrfCandidates = Array.from(rrfByDish.entries())
       .map(([dishId, scores]) => ({
         dishId,
-        isExact: exactMatchDishIds.has(dishId),
+        isStrictAnd: exactMatchDishIds.has(dishId),
         rrf: scores.rrf,
         vecScore: scores.vecScore,
         entry: hydrated.get(dishId),
@@ -969,158 +1082,352 @@ export class LocalMenuIndex {
           item,
         ): item is {
           dishId: number;
-          isExact: boolean;
+          isStrictAnd: boolean;
           rrf: number;
           vecScore: number | null;
           entry: { row: RawJoinedDishRow; distMiles: number };
-        } => {
-          if (!item.entry) return false;
-          if (isVibe) return true;
-
-          const { row } = item.entry;
-          const normDishName = normalizeText(
-            `${row.raw_name} ${row.canonical_name} ${row.native_name ?? ''}`,
-          );
-
-          // Reject obvious noodle-dish category mismatches on non-noodle exact dish queries
-          if (!queryAllowsNoodles && NOODLE_CONFLICT_REGEX.test(normDishName)) {
-            return false;
-          }
-
-          if (item.isExact) return true;
-
-          // For non-exact dishes on exact dish queries, require multi-term lexical overlap
-          // or strong semantic similarity so relaxed OR / low-cosine tail noise doesn't leak in.
-          if (significantQueryTerms.length === 0) {
-            return item.vecScore !== null && item.vecScore >= 0.58;
-          }
-          const matchedTerms = countWholeWordMatches(
-            normDishName,
-            significantQueryTerms,
-          );
-          if (matchedTerms >= 2) return true;
-          if (
-            item.vecScore !== null &&
-            item.vecScore >= 0.58 &&
-            (matchedTerms >= 1 || item.vecScore >= 0.68)
-          ) {
-            return true;
-          }
-          return false;
-        },
+        } => Boolean(item.entry),
       )
       .sort((a, b) => {
         if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
         const vecDiff = (b.vecScore ?? -1) - (a.vecScore ?? -1);
         if (Math.abs(vecDiff) > 1e-9) return vecDiff;
         return a.entry.distMiles - b.entry.distMiles;
-      })
-      .slice(0, maxDishes);
+      });
 
-    // 5. Group top dishes by restaurant (dedupe by raw/canonical/native name, keep top 1-3 per restaurant)
-    const byRestaurant = new Map<
-      number,
-      LocalMatchedRestaurant & {
-        seenDishKeys: Set<string>;
-        hasExactMatch: boolean;
-      }
-    >();
+    // Deduplicate Stage A candidates by normalized content signature hash (cap 40 unique signatures,
+    // covering 60-100+ raw dish rows in a single Stage B classifier call).
+    const signatureCandidates = new Map<string, StageBCandidateInput>();
+    const stageARows: Array<{
+      dishId: number;
+      isStrictAnd: boolean;
+      rrf: number;
+      vecScore: number | null;
+      signatureHash: string;
+      entry: { row: RawJoinedDishRow; distMiles: number };
+    }> = [];
 
-    for (const item of topDishes) {
-      const { row, distMiles } = item.entry;
-      if (row.lat === null || row.lng === null) continue;
+    for (const item of rrfCandidates) {
+      if (stageARows.length >= maxStageARows) break;
+      const { row } = item.entry;
+      const sigHash = computeDishSignatureHash({
+        rawName: row.raw_name,
+        canonicalName: row.canonical_name,
+        category: row.category,
+        description: row.description,
+      });
 
-      const { clusterKey, displayLabel } = buildDishCluster(row);
-      const dishKeys = Array.from(
-        new Set(
-          [
-            canonicalKey(row.raw_name),
-            canonicalKey(row.canonical_name),
-            row.native_name ? canonicalKey(row.native_name) : '',
-          ].filter(Boolean),
-        ),
-      );
-
-      let rest = byRestaurant.get(row.restaurant_id);
-      if (!rest) {
-        rest = {
-          restaurantId: row.restaurant_id,
-          placeId: `local:${row.restaurant_id}`,
-          name: row.restaurant_name,
-          address: row.address,
-          city: formatCityTitle(row.city),
-          postalCode: row.postal_code,
-          lat: row.lat,
-          lng: row.lng,
-          phone: row.phone,
-          websiteUrl: row.website_url,
-          sourceType: row.source_type,
-          distanceMiles: distMiles,
-          bestRrfScore: item.rrf,
-          bestVectorScore: item.vecScore,
-          matchedDishes: [],
-          clusterLabels: new Map<string, string>(),
-          seenDishKeys: new Set<string>(),
-          hasExactMatch: item.isExact,
-        };
-        byRestaurant.set(row.restaurant_id, rest);
-      } else if (item.isExact) {
-        rest.hasExactMatch = true;
-      }
-
-      // On exact dish queries, once a restaurant already has exact matches,
-      // do not pad its card with weaker non-exact secondary dishes.
-      if (!isVibe && rest.hasExactMatch && !item.isExact) {
-        continue;
-      }
-
-      const isDuplicate = dishKeys.some((k) => rest!.seenDishKeys.has(k));
-      if (rest.matchedDishes.length < 3 && !isDuplicate) {
-        for (const k of dishKeys) rest.seenDishKeys.add(k);
-        rest.matchedDishes.push({
-          dishId: row.dish_id,
-          name: row.raw_name,
+      if (!signatureCandidates.has(sigHash)) {
+        if (signatureCandidates.size >= STAGE_B_MAX_SIGNATURES) {
+          continue;
+        }
+        signatureCandidates.set(sigHash, {
+          id: String(signatureCandidates.size + 1),
+          signatureHash: sigHash,
+          rawName: row.raw_name,
           canonicalName: row.canonical_name,
           nativeName: row.native_name,
-          price: row.price_raw,
+          category: row.category,
           description: row.description,
-          sourceUrl: row.source_url,
-          clusterKey,
         });
-        if (!rest.clusterLabels.has(clusterKey)) {
-          rest.clusterLabels.set(clusterKey, displayLabel);
+      }
+
+      stageARows.push({ ...item, signatureHash: sigHash });
+    }
+
+    // 5. Stage B Listwise LLM Classifier (LRU -> SQLite 7-day TTL -> Bedrock, FAIL-CLOSED)
+    const stageBMode: StageBMode = isVibe ? 'vibe' : 'dish';
+    const stageBRawQuery = hasSelectedDishes
+      ? params.dishes!.join(' or ')
+      : cleanedQuery;
+    const stageBBaseQuery = hasSelectedDishes
+      ? ftsQueries.join(' or ')
+      : isVibe
+        ? hoursStrippedQuery
+        : extracted.baseQuery;
+    const stageBModifiers = hasSelectedDishes
+      ? Array.from(
+          new Set(
+            params.dishes!.flatMap((d) => extractModifiersFromQuery(d).modifiers),
+          ),
+        )
+      : isVibe
+        ? extracted.openLateRequested
+          ? ['open late']
+          : []
+        : extracted.modifiers;
+    const stageBQueryKey = hasSelectedDishes
+      ? normalizeText(
+          [...params.dishes!]
+            .map((d) => normalizeText(stripHoursModifiers(d).strippedQuery))
+            .sort()
+            .join(' | '),
+        )
+      : normalizeText(hoursStrippedQuery);
+
+    const verdictBySig = new Map<string, StageBVerdict>();
+    let stageBCacheHits = 0;
+    let stageBUsed = false;
+    let stageBFailed = false;
+
+    const allSigHashes = Array.from(signatureCandidates.keys());
+    if (allSigHashes.length > 0 && stageBQueryKey) {
+      const missingAfterLru: string[] = [];
+
+      if (!params.refresh) {
+        for (const sigHash of allSigHashes) {
+          const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
+          const hit = this.getStageBFromLru(lruKey);
+          if (hit) {
+            verdictBySig.set(sigHash, hit);
+            stageBCacheHits += 1;
+          } else {
+            missingAfterLru.push(sigHash);
+          }
+        }
+
+        if (missingAfterLru.length > 0) {
+          const dbHits = await params.cache.getStageBVerdicts(
+            stageBQueryKey,
+            stageBMode,
+            missingAfterLru,
+            STAGE_B_CACHE_TTL_MS,
+          );
+          for (const [sigHash, cached] of dbHits.entries()) {
+            verdictBySig.set(sigHash, cached.verdict);
+            stageBCacheHits += 1;
+            const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
+            this.setStageBInLru(lruKey, {
+              verdict: cached.verdict,
+              createdAt: cached.createdAt,
+            });
+          }
         }
       }
-    }
 
-    let restaurantPool = Array.from(byRestaurant.values());
-    if (!isVibe) {
-      const exactRestaurantCount = restaurantPool.filter(
-        (r) => r.hasExactMatch,
-      ).length;
-      if (exactRestaurantCount >= config.localIndexMinMatches) {
-        restaurantPool = restaurantPool.filter(
-          (r) =>
-            r.hasExactMatch ||
-            (r.bestVectorScore !== null && r.bestVectorScore >= 0.62),
-        );
+      const uncachedCandidates: StageBCandidateInput[] = [];
+      for (const [sigHash, cand] of signatureCandidates.entries()) {
+        if (!verdictBySig.has(sigHash)) {
+          uncachedCandidates.push({
+            ...cand,
+            id: String(uncachedCandidates.length + 1),
+          });
+        }
+      }
+
+      if (uncachedCandidates.length === 0) {
+        stageBUsed = true;
+      } else if (!params.skipLlm && !params.signal?.aborted) {
+        let stageBRes: StageBClassifyResult | null = null;
+        try {
+          stageBRes = await this.stageBClassifyFn({
+            rawQuery: stageBRawQuery,
+            baseQuery: stageBBaseQuery,
+            modifiers: stageBModifiers,
+            mode: stageBMode,
+            candidates: uncachedCandidates,
+            signal: params.signal,
+          });
+        } catch (err) {
+          if (!params.signal?.aborted) {
+            console.warn(
+              '[local-menu-index] Stage B classifier threw; failing closed:',
+              err instanceof Error ? err.message : String(err),
+            );
+          }
+          stageBRes = null;
+        }
+
+        if (stageBRes && stageBRes.verdicts.size > 0) {
+          usedBedrock = true;
+          stageBUsed = true;
+          const nowMs = Date.now();
+          const toPersist: Array<{
+            dishSignatureHash: string;
+            verdict: StageBVerdict;
+            modelId: string;
+          }> = [];
+          for (const [sigHash, verdict] of stageBRes.verdicts.entries()) {
+            if (!signatureCandidates.has(sigHash)) continue;
+            verdictBySig.set(sigHash, verdict);
+            const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
+            this.setStageBInLru(lruKey, { verdict, createdAt: nowMs });
+            toPersist.push({
+              dishSignatureHash: sigHash,
+              verdict,
+              modelId: stageBRes.modelId,
+            });
+          }
+          if (toPersist.length > 0) {
+            await params.cache.setStageBVerdicts(
+              stageBQueryKey,
+              stageBMode,
+              toPersist,
+            );
+          }
+        } else {
+          stageBFailed = true;
+          stageBUsed = false;
+        }
+      } else {
+        // skipLlm: true or aborted with uncached candidates -> fail closed
+        stageBFailed = true;
+        stageBUsed = false;
       }
     }
 
+    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise)
+    type ClassifiedDishRow = (typeof stageARows)[number] & {
+      verdict: 'exact' | 'similar';
+    };
+    const classifiedDishes: ClassifiedDishRow[] = [];
+    for (const item of stageARows) {
+      let verdict: StageBVerdict;
+      const known = verdictBySig.get(item.signatureHash);
+      if (known) {
+        verdict = known;
+      } else if (stageBFailed) {
+        verdict = !isVibe && item.isStrictAnd ? 'exact' : 'reject';
+      } else {
+        verdict = 'reject';
+      }
+      if (verdict === 'exact' || verdict === 'similar') {
+        classifiedDishes.push({ ...item, verdict });
+      }
+    }
+
+    // 6. Per-restaurant grouping:
+    // - Restaurants with >= 1 `exact` dish get `matchTier: 'confirmed_menu'` and ONLY keep `exact` dishes.
+    // - Restaurants with only `similar` dishes get `matchTier: 'similar_dish'`.
+    // - Restaurants with only `reject` dishes are excluded.
+    interface RestaurantBucket {
+      baseRow: RawJoinedDishRow;
+      distMiles: number;
+      exactItems: ClassifiedDishRow[];
+      similarItems: ClassifiedDishRow[];
+    }
+    const buckets = new Map<number, RestaurantBucket>();
+
+    for (const item of classifiedDishes) {
+      const { row, distMiles } = item.entry;
+      if (row.lat === null || row.lng === null) continue;
+      let bucket = buckets.get(row.restaurant_id);
+      if (!bucket) {
+        bucket = {
+          baseRow: row,
+          distMiles,
+          exactItems: [],
+          similarItems: [],
+        };
+        buckets.set(row.restaurant_id, bucket);
+      }
+      if (item.verdict === 'exact') {
+        bucket.exactItems.push(item);
+      } else {
+        bucket.similarItems.push(item);
+      }
+    }
+
+    const restaurantPool: LocalMatchedRestaurant[] = [];
+    for (const bucket of buckets.values()) {
+      const hasExact = bucket.exactItems.length > 0;
+      const winningItems = hasExact ? bucket.exactItems : bucket.similarItems;
+      if (winningItems.length === 0) continue;
+
+      const matchTier: 'confirmed_menu' | 'similar_dish' = hasExact
+        ? 'confirmed_menu'
+        : 'similar_dish';
+      const seenDishKeys = new Set<string>();
+      const matchedDishes: MatchedMenuDish[] = [];
+      const clusterLabels = new Map<string, string>();
+      let bestRrfScore = -Infinity;
+      let bestVectorScore: number | null = null;
+
+      for (const item of winningItems) {
+        if (item.rrf > bestRrfScore) bestRrfScore = item.rrf;
+        if (
+          item.vecScore !== null &&
+          (bestVectorScore === null || item.vecScore > bestVectorScore)
+        ) {
+          bestVectorScore = item.vecScore;
+        }
+        const { row } = item.entry;
+        const { clusterKey, displayLabel } = buildDishCluster(row);
+        const dishKeys = Array.from(
+          new Set(
+            [
+              canonicalKey(row.raw_name),
+              canonicalKey(row.canonical_name),
+              row.native_name ? canonicalKey(row.native_name) : '',
+            ].filter(Boolean),
+          ),
+        );
+        const isDuplicate = dishKeys.some((k) => seenDishKeys.has(k));
+        if (matchedDishes.length < 3 && !isDuplicate) {
+          for (const k of dishKeys) seenDishKeys.add(k);
+          matchedDishes.push({
+            dishId: row.dish_id,
+            name: row.raw_name,
+            canonicalName: row.canonical_name,
+            nativeName: row.native_name,
+            price: row.price_raw,
+            description: row.description,
+            sourceUrl: row.source_url,
+            clusterKey,
+          });
+          if (!clusterLabels.has(clusterKey)) {
+            clusterLabels.set(clusterKey, displayLabel);
+          }
+        }
+      }
+
+      if (matchedDishes.length === 0) continue;
+      const { baseRow, distMiles } = bucket;
+      restaurantPool.push({
+        restaurantId: baseRow.restaurant_id,
+        placeId: `local:${baseRow.restaurant_id}`,
+        matchTier,
+        name: baseRow.restaurant_name,
+        address: baseRow.address,
+        city: formatCityTitle(baseRow.city),
+        postalCode: baseRow.postal_code,
+        lat: baseRow.lat!,
+        lng: baseRow.lng!,
+        phone: baseRow.phone,
+        websiteUrl: baseRow.website_url,
+        sourceType: baseRow.source_type,
+        distanceMiles: distMiles,
+        bestRrfScore,
+        bestVectorScore,
+        matchedDishes,
+        clusterLabels,
+      });
+    }
+
+    // Order `confirmed_menu` restaurants strictly ahead of `similar_dish` restaurants
     const rankedRestaurants = restaurantPool
       .sort((a, b) => {
-        const scoreA = a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
-        const scoreB = b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
+        if (a.matchTier !== b.matchTier) {
+          return a.matchTier === 'confirmed_menu' ? -1 : 1;
+        }
+        const scoreA =
+          a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
+        const scoreB =
+          b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
         if (Math.abs(scoreB - scoreA) > 1e-6) return scoreB - scoreA;
         return a.distanceMiles - b.distanceMiles;
       })
-      .slice(0, maxRestaurants)
-      .map(
-        ({ seenDishKeys: _ignored, hasExactMatch: _exactIgnored, ...rest }) =>
-          rest,
-      );
+      .slice(0, maxRestaurants);
 
-    // 6. Build grounded dish filter chips (Choice C3) strictly from returned restaurants
+    const confirmedRestaurantCount = rankedRestaurants.filter(
+      (r) => r.matchTier === 'confirmed_menu',
+    ).length;
+    const similarRestaurantCount = rankedRestaurants.filter(
+      (r) => r.matchTier === 'similar_dish',
+    ).length;
+
+    // 7. Build grounded dish filter chips (Choice C3) from confirmed_menu restaurants only
+    // (falling back to similar_dish only when confirmed_menu is empty)
     const chips = buildGroundedDishChips(rankedRestaurants);
 
     return {
@@ -1132,7 +1439,11 @@ export class LocalMenuIndex {
       hydeCacheHit,
       usedVector,
       usedBedrock,
-      totalDishesMatched: topDishes.length,
+      totalDishesMatched: classifiedDishes.length,
+      confirmedRestaurantCount,
+      similarRestaurantCount,
+      stageBCacheHits,
+      stageBUsed,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     };
   }
@@ -1157,13 +1468,19 @@ function formatCityTitle(city: string): string {
 
 /**
  * Builds Choice C3 grounded dish filter chips from returned local restaurants.
- * Every chip is guaranteed to match at least 1 returned restaurant (`placeIds.length >= 1`).
+ * Uses `confirmed_menu` restaurants ONLY (falling back to `similar_dish` ONLY when
+ * `confirmed_menu` is empty). Every chip is guaranteed to match at least 1 returned restaurant.
  */
 export function buildGroundedDishChips(
   restaurants: LocalMatchedRestaurant[],
   maxChips = 8,
 ): GroundedDishChip[] {
   if (restaurants.length === 0) return [];
+
+  const confirmedOnly = restaurants.filter(
+    (r) => r.matchTier === 'confirmed_menu',
+  );
+  const chipSource = confirmedOnly.length > 0 ? confirmedOnly : restaurants;
 
   const clusters = new Map<
     string,
@@ -1175,7 +1492,7 @@ export function buildGroundedDishChips(
     }
   >();
 
-  for (const r of restaurants) {
+  for (const r of chipSource) {
     for (const d of r.matchedDishes) {
       const key = d.clusterKey;
       const label = r.clusterLabels.get(key) || d.canonicalName || d.name;

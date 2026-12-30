@@ -1,4 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite';
+import {
+  DISHES_FTS_CJK_CREATE_SQL,
+  DISHES_FTS_COLUMNS,
+  DISHES_FTS_CREATE_SQL,
+  rebuildDishFtsIndexes,
+} from './fts.js';
 
 export function initSchema(db: DatabaseSync): void {
   db.exec(`
@@ -94,31 +100,18 @@ export function initSchema(db: DatabaseSync): void {
       dietary_tags TEXT NOT NULL DEFAULT '[]',
       source_url TEXT NOT NULL,
       source_urls_json TEXT NOT NULL DEFAULT '[]',
-      extracted_at TEXT NOT NULL DEFAULT (datetime('now'))
+      extracted_at TEXT NOT NULL DEFAULT (datetime('now')),
+      canonical_concept TEXT,
+      aliases_json TEXT NOT NULL DEFAULT '[]',
+      dish_format TEXT,
+      vibe_cues TEXT,
+      enriched_at TEXT
     );
 
     CREATE INDEX IF NOT EXISTS idx_dishes_restaurant ON dishes(restaurant_id);
     CREATE INDEX IF NOT EXISTS idx_dishes_addon ON dishes(is_addon);
 
-    -- Primary FTS5 index for English and diacritic-insensitive Latin/Vietnamese search
-    CREATE VIRTUAL TABLE IF NOT EXISTS dishes_fts USING fts5(
-      raw_name,
-      canonical_name,
-      native_name,
-      description,
-      flavor_tags,
-      dietary_tags,
-      content='dishes',
-      content_rowid='id',
-      tokenize='unicode61 remove_diacritics 2'
-    );
-
-    -- Secondary FTS5 index holding space-separated CJK bigrams/unigrams
-    -- so 2-char Chinese/Japanese/Korean queries (e.g. "豆腐", "拉麵", "김치") match natively.
-    CREATE VIRTUAL TABLE IF NOT EXISTS dishes_fts_cjk USING fts5(
-      cjk_tokens,
-      tokenize='unicode61'
-    );
+    ${DISHES_FTS_CJK_CREATE_SQL}
 
     CREATE TABLE IF NOT EXISTS dish_embeddings (
       dish_id INTEGER PRIMARY KEY REFERENCES dishes(id) ON DELETE CASCADE,
@@ -149,12 +142,68 @@ export function initSchema(db: DatabaseSync): void {
   `);
 
   // Non-destructive migration for existing menus.db files created before serpapi_calls
-  const cols = db
+  const metricCols = db
     .prepare(`PRAGMA table_info(run_metrics)`)
     .all() as Array<{ name: string }>;
-  if (!cols.some((c) => c.name === 'serpapi_calls')) {
+  if (!metricCols.some((c) => c.name === 'serpapi_calls')) {
     db.exec(
       `ALTER TABLE run_metrics ADD COLUMN serpapi_calls INTEGER NOT NULL DEFAULT 0;`,
     );
+  }
+
+  // Non-destructive migration for existing menus.db files created before Phase 2 dish enrichment columns
+  const dishCols = new Set(
+    (
+      db.prepare(`PRAGMA table_info(dishes)`).all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  const dishColumnMigrations: Array<{ name: string; ddl: string }> = [
+    { name: 'canonical_concept', ddl: 'ALTER TABLE dishes ADD COLUMN canonical_concept TEXT;' },
+    { name: 'aliases_json', ddl: `ALTER TABLE dishes ADD COLUMN aliases_json TEXT NOT NULL DEFAULT '[]';` },
+    { name: 'dish_format', ddl: 'ALTER TABLE dishes ADD COLUMN dish_format TEXT;' },
+    { name: 'vibe_cues', ddl: 'ALTER TABLE dishes ADD COLUMN vibe_cues TEXT;' },
+    { name: 'enriched_at', ddl: 'ALTER TABLE dishes ADD COLUMN enriched_at TEXT;' },
+  ];
+  for (const mig of dishColumnMigrations) {
+    if (!dishCols.has(mig.name)) {
+      db.exec(mig.ddl);
+    }
+  }
+
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_dishes_enriched ON dishes(enriched_at);
+    CREATE INDEX IF NOT EXISTS idx_dishes_format ON dishes(dish_format);
+  `);
+
+  // Create or migrate dishes_fts to the 9-column schema cleanly
+  const ftsExists = Boolean(
+    db
+      .prepare(
+        `SELECT 1 AS found FROM sqlite_master WHERE type = 'table' AND name = 'dishes_fts'`,
+      )
+      .get(),
+  );
+
+  if (!ftsExists) {
+    db.exec(DISHES_FTS_CREATE_SQL);
+    const dishCountRow = db
+      .prepare(`SELECT COUNT(*) AS cnt FROM dishes`)
+      .get() as { cnt: number };
+    if ((dishCountRow?.cnt ?? 0) > 0) {
+      rebuildDishFtsIndexes(db);
+    }
+  } else {
+    const ftsCols = (
+      db.prepare(`PRAGMA table_info(dishes_fts)`).all() as Array<{ name: string }>
+    ).map((c) => c.name);
+    const expectedCols: readonly string[] = DISHES_FTS_COLUMNS;
+    const schemaMatches =
+      ftsCols.length === expectedCols.length &&
+      ftsCols.every((col, idx) => col === expectedCols[idx]);
+    if (!schemaMatches) {
+      db.exec(`DROP TABLE IF EXISTS dishes_fts;`);
+      db.exec(DISHES_FTS_CREATE_SQL);
+      rebuildDishFtsIndexes(db);
+    }
   }
 }

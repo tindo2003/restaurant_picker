@@ -7,12 +7,15 @@ import {
 } from '@aws-sdk/client-bedrock-runtime';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
+import type { StageBMode, StageBVerdict } from '../db/cache.js';
 import { extractJsonFromText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
   findMatchingCitation,
   type CitationCandidate,
 } from './dishMatcher.js';
+
+export type { StageBMode, StageBVerdict };
 
 let bedrockClient: BedrockRuntimeClient | null = null;
 
@@ -614,4 +617,221 @@ export async function generateHydeQueryExpansion(
     canonicalTitle: parsed?.canonicalTitle?.trim() || null,
     modelId: config.bedrockExpandModelId,
   };
+}
+
+export interface StageBCandidateInput {
+  id: string;
+  signatureHash: string;
+  rawName: string;
+  canonicalName: string;
+  nativeName?: string | null;
+  category?: string | null;
+  description?: string | null;
+}
+
+export interface StageBClassifyParams {
+  rawQuery: string;
+  baseQuery?: string;
+  modifiers?: string[];
+  mode: StageBMode;
+  candidates: StageBCandidateInput[];
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
+export interface StageBClassifyResult {
+  verdicts: Map<string, StageBVerdict>;
+  modelId: string;
+}
+
+function normalizeStageBVerdict(raw: unknown): StageBVerdict | null {
+  if (typeof raw !== 'string') return null;
+  const v = raw.trim().toLowerCase();
+  if (v === 'exact' || v === 'similar' || v === 'reject') return v;
+  return null;
+}
+
+/**
+ * Strictly validates a Stage B JSON payload against the candidate ID -> signatureHash map.
+ * Returns null if malformed or truncated (< 50% of candidates answered) so callers fail closed
+ * or fall back to the secondary Bedrock model.
+ */
+export function parseStageBVerdictsResponse(
+  rawPayload: unknown,
+  candidates: StageBCandidateInput[],
+): Map<string, StageBVerdict> | null {
+  if (!rawPayload || typeof rawPayload !== 'object' || candidates.length === 0) {
+    return null;
+  }
+
+  const idToHash = new Map<string, string>();
+  const validHashes = new Set<string>();
+  for (const c of candidates) {
+    idToHash.set(c.id, c.signatureHash);
+    validHashes.add(c.signatureHash);
+  }
+
+  const verdictsNode = (rawPayload as { verdicts?: unknown }).verdicts;
+  if (!verdictsNode || typeof verdictsNode !== 'object') {
+    return null;
+  }
+
+  const out = new Map<string, StageBVerdict>();
+
+  const record = (rawId: string, rawVerdict: unknown) => {
+    const verdict = normalizeStageBVerdict(rawVerdict);
+    if (!verdict) return;
+    const key = rawId.trim();
+    const sigHash = idToHash.get(key) ?? (validHashes.has(key) ? key : undefined);
+    if (sigHash) {
+      out.set(sigHash, verdict);
+    }
+  };
+
+  if (Array.isArray(verdictsNode)) {
+    for (const item of verdictsNode) {
+      if (!item || typeof item !== 'object') continue;
+      const obj = item as { id?: unknown; verdict?: unknown };
+      if (obj.id !== undefined && obj.id !== null) {
+        record(String(obj.id), obj.verdict);
+      }
+    }
+  } else {
+    for (const [k, v] of Object.entries(verdictsNode as Record<string, unknown>)) {
+      record(k, v);
+    }
+  }
+
+  const minRequired = Math.max(1, Math.ceil(candidates.length * 0.5));
+  if (out.size < minRequired) {
+    return null;
+  }
+
+  return out;
+}
+
+function formatStageBCandidateLine(c: StageBCandidateInput): string {
+  const parts: string[] = [c.rawName.trim() || c.canonicalName.trim()];
+  const canon = c.canonicalName.trim();
+  if (canon && canon.toLowerCase() !== parts[0].toLowerCase()) {
+    parts.push(`canon: ${canon}`);
+  }
+  const native = c.nativeName?.trim();
+  if (
+    native &&
+    native.toLowerCase() !== parts[0].toLowerCase() &&
+    native.toLowerCase() !== canon.toLowerCase()
+  ) {
+    parts.push(`native: ${native}`);
+  }
+  const cat = c.category?.trim();
+  if (cat) {
+    parts.push(`cat: ${cat.slice(0, 48)}`);
+  }
+  const desc = c.description?.trim().replace(/\s+/g, ' ');
+  if (desc) {
+    parts.push(`desc: ${desc.length > 120 ? `${desc.slice(0, 117)}…` : desc}`);
+  }
+  return `${c.id}. ${parts.join(' | ')}`;
+}
+
+/**
+ * Stage B Listwise LLM Classifier for Tier 0 Local Menu Index.
+ * Evaluates up to ~40 deduplicated dish candidates in a single compact Bedrock call
+ * (Claude Haiku 4.5 primary -> Amazon Nova 2 Lite fallback) using mode-aware criteria
+ * (`dish` strict culinary equivalence vs `vibe` thematic/sensory culinary fit).
+ * Returns null on error, timeout, or invalid JSON so callers fail closed.
+ */
+export async function classifyDishCandidatesListwise(
+  params: StageBClassifyParams,
+): Promise<StageBClassifyResult | null> {
+  if (
+    !isBedrockConfigured() ||
+    params.candidates.length === 0 ||
+    params.signal?.aborted
+  ) {
+    return null;
+  }
+
+  const candidateLines = params.candidates
+    .map(formatStageBCandidateLine)
+    .join('\n');
+
+  const systemPrompt =
+    'You are a San Francisco Bay Area multilingual culinary dish classifier. Judge candidate restaurant menu items strictly against the user query. Return ONLY a single valid JSON object with no markdown prose.';
+
+  const modifiersLine =
+    params.modifiers && params.modifiers.length > 0
+      ? `User modifiers/preferences: ${params.modifiers.join(', ')}`
+      : '';
+
+  const criteriaLines =
+    params.mode === 'dish'
+      ? [
+          `User dish query: "${params.rawQuery.trim()}"`,
+          params.baseQuery &&
+          params.baseQuery.trim().toLowerCase() !==
+            params.rawQuery.trim().toLowerCase()
+            ? `Core dish: "${params.baseQuery.trim()}"`
+            : '',
+          modifiersLine,
+          '',
+          'Classify EVERY candidate into strictly one of three verdicts:',
+          '- "exact": The menu item IS the requested dish (allow spelling, diacritic, native/English translation, size/combo, or vegetarian/meat variants of the same dish — e.g. for "súp cua", "Soup Măng Cua", "Súp Măng Cua Chay", and "Crab & Asparagus Soup" are "exact"). If the query includes hours ("open late") or optional toppings ("with quail egg"), still mark the core dish "exact" even when the menu title omits toppings or hours. However, if the user requested a strict dietary/exclusion constraint (e.g. "vegan", "vegetarian", "without pork", "no shrimp") and the item clearly contradicts it, do NOT mark "exact".',
+          '- "similar": A close culinary cousin in the same dish neighborhood or adjacent tradition, NOT the exact dish (e.g. for "súp cua", crab noodle soups like "Bún Riêu Cua" or "Bánh Canh Cua" or Cantonese "Crab & Corn Soup" are "similar").',
+          '- "reject": A different dish, wrong category, unrelated cuisine, or lexical/vector noise (e.g. for "súp cua", "Phở", "Bún Bò Huế", "Tarta de Queso de Cuatro Quesos", "Four Cheese Tart", "Sopes", "Gỏi Cuốn" are "reject").',
+        ]
+      : [
+          `User craving/vibe query: "${params.rawQuery.trim()}"`,
+          modifiersLine,
+          '',
+          'Classify EVERY candidate into strictly one of three verdicts for thematic & sensory culinary fit:',
+          '- "exact": Strong culinary, flavor, texture, temperature, and mood match — a diner with this exact craving would be delighted to order it.',
+          '- "similar": Partial or looser thematic fit — shares some sensory cues or mood, but not a bullseye match.',
+          '- "reject": Unrelated dish, wrong mood/flavor/temperature, or retrieval noise.',
+        ];
+
+  const userPrompt = [
+    ...criteriaLines.filter(Boolean),
+    '',
+    'Candidates:',
+    candidateLines,
+    '',
+    `Return ONLY valid JSON with an entry for every candidate ID listed above:`,
+    `{"verdicts":{"${params.candidates[0].id}":"exact"|"similar"|"reject",...}}`,
+  ].join('\n');
+
+  const maxTokens = Math.max(
+    420,
+    Math.min(1800, params.candidates.length * 26 + 140),
+  );
+  const modelOrder = Array.from(
+    new Set([config.bedrockExpandModelId, config.bedrockFastModelId]),
+  );
+
+  for (const modelId of modelOrder) {
+    if (params.signal?.aborted) return null;
+    const raw = await invokeBedrockJson<unknown>(
+      systemPrompt,
+      userPrompt,
+      maxTokens,
+      {
+        modelOrder: [modelId],
+        signal: params.signal,
+        timeoutMs: params.timeoutMs ?? config.bedrockTimeoutMs,
+        temperature: 0.0,
+      },
+    );
+    const verdicts = parseStageBVerdictsResponse(raw, params.candidates);
+    if (verdicts) {
+      return { verdicts, modelId };
+    }
+    if (!params.signal?.aborted) {
+      console.warn(
+        `[bedrock] Stage B classification returned invalid/incomplete verdicts (${modelId})`,
+      );
+    }
+  }
+
+  return null;
 }

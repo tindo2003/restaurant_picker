@@ -1,9 +1,11 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { MenuStore } from './db/store.js';
+import { DISHES_FTS_COLUMNS } from './db/fts.js';
 import {
   filterAndDedupeSccRecords,
   isNationalFastFoodChain,
@@ -44,7 +46,14 @@ import {
   snapshotLooksExtractable,
 } from './extract/dishExtractor.js';
 import {
+  buildEnrichDishKey,
+  classifyEnrichTier,
+  runEnrichStage,
+  type EnrichInvokeBatchFn,
+} from './enrich/dishEnricher.js';
+import {
   buildDishEmbeddingText,
+  hashEmbeddingText,
   runEmbedStage,
   type EmbedBatchFn,
 } from './embed/dishEmbedder.js';
@@ -1152,8 +1161,8 @@ describe('County-scale hardening — spatial index, semaphore, pre-extract gate,
 });
 
 describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishesHybrid RRF', () => {
-  it('builds deterministic embedding text with canonical_name, native_name, tags, and optional vibe_cues', () => {
-    const text = buildDishEmbeddingText({
+  it('builds deterministic embedding text with canonical_concept, dish_format, vibe_cues, and NO restaurant_name bleed', () => {
+    const baseInput = {
       raw_name: '12. Bún Bò Huế Đặc Biệt',
       canonical_name: 'Spicy Hue Beef Noodle Soup',
       native_name: 'Bún Bò Huế',
@@ -1161,17 +1170,29 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
       description: 'Lemongrass chili beef broth with pork knuckle',
       flavor_tags: ['spicy', 'brothy'],
       dietary_tags: ['beef', 'pork'],
-      vibe_cues: 'fiery comforting rainy day broth',
       restaurant_name: 'Bun Bo Hue An Nam',
+    };
+    const baseText = buildDishEmbeddingText(baseInput);
+    const enrichedText = buildDishEmbeddingText({
+      ...baseInput,
+      canonical_concept: 'Bún Bò Huế',
+      dish_format: 'noodle_soup',
+      vibe_cues: 'fiery comforting rainy day broth',
     });
 
-    assert.match(text, /12\. Bún Bò Huế Đặc Biệt/);
-    assert.match(text, /\(Spicy Hue Beef Noodle Soup\)/);
-    assert.match(text, /\[Noodle Soups\]/);
-    assert.match(text, /flavors: spicy, brothy/);
-    assert.match(text, /dietary: beef, pork/);
-    assert.match(text, /vibe: fiery comforting rainy day broth/);
-    assert.match(text, /@ Bun Bo Hue An Nam$/);
+    assert.match(enrichedText, /12\. Bún Bò Huế Đặc Biệt/);
+    assert.match(enrichedText, /\(Spicy Hue Beef Noodle Soup\)/);
+    assert.match(enrichedText, /concept: Bún Bò Huế/);
+    assert.match(enrichedText, /format: noodle soup/);
+    assert.match(enrichedText, /\[Noodle Soups\]/);
+    assert.match(enrichedText, /flavors: spicy, brothy/);
+    assert.match(enrichedText, /dietary: beef, pork/);
+    assert.match(enrichedText, /vibe: fiery comforting rainy day broth/);
+    // Restaurant name must NEVER bleed into dish embedding text
+    assert.equal(enrichedText.includes('Bun Bo Hue An Nam'), false);
+    assert.equal(enrichedText.includes('@ '), false);
+    // Enriching fields naturally changes text_hash to trigger re-embedding
+    assert.notEqual(hashEmbeddingText(baseText), hashEmbeddingText(enrichedText));
 
     // Avoid duplicating canonical_name when normalized form equals raw_name
     const sameName = buildDishEmbeddingText({
@@ -1180,6 +1201,7 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
       restaurant_name: 'Pho Ha Noi',
     });
     assert.equal(sameName.includes('(Phở Tái)'), false);
+    assert.equal(sameName.includes('Pho Ha Noi'), false);
   });
 
   it('computes accurate Int8Array quantization, L2 norm, and cosine similarity with zero-vector safety', () => {
@@ -1650,6 +1672,721 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
       assert.ok(store.getRestaurantById(hardwareId)?.error_reason?.startsWith('non_restaurant_maps:'));
     } finally {
       store.close();
+    }
+  });
+});
+
+describe('Phase 2 — Schema migration, raw_name dedupe, two-tier enrichment, and DB compaction', () => {
+  it('non-destructively migrates an older 6-column dishes_fts SQLite DB to 9 columns + enrichment columns', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-migrate-test-'));
+    const dbPath = path.join(tmpDir, 'legacy.db');
+    try {
+      // Create a legacy DB with the old 6-column dishes_fts and without enrichment columns on dishes
+      const legacy = new DatabaseSync(dbPath);
+      legacy.exec(`
+        PRAGMA foreign_keys = ON;
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          external_id TEXT NOT NULL UNIQUE,
+          overture_id TEXT,
+          source TEXT NOT NULL DEFAULT 'scc_deh',
+          name TEXT NOT NULL,
+          normalized_name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '',
+          lat REAL, lng REAL, phone TEXT,
+          website_url TEXT, website_source TEXT, source_type TEXT, fallback_url TEXT,
+          is_golden INTEGER NOT NULL DEFAULT 0, golden_note TEXT,
+          crawl_status TEXT NOT NULL DEFAULT 'extracted',
+          last_crawled_at TEXT, error_reason TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE TABLE menu_snapshots (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+          source_url TEXT NOT NULL,
+          source_type TEXT NOT NULL DEFAULT 'official_site',
+          fetch_tier TEXT NOT NULL,
+          raw_text TEXT NOT NULL,
+          content_hash TEXT NOT NULL,
+          char_count INTEGER NOT NULL,
+          cache_path TEXT,
+          page_count INTEGER NOT NULL DEFAULT 1,
+          fetched_at TEXT NOT NULL DEFAULT (datetime('now')),
+          UNIQUE(restaurant_id, source_url)
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+          snapshot_id INTEGER NOT NULL REFERENCES menu_snapshots(id) ON DELETE CASCADE,
+          raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL,
+          native_name TEXT,
+          category TEXT,
+          description TEXT,
+          price_raw TEXT,
+          price_min_cents INTEGER,
+          price_max_cents INTEGER,
+          variants_json TEXT NOT NULL DEFAULT '[]',
+          is_addon INTEGER NOT NULL DEFAULT 0,
+          flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]',
+          source_url TEXT NOT NULL,
+          source_urls_json TEXT NOT NULL DEFAULT '[]',
+          extracted_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE VIRTUAL TABLE dishes_fts_cjk USING fts5(cjk_tokens, tokenize='unicode61');
+
+        INSERT INTO restaurants (id, external_id, name, normalized_name, postal_code)
+        VALUES (1, 'leg-1', 'Legacy Pho House', 'legacy pho house', '95122');
+        INSERT INTO menu_snapshots (id, restaurant_id, source_url, fetch_tier, raw_text, content_hash, char_count)
+        VALUES (1, 1, 'https://legacy.example.com/menu', 'static_html', 'Súp Cua $12.50', 'abc', 15);
+        INSERT INTO dishes (id, restaurant_id, snapshot_id, raw_name, canonical_name, native_name, description, price_raw, price_min_cents, price_max_cents, source_url)
+        VALUES (10, 1, 1, 'Súp Cua', 'Crab Soup', 'Súp Cua', 'Warm crab soup', '$12.50', 1250, 1250, 'https://legacy.example.com/menu');
+        INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+        VALUES (10, 'Sup Cua', 'Crab Soup', 'Sup Cua', 'Warm crab soup', '', '');
+      `);
+      legacy.close();
+
+      // Re-open with MenuStore -> must auto-migrate dishes columns + 9-column dishes_fts & preserve data
+      const store = new MenuStore(dbPath);
+      try {
+        const dishCols = new Set(
+          (store.db.prepare(`PRAGMA table_info(dishes)`).all() as Array<{ name: string }>).map(
+            (c) => c.name,
+          ),
+        );
+        for (const col of ['canonical_concept', 'aliases_json', 'dish_format', 'vibe_cues', 'enriched_at']) {
+          assert.equal(dishCols.has(col), true, `missing migrated column dishes.${col}`);
+        }
+
+        const ftsCols = (
+          store.db.prepare(`PRAGMA table_info(dishes_fts)`).all() as Array<{ name: string }>
+        ).map((c) => c.name);
+        assert.deepEqual(ftsCols, [...DISHES_FTS_COLUMNS]);
+
+        const hits = store.searchDishes('sup cua', { zip: '95122' });
+        assert.equal(hits.length, 1);
+        assert.equal(hits[0].dish_id, 10);
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('deduplicates by normalized raw_name in dedupeDishesAcrossSnapshots and repeatable store.dedupeDishes()', () => {
+    // 1. Extraction-time dedupe when Nova varies canonical_name for identical raw_name
+    const sparse = normalizeRawExtractedItem(
+      {
+        raw_name: 'A1. Súp Măng Cua',
+        canonical_name: 'Crab Soup',
+        description: null,
+        price_raw: null,
+        flavor_tags: ['brothy'],
+      },
+      'https://example.com/lunch',
+    )!;
+    const rich = normalizeRawExtractedItem(
+      {
+        raw_name: 'A1. Súp Măng Cua',
+        canonical_name: 'Vietnamese Crab & Asparagus Soup',
+        native_name: 'Súp Măng Cua',
+        category: 'Appetizers',
+        description: 'Rich silky crabmeat and white asparagus soup topped with quail egg',
+        price_raw: '$13.50',
+        flavor_tags: ['umami', 'silky', 'savory'],
+        dietary_tags: ['seafood'],
+      },
+      'https://example.com/dinner',
+    )!;
+
+    const merged = dedupeDishesAcrossSnapshots([sparse, rich]);
+    assert.equal(merged.length, 1);
+    assert.equal(merged[0].canonical_name, 'Vietnamese Crab & Asparagus Soup');
+    assert.equal(merged[0].native_name, 'Súp Măng Cua');
+    assert.equal(merged[0].price_min_cents, 1350);
+    assert.ok((merged[0].description ?? '').includes('quail egg'));
+    assert.ok(merged[0].flavor_tags.includes('brothy'));
+    assert.ok(merged[0].flavor_tags.includes('umami'));
+    assert.equal(merged[0].source_urls?.length, 2);
+
+    // 2. Repeatable SQLite store.dedupeDishes() preserves richest row, cascades embeddings, rebuilds FTS5
+    const store = new MenuStore(':memory:');
+    try {
+      const rid = store.upsertRestaurant({
+        external_id: 'dup-r1',
+        name: 'Saigon Soup Spot',
+        postal_code: '95122',
+      });
+      const sid = store.upsertSnapshot({
+        restaurant_id: rid,
+        source_url: 'https://saigonsoup.example.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'Súp Cua $13.50',
+        content_hash: sha256('dup-menu'),
+      });
+
+      // Insert 2 duplicate rows with same normalized raw_name but different canonical_name directly
+      store.replaceDishesForRestaurant(rid, sid, sha256('dup-v1'), [
+        {
+          raw_name: 'Súp Cua',
+          canonical_name: 'Crab Soup',
+          native_name: null,
+          category: null,
+          description: null,
+          price_raw: null,
+          price_min_cents: null,
+          price_max_cents: null,
+          variants: [],
+          is_addon: false,
+          flavor_tags: [],
+          dietary_tags: [],
+          source_url: 'https://saigonsoup.example.com/menu',
+        },
+        {
+          raw_name: 'Sup Cua',
+          canonical_name: 'Vietnamese Crab Asparagus Soup',
+          native_name: 'Súp Cua',
+          category: 'Soups',
+          description: 'Silky crabmeat and asparagus soup with quail egg',
+          price_raw: '$13.50',
+          price_min_cents: 1350,
+          price_max_cents: 1350,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['umami', 'silky'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://saigonsoup.example.com/menu',
+        },
+        {
+          raw_name: 'Gỏi Cuốn',
+          canonical_name: 'Fresh Spring Rolls',
+          native_name: 'Gỏi Cuốn',
+          category: 'Appetizers',
+          description: 'Shrimp and pork wrapped in rice paper',
+          price_raw: '$9.50',
+          price_min_cents: 950,
+          price_max_cents: 950,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['fresh'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://saigonsoup.example.com/menu',
+        },
+      ]);
+
+      const beforeDishes = store.getDishesForRestaurant(rid);
+      assert.equal(beforeDishes.length, 3);
+      const sparseRow = beforeDishes.find((d) => d.canonical_name === 'Crab Soup')!;
+      const richRow = beforeDishes.find((d) => d.canonical_name === 'Vietnamese Crab Asparagus Soup')!;
+
+      // Attach embeddings to both duplicate rows to verify ON DELETE CASCADE on dedupe
+      const vec = new Int8Array([50, 50, 0, 0]);
+      store.upsertDishEmbeddingsBatch(
+        [sparseRow.id, richRow.id].map((dish_id) => ({
+          dish_id,
+          model_id: 'cohere.embed-multilingual-v3',
+          dims: 4,
+          text_hash: sha256(String(dish_id)),
+          vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+          l2_norm: computeL2NormInt8(vec),
+        })),
+      );
+      assert.equal(store.getEmbeddingStats().embedded_dishes, 2);
+
+      // Dry-run does not modify DB
+      const drySummary = store.dedupeDishes({ dryRun: true });
+      assert.equal(drySummary.dryRun, true);
+      assert.equal(drySummary.duplicateGroups, 1);
+      assert.equal(drySummary.duplicatesRemoved, 1);
+      assert.equal(store.getDishesForRestaurant(rid).length, 3);
+
+      // Real dedupe keeps richRow, deletes sparseRow, cascades sparseRow's embedding, rebuilds FTS5
+      const applied = store.dedupeDishes({ dryRun: false });
+      assert.equal(applied.dryRun, false);
+      assert.equal(applied.totalDishesBefore, 3);
+      assert.equal(applied.totalDishesAfter, 2);
+      assert.equal(applied.duplicatesRemoved, 1);
+      assert.equal(applied.restaurantsAffected, 1);
+      assert.equal(applied.ftsRebuiltRows, 2);
+
+      const afterDishes = store.getDishesForRestaurant(rid);
+      assert.equal(afterDishes.length, 2);
+      assert.equal(afterDishes.some((d) => d.id === richRow.id), true);
+      assert.equal(afterDishes.some((d) => d.id === sparseRow.id), false);
+      assert.equal(store.getEmbeddingStats().embedded_dishes, 1);
+
+      const ftsHits = store.searchDishes('sup cua');
+      assert.equal(ftsHits.length, 1);
+      assert.equal(ftsHits[0].dish_id, richRow.id);
+
+      // Second run is idempotent (0 removed)
+      const second = store.dedupeDishes();
+      assert.equal(second.duplicatesRemoved, 0);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('routes two-tier enrichment (English+desc -> Nova, non-English/no-desc -> Haiku), validates enum, repairs names, updates FTS aliases, and is idempotent', async () => {
+    // Key normalization strips menu numbers and size suffixes
+    assert.equal(
+      buildEnrichDishKey({ raw_name: 'A1. Phở Tái (Large)', canonical_name: 'Pho Tai' }),
+      'pho tai',
+    );
+    assert.equal(
+      buildEnrichDishKey({ raw_name: '14. Pho Tai Small', canonical_name: 'Rare Beef Pho' }),
+      'pho tai',
+    );
+    assert.equal(
+      buildEnrichDishKey({ raw_name: '#7 - Classic Cheeseburger (Regular)', canonical_name: 'Classic Cheeseburger' }),
+      'classic cheeseburger',
+    );
+
+    // Tier classifier unit checks
+    assert.equal(
+      classifyEnrichTier({
+        raw_name: 'Classic Cheeseburger',
+        canonical_name: 'Classic Cheeseburger',
+        description: 'Angus beef patty with cheddar, lettuce, tomato, and house sauce',
+      }),
+      'tier1_nova',
+    );
+    assert.equal(
+      classifyEnrichTier({
+        raw_name: 'Garlic Fries',
+        canonical_name: 'Garlic Fries',
+        description: null,
+      }),
+      'tier2_haiku',
+    );
+    assert.equal(
+      classifyEnrichTier({
+        raw_name: 'Bánh Canh Cua',
+        canonical_name: 'Snail Claypot',
+        native_name: 'Bánh Canh Cua',
+        description: 'Thick tapioca noodles in rich crab broth',
+      }),
+      'tier2_haiku',
+    );
+    assert.equal(
+      classifyEnrichTier({
+        raw_name: 'Bun Bo Hue',
+        canonical_name: 'Spicy Beef Noodle Soup',
+        description: 'Lemongrass chili beef broth with vermicelli',
+      }),
+      'tier2_haiku',
+    );
+
+    const store = new MenuStore(':memory:');
+    try {
+      const r1 = store.upsertRestaurant({
+        external_id: 'enr-r1',
+        name: 'Bay Area Bistro',
+        postal_code: '95122',
+        is_golden: true,
+      });
+      const r2 = store.upsertRestaurant({
+        external_id: 'enr-r2',
+        name: 'Story Rd Pho',
+        postal_code: '95122',
+        is_golden: true,
+      });
+      const s1 = store.upsertSnapshot({
+        restaurant_id: r1,
+        source_url: 'https://bistro.example.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'menu1',
+        content_hash: sha256('menu1'),
+      });
+      const s2 = store.upsertSnapshot({
+        restaurant_id: r2,
+        source_url: 'https://storypho.example.com/menu',
+        source_type: 'official_site',
+        fetch_tier: 'static_html',
+        raw_text: 'menu2',
+        content_hash: sha256('menu2'),
+      });
+
+      store.replaceDishesForRestaurant(r1, s1, sha256('r1-v1'), [
+        {
+          raw_name: 'Classic Cheeseburger',
+          canonical_name: 'Classic Cheeseburger',
+          native_name: null,
+          category: 'Burgers',
+          description: 'Chargrilled beef patty with sharp cheddar on brioche',
+          price_raw: '$14.50',
+          price_min_cents: 1450,
+          price_max_cents: 1450,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['savory'],
+          dietary_tags: ['beef'],
+          source_url: 'https://bistro.example.com/menu',
+        },
+        {
+          raw_name: 'Garlic Fries',
+          canonical_name: 'Garlic Fries',
+          native_name: null,
+          category: 'Sides',
+          description: null,
+          price_raw: '$6.50',
+          price_min_cents: 650,
+          price_max_cents: 650,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['crispy'],
+          dietary_tags: [],
+          source_url: 'https://bistro.example.com/menu',
+        },
+        {
+          raw_name: 'A1. Bánh Canh Cua (Large)',
+          canonical_name: 'Snail Claypot',
+          native_name: 'Bánh Canh Cua',
+          category: 'Noodles',
+          description: 'Thick udon-like tapioca noodle soup with lump crab',
+          price_raw: '$16.95',
+          price_min_cents: 1695,
+          price_max_cents: 1695,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['brothy', 'rich'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://bistro.example.com/menu',
+        },
+        {
+          raw_name: 'Extra Cheese',
+          canonical_name: 'Extra Cheese',
+          native_name: null,
+          category: 'Add-ons',
+          description: null,
+          price_raw: '$1.50',
+          price_min_cents: 150,
+          price_max_cents: 150,
+          variants: [],
+          is_addon: true,
+          flavor_tags: [],
+          dietary_tags: [],
+          source_url: 'https://bistro.example.com/menu',
+        },
+      ]);
+
+      // Restaurant 2 shares the stripped key `banh canh cua` with Restaurant 1!
+      store.replaceDishesForRestaurant(r2, s2, sha256('r2-v1'), [
+        {
+          raw_name: '12. Banh Canh Cua Small',
+          canonical_name: 'Snail Claypot',
+          native_name: null,
+          category: 'Soups',
+          description: null,
+          price_raw: '$14.95',
+          price_min_cents: 1495,
+          price_max_cents: 1495,
+          variants: [],
+          is_addon: false,
+          flavor_tags: ['savory'],
+          dietary_tags: ['seafood'],
+          source_url: 'https://storypho.example.com/menu',
+        },
+      ]);
+
+      const budget = new BudgetTracker(20, 0);
+
+      // Dry-run does not invoke LLM or mutate rows
+      let callCount = 0;
+      const dryRes = await runEnrichStage(store, budget, {
+        dryRun: true,
+        invokeBatchFn: async () => {
+          callCount++;
+          return { items: [], inputTokens: 0, outputTokens: 0 };
+        },
+      });
+      assert.equal(dryRes.dryRun, true);
+      assert.equal(dryRes.candidateDishRows, 4); // Excludes is_addon = 1
+      assert.equal(dryRes.uniqueDishKeys, 3); // Cheeseburger, Garlic Fries, shared banh canh cua
+      assert.equal(dryRes.tier1NovaKeys, 1);
+      assert.equal(dryRes.tier2HaikuKeys, 2);
+      assert.equal(callCount, 0);
+
+      // Real enrichment with dependency-injected invokeBatchFn
+      const routedTiers = new Map<string, { tier: string; modelId: string }>();
+      const mockInvoke: EnrichInvokeBatchFn = async ({ tier, modelId, items }) => {
+        callCount++;
+        for (const item of items) {
+          routedTiers.set(item.key, { tier, modelId });
+        }
+        return {
+          inputTokens: 400,
+          outputTokens: 200,
+          items: items.map((item) => {
+            if (item.key === 'classic cheeseburger') {
+              return {
+                key: item.key,
+                canonical_concept: 'Cheeseburger',
+                aliases: ['cheeseburger', 'american burger', 'beef burger'],
+                dish_format: 'invalid_enum_value', // Must be safely rejected to null!
+                vibe_cues: 'juicy charred cheesy savory classic comfort burger',
+                repaired_canonical_name: null,
+              };
+            }
+            if (item.key === 'garlic fries') {
+              return {
+                key: item.key,
+                canonical_concept: 'Garlic Fries',
+                aliases: ['garlic french fries', 'crispy garlic fries'],
+                dish_format: 'fried_snack',
+                vibe_cues: 'crispy salty garlicky golden bar snack',
+                repaired_canonical_name: null,
+              };
+            }
+            // banh canh cua
+            return {
+              key: item.key,
+              canonical_concept: 'Bánh Canh Cua',
+              aliases: ['banh canh cua', 'vietnamese crab udon soup', '蟹肉粗麵'],
+              dish_format: 'noodle_soup',
+              vibe_cues: 'thick silky rich umami crab tapioca noodle broth',
+              repaired_canonical_name: 'Vietnamese Crab Tapioca Noodle Soup',
+            };
+          }),
+        };
+      };
+
+      const res = await runEnrichStage(store, budget, {
+        concurrency: 1,
+        invokeBatchFn: mockInvoke,
+      });
+
+      assert.equal(callCount, 2); // 1 Tier 1 Nova batch + 1 Tier 2 Haiku batch
+      assert.equal(routedTiers.get('classic cheeseburger')?.tier, 'tier1_nova');
+      assert.equal(routedTiers.get('garlic fries')?.tier, 'tier2_haiku');
+      assert.equal(routedTiers.get('banh canh cua')?.tier, 'tier2_haiku');
+      assert.ok(routedTiers.get('banh canh cua')?.modelId.includes('haiku'));
+
+      assert.equal(res.enrichedKeys, 3);
+      assert.equal(res.rowsUpdated, 4); // Shared banh canh cua updated BOTH restaurants!
+      assert.equal(res.repairedNames, 1);
+      assert.equal(res.invalidFormatCount, 1);
+      assert.ok(res.ftsRebuiltRows >= 4);
+      assert.ok(res.estimatedCostUsd > 0);
+      assert.equal(budget.inputTokens, 400);
+      assert.equal(budget.outputTokens, 200);
+      assert.equal(budget.haikuInputTokens, 400);
+      assert.equal(budget.haikuOutputTokens, 200);
+      assert.ok(Math.abs(budget.sessionCostUsd - res.estimatedCostUsd) < 1e-9);
+
+      // Verify Haiku 4.5 pricing trips BudgetCapError earlier than Nova 2 Lite rates for identical tokens
+      const novaBudget = new BudgetTracker(0.8, 0);
+      novaBudget.recordUsage(500_000, 100_000); // ~$0.40 at Nova rates -> within $0.80 cap
+      assert.doesNotThrow(() => novaBudget.assertWithinBudget());
+
+      const haikuBudget = new BudgetTracker(0.8, 0);
+      haikuBudget.recordHaikuUsage(500_000, 100_000); // ~$1.00 at Haiku 4.5 rates -> trips $0.80 cap
+      assert.throws(() => haikuBudget.assertWithinBudget(), BudgetCapError);
+
+      // Verify SQLite updates & enum rejection
+      const r1Dishes = store.getDishesForRestaurant(r1);
+      const r2Dishes = store.getDishesForRestaurant(r2);
+      const burger = r1Dishes.find((d) => d.raw_name === 'Classic Cheeseburger')!;
+      const bcc1 = r1Dishes.find((d) => d.raw_name.includes('Bánh Canh Cua'))!;
+      const bcc2 = r2Dishes.find((d) => d.raw_name.includes('Banh Canh Cua'))!;
+
+      assert.equal(burger.dish_format, null); // Invalid enum rejected safely
+      assert.equal(burger.canonical_concept, 'Cheeseburger');
+      assert.ok(burger.enriched_at);
+
+      assert.equal(bcc1.dish_format, 'noodle_soup');
+      assert.equal(bcc1.canonical_name, 'Vietnamese Crab Tapioca Noodle Soup');
+      assert.equal(bcc2.dish_format, 'noodle_soup');
+      assert.equal(bcc2.canonical_name, 'Vietnamese Crab Tapioca Noodle Soup');
+      assert.equal(bcc2.canonical_concept, 'Bánh Canh Cua');
+
+      // Verify FTS5 alias search (both Latin alias and CJK alias!)
+      const aliasHits = store.searchDishes('vietnamese crab udon');
+      assert.equal(aliasHits.length, 2);
+      const cjkAliasHits = store.searchDishes('蟹肉');
+      assert.equal(cjkAliasHits.length, 2);
+      const formatHits = store.searchDishes('fried_snack');
+      assert.equal(formatHits.length, 1);
+      assert.equal(formatHits[0].raw_name, 'Garlic Fries');
+
+      // Idempotency: re-running without --force selects 0 candidates and makes 0 LLM calls
+      const callsBefore = callCount;
+      const rerun = await runEnrichStage(store, budget, {
+        invokeBatchFn: mockInvoke,
+      });
+      assert.equal(rerun.candidateDishRows, 0);
+      assert.equal(callCount, callsBefore);
+
+      // Re-running with --force re-selects all 4 main dishes
+      const forced = await runEnrichStage(store, budget, {
+        force: true,
+        dryRun: true,
+      });
+      assert.equal(forced.candidateDishRows, 4);
+    } finally {
+      store.close();
+    }
+  });
+
+  it('compacts database to deployable runtime-only SQLite artifact omitting menu_snapshots while keeping FTS + vectors', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-compact-test-'));
+    const srcPath = path.join(tmpDir, 'menus.db');
+    const outPath = path.join(tmpDir, 'menus.compact.db');
+    try {
+      const store = new MenuStore(srcPath);
+      try {
+        const rid = store.upsertRestaurant({
+          external_id: 'cmp-1',
+          name: 'Compact Noodle House',
+          address: '100 Story Rd',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.3316,
+          lng: -121.8568,
+        });
+        // Store a bulky 300KB raw menu snapshot to verify meaningful compaction savings
+        const bulkyRaw = 'Súp Cua $12.50\n臭豆腐 Stinky Tofu $11.95\n'.repeat(8000);
+        const sid = store.upsertSnapshot({
+          restaurant_id: rid,
+          source_url: 'https://compact.example.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: bulkyRaw,
+          content_hash: sha256(bulkyRaw),
+        });
+        store.replaceDishesForRestaurant(rid, sid, sha256('cmp-v1'), [
+          {
+            raw_name: 'Súp Cua',
+            canonical_name: 'Vietnamese Crab Soup',
+            native_name: 'Súp Cua',
+            category: 'Soups',
+            description: 'Silky crab soup with quail egg',
+            price_raw: '$12.50',
+            price_min_cents: 1250,
+            price_max_cents: 1250,
+            variants: [],
+            is_addon: false,
+            flavor_tags: ['umami', 'silky'],
+            dietary_tags: ['seafood'],
+            source_url: 'https://compact.example.com/menu',
+            canonical_concept: 'Súp Cua',
+            aliases: ['sup cua', 'crab asparagus soup', '蟹肉羹'],
+            dish_format: 'broth_soup',
+            vibe_cues: 'warm silky savory crab broth',
+            enriched_at: '2026-12-30 00:00:00',
+          },
+        ]);
+        const dish = store.getDishesForRestaurant(rid)[0]!;
+        const vec = new Int8Array([100, 10, 0, 0]);
+        store.upsertDishEmbeddingsBatch([
+          {
+            dish_id: dish.id,
+            model_id: 'cohere.embed-multilingual-v3',
+            dims: 4,
+            text_hash: sha256('cmp-dish'),
+            vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: dish.vibe_cues,
+          },
+        ]);
+        store.recordRunMetrics({
+          run_id: 'cmp-run',
+          stage: 'extract',
+          restaurants_processed: 1,
+          input_tokens: 1000,
+          output_tokens: 500,
+          estimated_cost_usd: 0.01,
+          duration_ms: 500,
+        });
+
+        const summary = store.compactDatabase(outPath);
+        assert.equal(summary.outputPath, path.resolve(outPath));
+        assert.ok(fs.existsSync(outPath));
+        assert.equal(fs.existsSync(`${outPath}-wal`), false);
+        assert.equal(fs.existsSync(`${outPath}-shm`), false);
+        assert.ok(
+          summary.outputBytes < summary.sourceBytes,
+          `expected compacted size (${summary.outputBytes}) < source size (${summary.sourceBytes})`,
+        );
+        assert.equal(summary.counts.restaurants, 1);
+        assert.equal(summary.counts.dishes, 1);
+        assert.equal(summary.counts.mainDishes, 1);
+        assert.equal(summary.counts.dishEmbeddings, 1);
+        assert.equal(summary.counts.dishesFts, 1);
+        assert.equal(summary.counts.dishesFtsCjk, 1);
+      } finally {
+        store.close();
+      }
+
+      // Inspect compacted DB directly with raw read-only DatabaseSync
+      const compactDb = new DatabaseSync(outPath, { readOnly: true });
+      try {
+        const tables = new Set(
+          (
+            compactDb
+              .prepare(`SELECT name FROM sqlite_master WHERE type = 'table'`)
+              .all() as Array<{ name: string }>
+          ).map((t) => t.name),
+        );
+
+        // Runtime tables present
+        assert.equal(tables.has('restaurants'), true);
+        assert.equal(tables.has('dishes'), true);
+        assert.equal(tables.has('dish_embeddings'), true);
+        assert.equal(tables.has('dishes_fts'), true);
+        assert.equal(tables.has('dishes_fts_cjk'), true);
+
+        // Operational tables omitted
+        assert.equal(tables.has('menu_snapshots'), false);
+        assert.equal(tables.has('crawl_jobs'), false);
+        assert.equal(tables.has('extraction_state'), false);
+        assert.equal(tables.has('run_metrics'), false);
+
+        // Foreign keys intact (no dangling FK to menu_snapshots)
+        const fkErrors = compactDb.prepare(`PRAGMA foreign_key_check`).all();
+        assert.equal(fkErrors.length, 0);
+
+        // FTS5 alias search + CJK alias search + vector table all work on compacted artifact
+        const ftsMatch = compactDb
+          .prepare(
+            `SELECT d.canonical_concept, d.dish_format
+             FROM dishes_fts
+             JOIN dishes d ON d.id = dishes_fts.rowid
+             WHERE dishes_fts MATCH '"asparagus"'`,
+          )
+          .all() as Array<{ canonical_concept: string; dish_format: string }>;
+        assert.equal(ftsMatch.length, 1);
+        assert.equal(ftsMatch[0].canonical_concept, 'Súp Cua');
+        assert.equal(ftsMatch[0].dish_format, 'broth_soup');
+
+        const cjkMatch = compactDb
+          .prepare(
+            `SELECT rowid FROM dishes_fts_cjk WHERE dishes_fts_cjk MATCH '"蟹肉"'`,
+          )
+          .all();
+        assert.equal(cjkMatch.length, 1);
+
+        const embRow = compactDb
+          .prepare(`SELECT dims, l2_norm FROM dish_embeddings`)
+          .get() as { dims: number; l2_norm: number };
+        assert.equal(embRow.dims, 4);
+        assert.ok(embRow.l2_norm > 0);
+      } finally {
+        compactDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

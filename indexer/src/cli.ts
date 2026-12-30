@@ -10,9 +10,11 @@ import {
   type OvertureSpatialIndex,
 } from './discover/overture.js';
 import { runResolveStage } from './discover/urlResolver.js';
+import { runGeoAuditStage } from './discover/geoValidator.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
 import { runExtractStage } from './extract/dishExtractor.js';
+import { runEnrichStage } from './enrich/dishEnricher.js';
 import { runEmbedStage } from './embed/dishEmbedder.js';
 import {
   formatHybridQueryResultsTable,
@@ -806,6 +808,7 @@ program
   .option('--model <id>', 'Override Bedrock Cohere embedding model ID', config.cohereEmbedModelId)
   .option('--batch-size <n>', 'Dishes per Bedrock batch (max 96)', String(config.embedBatchSize))
   .option('--delay-ms <ms>', 'Inter-batch pacing delay in milliseconds', String(config.embedBatchDelayMs))
+  .option('--concurrency <n>', 'Parallel Cohere embed workers', '1')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -824,6 +827,7 @@ program
         modelId: opts.model,
         batchSize: parseIntOpt(opts.batchSize),
         batchDelayMs: parseNonNegIntOpt(opts.delayMs),
+        concurrency: parseIntOpt(opts.concurrency),
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -910,6 +914,195 @@ program
           console.log(JSON.stringify({ query: text, elapsedMs, results }, null, 2));
         } else {
           console.log(formatQueryResultsTable(text, results, elapsedMs));
+        }
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
+  .command('dedupe')
+  .description(
+    'Phase 2: Deduplicate (restaurant_id, normalize(raw_name)) duplicate dish rows, preserve richest record, cascade embeddings, and rebuild FTS5',
+  )
+  .option('--dry-run', 'Report duplicate counts and sample groups without modifying SQLite')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = store.dedupeDishes({ dryRun: Boolean(opts.dryRun) });
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const mode = summary.dryRun ? 'DRY RUN' : 'APPLIED';
+        console.log(
+          `[dedupe:${mode}] Dishes: ${summary.totalDishesBefore} -> ${summary.totalDishesAfter} | Duplicate groups: ${summary.duplicateGroups} | Removed: ${summary.duplicatesRemoved} across ${summary.restaurantsAffected} restaurant(s)` +
+            (summary.dryRun ? '' : ` | FTS5 rebuilt: ${summary.ftsRebuiltRows} rows`),
+        );
+        if (summary.sampleDuplicates.length > 0) {
+          console.log('Sample duplicate groups:');
+          for (const s of summary.sampleDuplicates.slice(0, 10)) {
+            console.log(
+              `  rest#${s.restaurant_id} "${s.kept_raw_name}" (kept #${s.kept_dish_id}, removed [${s.removed_dish_ids.join(', ')}])`,
+            );
+          }
+        }
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
+  .command('enrich')
+  .description(
+    'Phase 2: Two-tier offline unique-dish enrichment (Tier 1 Nova 2 Lite for English+description, Tier 2 Claude Haiku 4.5 for non-English/sparse) + FTS5 rebuild',
+  )
+  .option('--limit <n>', 'Limit number of unique dish keys to enrich')
+  .option('--golden-only', 'Only enrich dishes from golden edge-case restaurants')
+  .option('--only-golden', 'Alias for --golden-only')
+  .option('--force', 'Re-enrich dishes even if enriched_at is already set')
+  .option('--dry-run', 'Compute unique dish grouping and Tier 1/Tier 2 split without calling Bedrock or mutating SQLite')
+  .option('--batch-size <n>', 'Unique dishes per LLM batch (1-30)', '22')
+  .option('--concurrency <n>', 'Parallel LLM enrichment workers', '2')
+  .option('--nova-model <id>', 'Override Tier 1 Nova model ID')
+  .option('--haiku-model <id>', 'Override Tier 2 Claude Haiku model ID')
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
+  .option('--json', 'Output raw JSON summary')
+  .action(async (opts) => {
+    const store = openStore(program.opts().db);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const start = Date.now();
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
+    const interrupt = createInterruptController();
+    let enrichedKeys = 0;
+    let estimatedCostUsd = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+
+    try {
+      const summary = await runEnrichStage(store, budget, {
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly || opts.onlyGolden),
+        force: Boolean(opts.force),
+        dryRun: Boolean(opts.dryRun),
+        batchSize: parseIntOpt(opts.batchSize),
+        concurrency: parseIntOpt(opts.concurrency),
+        novaModelId: opts.novaModel,
+        haikuModelId: opts.haikuModel,
+        shouldStop: interrupt.shouldStop,
+        onProgress: opts.json ? undefined : (m) => console.log(m),
+      });
+      enrichedKeys = summary.enrichedKeys;
+      estimatedCostUsd = summary.estimatedCostUsd;
+      inputTokens = summary.novaInputTokens + summary.haikuInputTokens;
+      outputTokens = summary.novaOutputTokens + summary.haikuOutputTokens;
+
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log('\nEnrich summary:', JSON.stringify(summary, null, 2));
+        console.log(
+          `Session enrich cost: $${estimatedCostUsd.toFixed(4)} | Cumulative spend: $${(store.getRunTotals().spendUsd + estimatedCostUsd).toFixed(4)} / $${capUsd.toFixed(2)}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      const recordedIn =
+        inputTokens > 0
+          ? inputTokens
+          : budget.inputTokens + budget.haikuInputTokens;
+      const recordedOut =
+        outputTokens > 0
+          ? outputTokens
+          : budget.outputTokens + budget.haikuOutputTokens;
+      const recordedCost =
+        estimatedCostUsd > 0 ? estimatedCostUsd : budget.sessionCostUsd;
+      if (!opts.dryRun && (enrichedKeys > 0 || recordedCost > 0 || recordedIn > 0)) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'enrich',
+          restaurants_processed: enrichedKeys,
+          input_tokens: recordedIn,
+          output_tokens: recordedOut,
+          grounding_calls: 0,
+          estimated_cost_usd: recordedCost,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
+      store.close();
+    }
+  });
+
+program
+  .command('compact')
+  .description(
+    'Phase 2: Build a clean deployable read-only SQLite artifact (runtime tables only, ANALYZE + VACUUM, omitting menu_snapshots/crawl_jobs/extraction_state/run_metrics)',
+  )
+  .requiredOption('--out <path>', 'Destination path for compacted SQLite database artifact')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = store.compactDatabase(opts.out);
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const toMb = (b: number) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+        console.log(
+          `[compact] ${summary.sourcePath} (${toMb(summary.sourceBytes)}) -> ${summary.outputPath} (${toMb(summary.outputBytes)}) | Saved ${toMb(summary.savedBytes)} (${summary.savedPercent.toFixed(1)}%) in ${(summary.durationMs / 1000).toFixed(2)}s`,
+        );
+        console.log(
+          `  Rows: restaurants=${summary.counts.restaurants}, dishes=${summary.counts.dishes} (main=${summary.counts.mainDishes}), embeddings=${summary.counts.dishEmbeddings}, fts=${summary.counts.dishesFts}, fts_cjk=${summary.counts.dishesFtsCjk}`,
+        );
+        console.log(`  Omitted operational tables: ${summary.omittedTables.join(', ')}`);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
+  .command('audit-geo')
+  .description(
+    'Phase 2: Audit indexed restaurants & snapshots for wrong-city/out-of-state website resolution (dry-run by default; pass --quarantine to purge rejected rows)',
+  )
+  .option('--quarantine', 'Purge website_url, dishes, and snapshots for rejected out-of-state restaurants and reset crawl_status=pending')
+  .option('--limit <n>', 'Limit number of restaurants to inspect')
+  .option('--golden-only', 'Only audit golden edge-case restaurants')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = runGeoAuditStage(store, {
+        quarantine: Boolean(opts.quarantine),
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        onProgress: opts.json ? undefined : (m) => console.log(m),
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const mode = summary.dryRun ? 'DRY RUN' : 'QUARANTINE';
+        console.log(
+          `[audit-geo:${mode}] Inspected=${summary.inspected} | Passed=${summary.passed} | Suspicious=${summary.suspicious} | Rejected=${summary.rejected} | Quarantined=${summary.quarantined} (dishesRemoved=${summary.dishesRemoved}, snapshotsRemoved=${summary.snapshotsRemoved})`,
+        );
+        if (summary.flagged.length > 0) {
+          console.log('Flagged restaurants:');
+          for (const f of summary.flagged) {
+            console.log(
+              `  [${f.verdict.toUpperCase()}] #${f.id} ${f.name} (${f.city}) -> ${f.website_url ?? '(none)'} | dishes=${f.dishCount} | reasons: ${f.reasons.join('; ')}`,
+            );
+          }
         }
       }
     } finally {

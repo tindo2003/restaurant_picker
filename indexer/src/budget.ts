@@ -1,5 +1,25 @@
 import { estimateBedrockCostUsd, estimateEmbedCostUsd } from './config.js';
 
+function envRate(name: string, fallback: number): number {
+  const raw = process.env[name];
+  if (!raw) return fallback;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+}
+
+export const HAIKU_INPUT_USD_PER_1M = envRate('HAIKU_INPUT_USD_PER_1M', 1.0);
+export const HAIKU_OUTPUT_USD_PER_1M = envRate('HAIKU_OUTPUT_USD_PER_1M', 5.0);
+
+export function estimateHaikuCostUsd(
+  inputTokens: number,
+  outputTokens: number,
+): number {
+  return (
+    (Math.max(0, inputTokens) / 1_000_000) * HAIKU_INPUT_USD_PER_1M +
+    (Math.max(0, outputTokens) / 1_000_000) * HAIKU_OUTPUT_USD_PER_1M
+  );
+}
+
 export class BudgetCapError extends Error {
   constructor(
     public readonly spentUsd: number,
@@ -15,6 +35,8 @@ export class BudgetCapError extends Error {
 export class BudgetTracker {
   public inputTokens = 0;
   public outputTokens = 0;
+  public haikuInputTokens = 0;
+  public haikuOutputTokens = 0;
   public groundingCalls = 0;
   public embedTokens = 0;
   private readonly baseSpentUsd: number;
@@ -32,7 +54,9 @@ export class BudgetTracker {
         this.inputTokens,
         this.outputTokens,
         this.groundingCalls,
-      ) + estimateEmbedCostUsd(this.embedTokens)
+      ) +
+      estimateHaikuCostUsd(this.haikuInputTokens, this.haikuOutputTokens) +
+      estimateEmbedCostUsd(this.embedTokens)
     );
   }
 
@@ -54,6 +78,11 @@ export class BudgetTracker {
     this.inputTokens += Math.max(0, inputTokens);
     this.outputTokens += Math.max(0, outputTokens);
     this.groundingCalls += Math.max(0, groundingCalls);
+  }
+
+  public recordHaikuUsage(inputTokens: number, outputTokens: number): void {
+    this.haikuInputTokens += Math.max(0, inputTokens);
+    this.haikuOutputTokens += Math.max(0, outputTokens);
   }
 
   public recordEmbedUsage(tokens: number): void {

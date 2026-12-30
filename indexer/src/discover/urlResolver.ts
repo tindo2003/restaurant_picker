@@ -19,6 +19,12 @@ import {
   matchRestaurantToOverture,
   type OvertureSpatialIndex,
 } from './overture.js';
+import {
+  assessPageGeoFit,
+  assessUrlGeoFit,
+  type GeoAssessment,
+  type GeoTarget,
+} from './geoValidator.js';
 import type { HostSourceType, RestaurantRecord } from '../types.js';
 
 export interface ResolveStageSummary {
@@ -29,6 +35,7 @@ export interface ResolveStageSummary {
   marketplaceOnly: number;
   permanentlyClosed: number;
   noWebsite: number;
+  geoRejected: number;
   failed: number;
   bySourceType: Record<string, number>;
 }
@@ -64,42 +71,182 @@ function extractJsonObject(text: string): Record<string, unknown> | null {
   }
 }
 
-/**
- * Lightweight reachability check (HEAD/GET with 5s timeout) so dead/expired
- * domains (like emelinasrestaurant.com) are skipped in favor of live candidates
- * (like emelinasca.com) before Stage 3.
- */
-async function isUrlReachable(rawUrl: string): Promise<boolean> {
+export interface UrlProbeResult {
+  reachable: boolean;
+  finalUrl: string;
+  geoRejected: boolean;
+  geoAssessment?: GeoAssessment;
+}
+
+const DEFAULT_GEO_PROBE_MAX_BYTES = 64 * 1024;
+const DEFAULT_GEO_PROBE_TIMEOUT_MS = 6000;
+
+async function readBoundedResponseText(
+  res: Response,
+  maxBytes: number,
+): Promise<string> {
+  if (!res.body) {
+    try {
+      const txt = await res.text();
+      return txt.slice(0, maxBytes);
+    } catch {
+      return '';
+    }
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder('utf-8', { fatal: false });
+  let totalBytes = 0;
+  let out = '';
   try {
-    await assertSafeUrl(rawUrl);
-    const res = await fetch(rawUrl, {
+    while (totalBytes < maxBytes) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      const remaining = maxBytes - totalBytes;
+      const slice = value.byteLength > remaining ? value.subarray(0, remaining) : value;
+      totalBytes += slice.byteLength;
+      out += decoder.decode(slice, { stream: true });
+      if (totalBytes >= maxBytes) break;
+    }
+    out += decoder.decode();
+  } catch {
+    // Return partial text read so far
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  return out;
+}
+
+/**
+ * Lightweight reachability + forward-looking geographic validation probe:
+ * 1. Fast URL-only geo check (`assessUrlGeoFit`) rejects obvious wrong-city/out-of-state
+ *    URLs (e.g. `phopasteurboston.net/menu-boston.html`) before making any HTTP call.
+ * 2. Bounded GET (64 KB max, 6s timeout) checks HTTP reachability, final redirected URL,
+ *    and homepage HTML/JSON-LD/ZIP/area-code signals via `assessPageGeoFit`.
+ */
+export async function probeCandidateUrl(
+  rawUrl: string,
+  target?: GeoTarget,
+  options: {
+    fetchFn?: typeof fetch;
+    skipSsrfCheck?: boolean;
+    timeoutMs?: number;
+    maxProbeBytes?: number;
+  } = {},
+): Promise<UrlProbeResult> {
+  if (target) {
+    const urlCheck = assessUrlGeoFit(rawUrl, target);
+    if (urlCheck.verdict === 'reject') {
+      return {
+        reachable: false,
+        finalUrl: rawUrl,
+        geoRejected: true,
+        geoAssessment: urlCheck,
+      };
+    }
+  }
+
+  try {
+    if (!options.skipSsrfCheck) {
+      await assertSafeUrl(rawUrl);
+    }
+    const fetchImpl = options.fetchFn ?? fetch;
+    const res = await fetchImpl(rawUrl, {
       method: 'GET',
       redirect: 'follow',
       headers: {
         'User-Agent': config.browserUserAgent,
         Accept: 'text/html,application/xhtml+xml,*/*;q=0.8',
       },
-      signal: AbortSignal.timeout(6000),
+      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_GEO_PROBE_TIMEOUT_MS),
     });
-    // Cancel body immediately — we only need reachability status
-    await res.body?.cancel().catch(() => {});
+
+    const finalUrl = res.url || rawUrl;
+
+    if (target && finalUrl !== rawUrl) {
+      const redirectCheck = assessUrlGeoFit(finalUrl, target);
+      if (redirectCheck.verdict === 'reject') {
+        await res.body?.cancel().catch(() => {});
+        return {
+          reachable: false,
+          finalUrl,
+          geoRejected: true,
+          geoAssessment: redirectCheck,
+        };
+      }
+    }
+
     // 2xx, 3xx, or 403/406 (WAF/Linktree requiring Playwright) count as live host
-    return res.status < 404 || res.status === 406;
+    const reachable = res.status < 404 || res.status === 406;
+    if (!reachable) {
+      await res.body?.cancel().catch(() => {});
+      return { reachable: false, finalUrl, geoRejected: false };
+    }
+
+    // Do not run HTML geo-reject against WAF/challenge responses or binary media
+    const contentType = (res.headers?.get?.('content-type') ?? '').toLowerCase();
+    const isBinary =
+      contentType.includes('application/pdf') ||
+      contentType.startsWith('image/') ||
+      contentType.startsWith('audio/') ||
+      contentType.startsWith('video/') ||
+      contentType.includes('application/octet-stream');
+
+    if (!target || res.status === 403 || res.status === 406 || isBinary) {
+      await res.body?.cancel().catch(() => {});
+      return { reachable: true, finalUrl, geoRejected: false };
+    }
+
+    const snippet = await readBoundedResponseText(
+      res,
+      options.maxProbeBytes ?? DEFAULT_GEO_PROBE_MAX_BYTES,
+    );
+    if (snippet.trim().length > 0) {
+      const pageCheck = assessPageGeoFit({
+        url: finalUrl,
+        htmlOrText: snippet,
+        target,
+      });
+      if (pageCheck.verdict === 'reject') {
+        return {
+          reachable: false,
+          finalUrl,
+          geoRejected: true,
+          geoAssessment: pageCheck,
+        };
+      }
+      return {
+        reachable: true,
+        finalUrl,
+        geoRejected: false,
+        geoAssessment: pageCheck,
+      };
+    }
+
+    return { reachable: true, finalUrl, geoRejected: false };
   } catch {
-    return false;
+    return { reachable: false, finalUrl: rawUrl, geoRejected: false };
   }
 }
 
-async function pickBestLiveCandidate(
+export async function pickBestLiveCandidate(
   explicitUrls: Array<string | null | undefined>,
   citationUrls: Array<string | null | undefined> = [],
+  options: {
+    target?: GeoTarget;
+    fetchFn?: typeof fetch;
+    skipSsrfCheck?: boolean;
+    onGeoReject?: (url: string, assessment: GeoAssessment) => void;
+  } = {},
 ): Promise<{
   primaryUrl: string | null;
   primaryType: HostSourceType | null;
   fallbackUrl: string | null;
+  geoRejectedCount: number;
 }> {
   const marketplaces: string[] = [];
   const seen = new Set<string>();
+  let geoRejectedCount = 0;
 
   const collectGroup = (rawList: Array<string | null | undefined>) => {
     const crawlable: Array<{ url: string; type: HostSourceType; prio: number }> = [];
@@ -109,6 +256,16 @@ async function pickBestLiveCandidate(
         continue;
       }
       seen.add(normalized);
+
+      if (options.target) {
+        const urlCheck = assessUrlGeoFit(normalized, options.target);
+        if (urlCheck.verdict === 'reject') {
+          geoRejectedCount++;
+          options.onGeoReject?.(normalized, urlCheck);
+          continue;
+        }
+      }
+
       const type = classifyHostSourceType(normalized);
       if (isCrawlableSourceType(type)) {
         crawlable.push({ url: normalized, type, prio: hostPriority(type) });
@@ -125,26 +282,53 @@ async function pickBestLiveCandidate(
   const citationCrawlable = collectGroup(citationUrls);
   const ordered = [...explicitCrawlable, ...citationCrawlable].slice(0, 4);
 
-  // Pick the highest-priority LIVE crawlable URL (capped at 4 probes to avoid sequential stalls)
+  // Pick the highest-priority LIVE & geo-valid crawlable URL (capped at 4 probes to avoid sequential stalls)
   for (const cand of ordered) {
-    if (await isUrlReachable(cand.url)) {
+    const probe = await probeCandidateUrl(cand.url, options.target, {
+      fetchFn: options.fetchFn,
+      skipSsrfCheck: options.skipSsrfCheck,
+    });
+    if (probe.geoRejected) {
+      geoRejectedCount++;
+      if (probe.geoAssessment) {
+        options.onGeoReject?.(cand.url, probe.geoAssessment);
+      }
+      continue;
+    }
+    if (probe.reachable) {
       return {
         primaryUrl: cand.url,
         primaryType: cand.type,
         fallbackUrl: marketplaces[0] ?? null,
+        geoRejectedCount,
       };
     }
-    // If a deep path failed (e.g. /sanjose/index.html), test the root origin too
+    // If a deep path failed (e.g. /sanjose/index.html), test the root origin too (with geo-guard)
     try {
       const u = new URL(cand.url);
       if (u.pathname !== '/' && cand.type === 'official_site') {
         const rootUrl = `${u.origin}/`;
-        if (!seen.has(rootUrl) && (await isUrlReachable(rootUrl))) {
-          return {
-            primaryUrl: rootUrl,
-            primaryType: cand.type,
-            fallbackUrl: marketplaces[0] ?? null,
-          };
+        if (!seen.has(rootUrl)) {
+          seen.add(rootUrl);
+          const rootProbe = await probeCandidateUrl(rootUrl, options.target, {
+            fetchFn: options.fetchFn,
+            skipSsrfCheck: options.skipSsrfCheck,
+          });
+          if (rootProbe.geoRejected) {
+            geoRejectedCount++;
+            if (rootProbe.geoAssessment) {
+              options.onGeoReject?.(rootUrl, rootProbe.geoAssessment);
+            }
+            continue;
+          }
+          if (rootProbe.reachable) {
+            return {
+              primaryUrl: rootUrl,
+              primaryType: cand.type,
+              fallbackUrl: marketplaces[0] ?? null,
+              geoRejectedCount,
+            };
+          }
         }
       }
     } catch {
@@ -156,6 +340,7 @@ async function pickBestLiveCandidate(
     primaryUrl: null,
     primaryType: marketplaces.length > 0 ? 'third_party_marketplace' : null,
     fallbackUrl: marketplaces[0] ?? null,
+    geoRejectedCount,
   };
 }
 
@@ -188,6 +373,7 @@ export async function lookupWebsiteWithNovaGrounding(
     '- Prioritize official websites, Toast/Square/Menufy/Clover/ChowNow/EzCater ordering links, and Linktree pages.',
     '- Do NOT put DoorDash, UberEats, Grubhub, Yelp, or Facebook in official_url or ordering_url.',
     '- Set permanently_closed to true ONLY if search results explicitly indicate this location is permanently closed.',
+    `- Verify the website belongs to the ${cityLabel}, CA location (NOT a same-named restaurant in another city or state such as Boston, New York, Houston, or Seattle).`,
     '- Only return URLs verified in search results for THIS specific business. Never invent a domain.',
   ]
     .filter(Boolean)
@@ -274,6 +460,14 @@ export async function lookupWebsiteWithNovaGrounding(
   };
 }
 
+export type GroundingLookupFn = (
+  restaurant: Pick<
+    RestaurantRecord,
+    'name' | 'address' | 'city' | 'postal_code' | 'phone'
+  >,
+  budget: BudgetTracker,
+) => Promise<GroundingUrlResult>;
+
 export async function runResolveStage(
   store: MenuStore,
   budget: BudgetTracker,
@@ -287,6 +481,9 @@ export async function runResolveStage(
     concurrency?: number;
     preloadedOvertureIndex?: OvertureSpatialIndex | null;
     restaurantIds?: number[];
+    fetchFn?: typeof fetch;
+    skipSsrfCheck?: boolean;
+    lookupGroundingFn?: GroundingLookupFn;
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
@@ -314,6 +511,7 @@ export async function runResolveStage(
     marketplaceOnly: 0,
     permanentlyClosed: 0,
     noWebsite: 0,
+    geoRejected: 0,
     failed: 0,
     bySourceType: {},
   };
@@ -342,7 +540,11 @@ export async function runResolveStage(
     }
   }
 
-  const bedrockClient = options.skipGrounding ? null : createBedrockClient();
+  const bedrockClient =
+    options.skipGrounding || options.lookupGroundingFn
+      ? null
+      : createBedrockClient();
+  const hasGrounding = Boolean(options.lookupGroundingFn || bedrockClient);
   const groundingSemaphore = new AsyncSemaphore(config.groundingConcurrency);
 
   const recordType = (t: HostSourceType | null) => {
@@ -374,16 +576,41 @@ export async function runResolveStage(
 
       store.updateJob(r.id, 'resolve', 'running');
 
+      const geoTarget: GeoTarget = {
+        name: r.name,
+        address: r.address,
+        city: r.city,
+        postal_code: r.postal_code,
+        phone: r.phone,
+        state: 'CA',
+      };
+      const onGeoReject = (url: string, assessment: GeoAssessment) => {
+        summary.geoRejected++;
+        options.onProgress?.(
+          `[resolve:geo-reject] ${r.name} (${r.city}) rejected ${url} [${assessment.reasons.join(', ')}]`,
+        );
+      };
+
       // 1. Try Overture Maps first (free, zero ToS caching conflict, O(1) spatial grid lookup)
       const ovMatch = overtureIndex
         ? matchRestaurantToOverture(r, overtureIndex)
         : null;
+      let ovGeoRejected = false;
 
       if (ovMatch && ovMatch.website_url && isCrawlableSourceType(ovMatch.source_type)) {
-        const verifiedOv = await pickBestLiveCandidate([
-          ovMatch.website_url,
-          ovMatch.fallback_url,
-        ]);
+        const verifiedOv = await pickBestLiveCandidate(
+          [ovMatch.website_url, ovMatch.fallback_url],
+          [],
+          {
+            target: geoTarget,
+            fetchFn: options.fetchFn,
+            skipSsrfCheck: options.skipSsrfCheck,
+            onGeoReject,
+          },
+        );
+        if (verifiedOv.geoRejectedCount > 0 && !verifiedOv.primaryUrl) {
+          ovGeoRejected = true;
+        }
         if (verifiedOv.primaryUrl) {
           store.updateRestaurantResolution(r.id, {
             overture_id: ovMatch.overture_id,
@@ -403,11 +630,13 @@ export async function runResolveStage(
         }
       }
 
-      // 2. Fallback to Bedrock nova_grounding when Overture missed, was dead, or only had marketplace
-      if (bedrockClient) {
+      // 2. Fallback to Bedrock nova_grounding when Overture missed, was dead, geo-rejected, or only had marketplace
+      if (hasGrounding) {
         try {
           const grounded = await groundingSemaphore.use(() =>
-            lookupWebsiteWithNovaGrounding(bedrockClient, r, budget),
+            options.lookupGroundingFn
+              ? options.lookupGroundingFn(r, budget)
+              : lookupWebsiteWithNovaGrounding(bedrockClient!, r, budget),
           );
 
           const picked = await pickBestLiveCandidate(
@@ -416,10 +645,16 @@ export async function runResolveStage(
               grounded.ordering_url,
               grounded.link_hub_url,
               grounded.fallback_url,
-              ovMatch?.website_url ?? null,
-              ovMatch?.fallback_url ?? null,
+              ovGeoRejected ? null : (ovMatch?.website_url ?? null),
+              ovGeoRejected ? null : (ovMatch?.fallback_url ?? null),
             ],
             grounded.citation_urls,
+            {
+              target: geoTarget,
+              fetchFn: options.fetchFn,
+              skipSsrfCheck: options.skipSsrfCheck,
+              onGeoReject,
+            },
           );
 
           if (picked.primaryUrl) {
@@ -503,22 +738,26 @@ export async function runResolveStage(
 
       // 3. Overture had only third-party marketplace (do not crawl DoorDash/Yelp/FB)
       if (ovMatch?.website_url && !isCrawlableSourceType(ovMatch.source_type)) {
-        store.updateRestaurantResolution(r.id, {
-          overture_id: ovMatch.overture_id,
-          website_url: null,
-          website_source: 'overture',
-          source_type: 'third_party_marketplace',
-          fallback_url: ovMatch.website_url,
-          crawl_status: 'no_website',
-          error_reason: 'marketplace_only',
-        });
-        store.updateJob(r.id, 'resolve', 'done');
-        summary.marketplaceOnly++;
-        recordType('third_party_marketplace');
-        options.onProgress?.(
-          `[resolve:marketplace-only] ${r.name} (overture fallback=${ovMatch.website_url})`,
-        );
-        continue;
+        const fbGeo = assessUrlGeoFit(ovMatch.website_url, geoTarget);
+        if (fbGeo.verdict !== 'reject') {
+          store.updateRestaurantResolution(r.id, {
+            overture_id: ovMatch.overture_id,
+            website_url: null,
+            website_source: 'overture',
+            source_type: 'third_party_marketplace',
+            fallback_url: ovMatch.website_url,
+            crawl_status: 'no_website',
+            error_reason: 'marketplace_only',
+          });
+          store.updateJob(r.id, 'resolve', 'done');
+          summary.marketplaceOnly++;
+          recordType('third_party_marketplace');
+          options.onProgress?.(
+            `[resolve:marketplace-only] ${r.name} (overture fallback=${ovMatch.website_url})`,
+          );
+          continue;
+        }
+        onGeoReject(ovMatch.website_url, fbGeo);
       }
 
       // 4. Truly no website found

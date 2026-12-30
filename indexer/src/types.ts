@@ -92,6 +92,35 @@ export interface DishVariant {
   price_cents: number | null;
 }
 
+export const DISH_FORMATS = [
+  'broth_soup',
+  'noodle_soup',
+  'dry_noodle',
+  'rice_plate',
+  'congee',
+  'dumpling',
+  'taco',
+  'burrito',
+  'sandwich_banh_mi',
+  'roll_wrap',
+  'stir_fry',
+  'curry',
+  'hotpot',
+  'grill_bbq',
+  'fried_snack',
+  'salad',
+  'seafood_dish',
+  'dim_sum',
+  'bread_pastry',
+  'dessert',
+  'beverage',
+  'other',
+] as const;
+
+export type DishFormat = (typeof DISH_FORMATS)[number];
+
+export const DISH_FORMAT_SET: ReadonlySet<string> = new Set(DISH_FORMATS);
+
 export interface ExtractedDish {
   raw_name: string;
   canonical_name: string;
@@ -107,6 +136,11 @@ export interface ExtractedDish {
   dietary_tags: string[];
   source_url: string;
   source_urls?: string[];
+  canonical_concept?: string | null;
+  aliases?: string[];
+  dish_format?: DishFormat | null;
+  vibe_cues?: string | null;
+  enriched_at?: string | null;
 }
 
 export interface DishRecord {
@@ -128,6 +162,11 @@ export interface DishRecord {
   source_url: string;
   source_urls_json: string;
   extracted_at: string;
+  canonical_concept: string | null;
+  aliases_json: string; // JSON string array
+  dish_format: DishFormat | null;
+  vibe_cues: string | null;
+  enriched_at: string | null;
 }
 
 export interface RunMetricsInput {
@@ -153,6 +192,9 @@ export interface DishForEmbeddingRow {
   description: string | null;
   flavor_tags: string;
   dietary_tags: string;
+  canonical_concept: string | null;
+  dish_format: DishFormat | null;
+  vibe_cues: string | null;
   existing_model_id: string | null;
   existing_text_hash: string | null;
   existing_vibe_cues: string | null;

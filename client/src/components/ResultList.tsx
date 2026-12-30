@@ -38,7 +38,7 @@ export function ResultList({
   onLoadMore,
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
-  const showSimilarSection = similar.length > 0 && verified.length < 3;
+  const showSimilarSection = similar.length > 0;
 
   if (!hasSearched) {
     return (
@@ -99,18 +99,20 @@ export function ResultList({
 
   return (
     <div className="status-stack">
-      <div className="clippings-grid">
-        {verified.map((r) => (
-          <RestaurantCard
-            key={r.placeId}
-            restaurant={r}
-            selected={selectedPlaceId === r.placeId}
-            modifiers={modifiers}
-            activeDishChipId={activeDishChipId}
-            onSelect={onSelectPlace}
-          />
-        ))}
-      </div>
+      {verified.length > 0 && (
+        <div className="clippings-grid">
+          {verified.map((r) => (
+            <RestaurantCard
+              key={r.placeId}
+              restaurant={r}
+              selected={selectedPlaceId === r.placeId}
+              modifiers={modifiers}
+              activeDishChipId={activeDishChipId}
+              onSelect={onSelectPlace}
+            />
+          ))}
+        </div>
+      )}
 
       {showSimilarSection && (
         <>
@@ -125,6 +127,7 @@ export function ResultList({
                 restaurant={r}
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
+                activeDishChipId={activeDishChipId}
                 onSelect={onSelectPlace}
               />
             ))}

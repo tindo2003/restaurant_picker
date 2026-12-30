@@ -338,6 +338,8 @@ function buildLocalEvidence(
       nm !== 'open late' &&
       nm !== 'late night' &&
       nm !== 'after midnight' &&
+      !nm.startsWith('without ') &&
+      !nm.startsWith('no ') &&
       normCombined.includes(nm)
     );
   });
@@ -349,7 +351,7 @@ function buildLocalEvidence(
       : rawDescription;
 
   return {
-    tier: 'confirmed_menu',
+    tier: r.matchTier,
     matchedItemName: top?.name || top?.canonicalName || null,
     price: top?.price ?? null,
     snippet,
@@ -501,9 +503,12 @@ export async function hydrateLocalRestaurants(
     (r): r is VerifiedRestaurant => r !== null,
   );
 
-  // Honor open-late requests by promoting verified late-night spots
+  // Honor open-late requests by promoting verified late-night spots within each match tier
   if (options.openLateRequested) {
     finalList.sort((a, b) => {
+      const tierA = a.evidence.tier === 'confirmed_menu' ? 0 : 1;
+      const tierB = b.evidence.tier === 'confirmed_menu' ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
       const lateA = isOpenLateHours(a.todayHours) ? 1 : 0;
       const lateB = isOpenLateHours(b.todayHours) ? 1 : 0;
       if (lateA !== lateB) return lateB - lateA;

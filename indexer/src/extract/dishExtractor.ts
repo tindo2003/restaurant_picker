@@ -305,90 +305,158 @@ export function normalizeRawExtractedItem(
   };
 }
 
+function scoreExtractedDishRichness(dish: ExtractedDish): number {
+  let score = 0;
+  const desc = dish.description?.trim() ?? '';
+  if (desc.length > 0) {
+    score += 20 + Math.min(200, desc.length) * 0.1;
+  }
+  if (dish.price_min_cents !== null) {
+    score += 35;
+  } else if (dish.price_raw && dish.price_raw.trim().length > 0) {
+    score += 25;
+  }
+  score += Math.min(20, dish.variants.length * 3);
+  score += Math.min(50, dish.flavor_tags.length * 5);
+  score += Math.min(20, dish.dietary_tags.length * 2);
+  if (dish.native_name && dish.native_name.trim().length > 0) {
+    score += 15;
+  }
+  if (dish.category && dish.category.trim().length > 0) {
+    score += 5;
+  }
+  if (!dish.is_addon) {
+    score += 10;
+  }
+  return score;
+}
+
+function mergeExtractedDishes(
+  existing: ExtractedDish,
+  incoming: ExtractedDish,
+): ExtractedDish {
+  const incomingRicher =
+    scoreExtractedDishRichness(incoming) > scoreExtractedDishRichness(existing);
+  const primary = incomingRicher ? incoming : existing;
+  const secondary = incomingRicher ? existing : incoming;
+
+  const description =
+    primary.description && secondary.description
+      ? primary.description.length >= secondary.description.length
+        ? primary.description
+        : secondary.description
+      : primary.description ?? secondary.description;
+
+  const varMap = new Map<string, DishVariant>();
+  for (const v of [...existing.variants, ...incoming.variants]) {
+    const vk = normalizeText(v.label);
+    if (!vk) continue;
+    if (!varMap.has(vk) || (!varMap.get(vk)!.price_cents && v.price_cents)) {
+      varMap.set(vk, v);
+    }
+  }
+
+  const mins = [existing.price_min_cents, incoming.price_min_cents].filter(
+    (n): n is number => n !== null,
+  );
+  const maxs = [existing.price_max_cents, incoming.price_max_cents].filter(
+    (n): n is number => n !== null,
+  );
+
+  return {
+    ...primary,
+    native_name: primary.native_name ?? secondary.native_name,
+    category: primary.category ?? secondary.category,
+    description,
+    price_raw: primary.price_raw ?? secondary.price_raw,
+    price_min_cents: mins.length > 0 ? Math.min(...mins) : null,
+    price_max_cents: maxs.length > 0 ? Math.max(...maxs) : null,
+    variants: Array.from(varMap.values()),
+    is_addon: existing.is_addon && incoming.is_addon,
+    flavor_tags: Array.from(
+      new Set([...existing.flavor_tags, ...incoming.flavor_tags]),
+    ),
+    dietary_tags: Array.from(
+      new Set([...existing.dietary_tags, ...incoming.dietary_tags]),
+    ),
+    source_urls: Array.from(
+      new Set([
+        ...(existing.source_urls ?? [existing.source_url]),
+        ...(incoming.source_urls ?? [incoming.source_url]),
+      ]),
+    ),
+  };
+}
+
 /**
  * Deduplicates overlapping dishes captured across multiple menu pages/PDFs
  * (e.g., Lunch + Dinner + All-Day Menu) for a single restaurant.
+ * Collapses duplicates by BOTH normalized `raw_name` and normalized `canonical_name`
+ * (preventing duplicate rows when LLM extraction varies `canonical_name` for the same `raw_name`)
+ * while preserving the richer record and merging metadata.
  */
 export function dedupeDishesAcrossSnapshots(
   dishes: ExtractedDish[],
 ): ExtractedDish[] {
-  const byKey = new Map<string, ExtractedDish>();
+  const records: Array<ExtractedDish | null> = [];
+  const byRaw = new Map<string, number>();
+  const byCanon = new Map<string, number>();
+
+  const redirectIndex = (fromIdx: number, toIdx: number) => {
+    for (const [k, v] of byRaw.entries()) {
+      if (v === fromIdx) byRaw.set(k, toIdx);
+    }
+    for (const [k, v] of byCanon.entries()) {
+      if (v === fromIdx) byCanon.set(k, toIdx);
+    }
+  };
 
   for (const dish of dishes) {
     const normCanon = normalizeText(dish.canonical_name);
     const normRaw = normalizeText(dish.raw_name);
-    const key = normCanon || normRaw;
-    if (!key) continue;
+    if (!normCanon && !normRaw) continue;
 
-    const existing = byKey.get(key);
-    if (!existing) {
-      byKey.set(key, {
-        ...dish,
-        variants: [...dish.variants],
-        flavor_tags: [...dish.flavor_tags],
-        dietary_tags: [...dish.dietary_tags],
-        source_urls: Array.from(
-          new Set(dish.source_urls ?? [dish.source_url]),
-        ),
-      });
+    const cloned: ExtractedDish = {
+      ...dish,
+      variants: [...dish.variants],
+      flavor_tags: [...dish.flavor_tags],
+      dietary_tags: [...dish.dietary_tags],
+      source_urls: Array.from(
+        new Set(dish.source_urls ?? [dish.source_url]),
+      ),
+    };
+
+    const idxRaw = normRaw ? byRaw.get(normRaw) : undefined;
+    const idxCanon = normCanon ? byCanon.get(normCanon) : undefined;
+
+    if (idxRaw === undefined && idxCanon === undefined) {
+      const idx = records.length;
+      records.push(cloned);
+      if (normRaw) byRaw.set(normRaw, idx);
+      if (normCanon) byCanon.set(normCanon, idx);
       continue;
     }
 
-    // Merge richer metadata across overlapping menu pages
-    if (
-      dish.description &&
-      (!existing.description ||
-        dish.description.length > existing.description.length)
-    ) {
-      existing.description = dish.description;
-    }
-    if (!existing.native_name && dish.native_name) {
-      existing.native_name = dish.native_name;
-    }
-    if (!existing.category && dish.category) {
-      existing.category = dish.category;
+    if (idxRaw !== undefined && idxCanon !== undefined && idxRaw !== idxCanon) {
+      const keepIdx = Math.min(idxRaw, idxCanon);
+      const dropIdx = Math.max(idxRaw, idxCanon);
+      let merged = mergeExtractedDishes(records[keepIdx]!, records[dropIdx]!);
+      merged = mergeExtractedDishes(merged, cloned);
+      records[keepIdx] = merged;
+      records[dropIdx] = null;
+      redirectIndex(dropIdx, keepIdx);
+      if (normRaw) byRaw.set(normRaw, keepIdx);
+      if (normCanon) byCanon.set(normCanon, keepIdx);
+      continue;
     }
 
-    // Merge variants by normalized label
-    const varMap = new Map<string, DishVariant>();
-    for (const v of [...existing.variants, ...dish.variants]) {
-      const vk = normalizeText(v.label);
-      if (!vk) continue;
-      if (!varMap.has(vk) || (!varMap.get(vk)!.price_cents && v.price_cents)) {
-        varMap.set(vk, v);
-      }
-    }
-    existing.variants = Array.from(varMap.values());
-
-    // Merge price bounds
-    const mins = [existing.price_min_cents, dish.price_min_cents].filter(
-      (n): n is number => n !== null,
-    );
-    const maxs = [existing.price_max_cents, dish.price_max_cents].filter(
-      (n): n is number => n !== null,
-    );
-    existing.price_min_cents = mins.length > 0 ? Math.min(...mins) : null;
-    existing.price_max_cents = maxs.length > 0 ? Math.max(...maxs) : null;
-    if (!existing.price_raw && dish.price_raw) {
-      existing.price_raw = dish.price_raw;
-    }
-
-    existing.is_addon = existing.is_addon && dish.is_addon;
-    existing.flavor_tags = Array.from(
-      new Set([...existing.flavor_tags, ...dish.flavor_tags]),
-    );
-    existing.dietary_tags = Array.from(
-      new Set([...existing.dietary_tags, ...dish.dietary_tags]),
-    );
-    existing.source_urls = Array.from(
-      new Set([
-        ...(existing.source_urls ?? [existing.source_url]),
-        ...(dish.source_urls ?? [dish.source_url]),
-      ]),
-    );
+    const targetIdx = idxRaw ?? idxCanon!;
+    records[targetIdx] = mergeExtractedDishes(records[targetIdx]!, cloned);
+    if (normRaw) byRaw.set(normRaw, targetIdx);
+    if (normCanon) byCanon.set(normCanon, targetIdx);
   }
 
-  return Array.from(byKey.values());
+  return records.filter((r): r is ExtractedDish => r !== null);
 }
 
 async function extractDishesFromChunk(
