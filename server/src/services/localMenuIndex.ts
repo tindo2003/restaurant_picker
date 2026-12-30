@@ -1223,18 +1223,15 @@ export class LocalMenuIndex {
       params.lng,
       params.radiusMiles,
     );
-    const pinned: Array<{ slot: ShardSlot; handle: ShardHandle }> = [];
+    const candidateSlots: ShardSlot[] = [];
     for (const slot of this.shards.values()) {
       const bounds = slot.active?.status.bounds;
       if (slot.active && bounds && boxIntersectsBounds(searchBox, bounds)) {
-        const handle = this.acquireHandle(slot);
-        if (handle) {
-          pinned.push({ slot, handle });
-        }
+        candidateSlots.push(slot);
       }
     }
 
-    if (pinned.length === 0) {
+    if (candidateSlots.length === 0) {
       return emptyResult();
     }
 
@@ -1285,8 +1282,19 @@ export class LocalMenuIndex {
 
     // Pin all target shard handles across Step 1 (FTS5), Step 2 (await HyDE/Cohere),
     // and Step 3 (vector scan + hydration) so concurrent reloadShard() never closes
-    // an in-use DatabaseSync handle mid-query.
+    // an in-use DatabaseSync handle mid-query. Acquire inside try/finally so no
+    // synchronous throw can ever leak ShardHandle.inFlight.
+    const pinned: Array<{ slot: ShardSlot; handle: ShardHandle }> = [];
     try {
+      for (const slot of candidateSlots) {
+        const handle = this.acquireHandle(slot);
+        if (handle) {
+          pinned.push({ slot, handle });
+        }
+      }
+      if (pinned.length === 0) {
+        return emptyResult();
+      }
       // 1. Stage A FTS5 across all intersecting shards
       let totalFtsCount = 0;
       for (const { handle } of pinned) {
@@ -1407,7 +1415,8 @@ export class LocalMenuIndex {
                  FROM restaurants
                  WHERE lat IS NOT NULL AND lng IS NOT NULL
                    AND lat BETWEEN ? AND ?
-                   AND lng BETWEEN ? AND ?`,
+                   AND lng BETWEEN ? AND ?
+                   AND EXISTS (SELECT 1 FROM dishes d WHERE d.restaurant_id = restaurants.id AND +d.is_addon = 0)`,
               )
               .all(
                 searchBox.low.latitude,

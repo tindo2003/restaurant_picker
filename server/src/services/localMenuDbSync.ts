@@ -474,7 +474,14 @@ async function runSingleShardSync(
     }
 
     // Verify required SQLite schema & non-zero row counts before atomic swap
-    validateSqliteMenuDbSchema(tmpPath, s3Uri);
+    try {
+      validateSqliteMenuDbSchema(tmpPath, s3Uri);
+    } finally {
+      await Promise.all([
+        fs.promises.rm(`${tmpPath}-wal`, { force: true }).catch(() => {}),
+        fs.promises.rm(`${tmpPath}-shm`, { force: true }).catch(() => {}),
+      ]);
+    }
 
     // Atomic same-directory rename so readers never observe a partial DB file
     await fs.promises.rename(tmpPath, targetPath);
@@ -507,7 +514,11 @@ async function runSingleShardSync(
     };
   } catch (err) {
     if (tmpPath) {
-      await fs.promises.rm(tmpPath, { force: true }).catch(() => {});
+      await Promise.all([
+        fs.promises.rm(tmpPath, { force: true }).catch(() => {}),
+        fs.promises.rm(`${tmpPath}-wal`, { force: true }).catch(() => {}),
+        fs.promises.rm(`${tmpPath}-shm`, { force: true }).catch(() => {}),
+      ]);
     }
     const elapsedMs = Date.now() - startedAt;
     if (options.optional && isS3NotFoundError(err)) {

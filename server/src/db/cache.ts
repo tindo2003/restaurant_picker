@@ -38,10 +38,24 @@ export function normalizePlaceLinkKey(
   if (!trimmed) {
     throw new Error('Restaurant place link key must be non-empty.');
   }
-  if (/^\d+$/.test(trimmed) || !trimmed.includes(':')) {
-    return `${defaultShardId}:${trimmed}`;
+  const sep = trimmed.indexOf(':');
+  if (sep === -1) {
+    const cleanDefault = defaultShardId.trim().toLowerCase();
+    if (!cleanDefault || !SHARD_KEY_PREFIX_REGEX.test(cleanDefault)) {
+      throw new Error(`Invalid menu shard ID: "${defaultShardId}"`);
+    }
+    return `${cleanDefault}:${trimmed}`;
   }
-  return trimmed;
+  const rawShard = trimmed.slice(0, sep);
+  const cleanShard = rawShard.trim().toLowerCase();
+  const restId = trimmed.slice(sep + 1).trim();
+  if (!cleanShard || !SHARD_KEY_PREFIX_REGEX.test(cleanShard)) {
+    throw new Error(`Invalid menu shard ID: "${rawShard}"`);
+  }
+  if (!restId) {
+    throw new Error('Restaurant place link key must include a restaurant ID.');
+  }
+  return `${cleanShard}:${restId}`;
 }
 
 export function parsePlaceLinkKey(key: string): {

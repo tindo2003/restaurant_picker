@@ -560,4 +560,78 @@ describe('Section 5 Step 3 — S3 startup sync for LocalMenuIndex', () => {
       index.close();
     }
   });
+
+  it('cleans up .tmp-wal and .tmp-shm sidecars for both accepted and rejected WAL-mode SQLite payloads', async () => {
+    const dir = makeTempDir();
+    const targetPath = path.join(dir, 'wal-menus-compact.db');
+    const s3Uri = 's3://dishmap-index-bucket/wal-menus-compact.db';
+
+    // Build a valid WAL-mode SQLite DB payload (leave journal_mode = WAL in header bytes)
+    const validWalSrcDir = makeTempDir();
+    const validWalSrcPath = path.join(validWalSrcDir, 'valid-wal.db');
+    fs.writeFileSync(
+      validWalSrcPath,
+      buildFixtureSqliteBytes(['WAL Spot 1', 'WAL Spot 2']),
+    );
+    const walDb = new DatabaseSync(validWalSrcPath);
+    walDb.exec('PRAGMA journal_mode = WAL;');
+    walDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    walDb.close();
+    const validWalBytes = fs.readFileSync(validWalSrcPath);
+
+    // Build a rejected WAL-mode SQLite DB payload missing dishes_fts
+    const badWalSrcPath = path.join(validWalSrcDir, 'bad-wal.db');
+    const badWalDb = new DatabaseSync(badWalSrcPath);
+    badWalDb.exec('PRAGMA journal_mode = WAL;');
+    badWalDb.exec('CREATE TABLE restaurants (id INTEGER PRIMARY KEY, name TEXT);');
+    badWalDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    badWalDb.close();
+    const badWalBytes = fs.readFileSync(badWalSrcPath);
+
+    // Case 1: Accepted WAL-mode DB -> renamed cleanly, ZERO .tmp* sidecars left behind
+    const acceptedRes = await syncLocalMenuDbFromS3({
+      s3Uri,
+      targetPath,
+      adapter: {
+        async headObject() {
+          return { etag: '"wal-valid-1"', contentLength: validWalBytes.length };
+        },
+        async getObject() {
+          return {
+            etag: '"wal-valid-1"',
+            contentLength: validWalBytes.length,
+            body: validWalBytes,
+          };
+        },
+      },
+    });
+    expect(acceptedRes.status).toBe('downloaded');
+    expect(
+      fs.readdirSync(dir).filter((f) => f.includes('.tmp')),
+    ).toEqual([]);
+
+    // Case 2: Rejected WAL-mode DB -> fails before rename, ZERO .tmp* sidecars left behind
+    const rejectedRes = await syncLocalMenuDbFromS3({
+      s3Uri,
+      targetPath,
+      adapter: {
+        async headObject() {
+          return { etag: '"wal-bad-2"', contentLength: badWalBytes.length };
+        },
+        async getObject() {
+          return {
+            etag: '"wal-bad-2"',
+            contentLength: badWalBytes.length,
+            body: badWalBytes,
+          };
+        },
+      },
+    });
+    expect(rejectedRes.status).toBe('failed');
+    expect(rejectedRes.error).toMatch(/missing required table/i);
+    expect(
+      fs.readdirSync(dir).filter((f) => f.includes('.tmp')),
+    ).toEqual([]);
+    expect(fs.readFileSync(targetPath).equals(validWalBytes)).toBe(true);
+  });
 });

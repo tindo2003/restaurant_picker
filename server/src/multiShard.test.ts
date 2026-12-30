@@ -41,6 +41,7 @@ interface SeedSpot {
     canonicalName: string;
     description?: string;
     price?: string;
+    isAddon?: boolean;
     vector?: number[];
   }>;
 }
@@ -101,60 +102,68 @@ function createRegionalShardDb(
       );
     `);
 
-    for (const spot of spots) {
-      const r = withExt
-        ? (db
+    db.exec('BEGIN');
+    try {
+      for (const spot of spots) {
+        const r = withExt
+          ? (db
+              .prepare(
+                `INSERT INTO restaurants (external_id, name, address, city, postal_code, lat, lng, website_url, source_type)
+                 VALUES (?, ?, '100 Main St', ?, '90001', ?, ?, 'https://example.com/menu', 'official_site') RETURNING id`,
+              )
+              .get(
+                spot.externalId ?? null,
+                spot.name,
+                spot.city,
+                spot.lat,
+                spot.lng,
+              ) as { id: number })
+          : (db
+              .prepare(
+                `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, website_url, source_type)
+                 VALUES (?, '100 Main St', ?, '90001', ?, ?, 'https://example.com/menu', 'official_site') RETURNING id`,
+              )
+              .get(spot.name, spot.city, spot.lat, spot.lng) as { id: number });
+
+        for (const dish of spot.dishes) {
+          const d = db
             .prepare(
-              `INSERT INTO restaurants (external_id, name, address, city, postal_code, lat, lng, website_url, source_type)
-               VALUES (?, ?, '100 Main St', ?, '90001', ?, ?, 'https://example.com/menu', 'official_site') RETURNING id`,
+              `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+               VALUES (?, ?, ?, NULL, 'Main', ?, ?, 1500, ?, '["savory"]', '[]', 'https://example.com/menu') RETURNING id`,
             )
             .get(
-              spot.externalId ?? null,
-              spot.name,
-              spot.city,
-              spot.lat,
-              spot.lng,
-            ) as { id: number })
-        : (db
-            .prepare(
-              `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, website_url, source_type)
-               VALUES (?, '100 Main St', ?, '90001', ?, ?, 'https://example.com/menu', 'official_site') RETURNING id`,
-            )
-            .get(spot.name, spot.city, spot.lat, spot.lng) as { id: number });
+              r.id,
+              dish.rawName,
+              dish.canonicalName,
+              dish.description ?? '',
+              dish.price ?? '$15.00',
+              dish.isAddon ? 1 : 0,
+            ) as { id: number };
 
-      for (const dish of spot.dishes) {
-        const d = db
-          .prepare(
-            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
-             VALUES (?, ?, ?, NULL, 'Main', ?, ?, 1500, 0, '["savory"]', '[]', 'https://example.com/menu') RETURNING id`,
-          )
-          .get(
-            r.id,
-            dish.rawName,
-            dish.canonicalName,
-            dish.description ?? '',
-            dish.price ?? '$15.00',
-          ) as { id: number };
-
-        db.prepare(
-          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
-           VALUES (?, ?, ?, '', ?, 'savory', '')`,
-        ).run(d.id, dish.rawName, dish.canonicalName, dish.description ?? '');
-
-        if (dish.vector && dish.vector.length > 0) {
-          const i8 = new Int8Array(dish.vector);
-          const norm = computeL2NormInt8(i8);
           db.prepare(
-            `INSERT INTO dish_embeddings (dish_id, model_id, dims, vector_i8, l2_norm)
-             VALUES (?, 'cohere.embed-multilingual-v3', ?, ?, ?)`,
-          ).run(
-            d.id,
-            i8.length,
-            new Uint8Array(i8.buffer, i8.byteOffset, i8.byteLength),
-            norm,
-          );
+            `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+             VALUES (?, ?, ?, '', ?, 'savory', '')`,
+          ).run(d.id, dish.rawName, dish.canonicalName, dish.description ?? '');
+
+          if (dish.vector && dish.vector.length > 0) {
+            const i8 = new Int8Array(dish.vector);
+            const norm = computeL2NormInt8(i8);
+            db.prepare(
+              `INSERT INTO dish_embeddings (dish_id, model_id, dims, vector_i8, l2_norm)
+               VALUES (?, 'cohere.embed-multilingual-v3', ?, ?, ?)`,
+            ).run(
+              d.id,
+              i8.length,
+              new Uint8Array(i8.buffer, i8.byteOffset, i8.byteLength),
+              norm,
+            );
+          }
         }
       }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
     }
   } finally {
     db.close();
@@ -382,6 +391,33 @@ describe('Shard-safe restaurant_place_links migration & cross-shard isolation', 
       expect((await cache.getPlaceLink('la:1'))?.googlePlaceId).toBe(
         'ChIJ-LA-1',
       );
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('normalizes explicit <shard>:<id> prefixes to lowercase across setPlaceLink, getPlaceLink, and deletePlaceLinksForShard', async () => {
+    expect(normalizePlaceLinkKey('LA:77')).toBe('la:77');
+    expect(normalizePlaceLinkKey(' Bay-Area : 42 ')).toBe('bay-area:42');
+    expect(() => normalizePlaceLinkKey('BAD!:77')).toThrow(/Invalid menu shard ID/i);
+    expect(() => normalizePlaceLinkKey('LA:')).toThrow(/restaurant ID/i);
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    try {
+      await cache.setPlaceLink('LA:77', 'ChIJ-LA-UPPER-77');
+      const byLower = await cache.getPlaceLink('la:77');
+      expect(byLower).toMatchObject({
+        restaurantKey: 'la:77',
+        shardId: 'la',
+        indexerRestaurantId: 77,
+        googlePlaceId: 'ChIJ-LA-UPPER-77',
+      });
+      const byUpper = await cache.getPlaceLink('LA:77');
+      expect(byUpper).toEqual(byLower);
+
+      const deleted = await cache.deletePlaceLinksForShard('LA');
+      expect(deleted).toBe(1);
+      expect(await cache.getPlaceLink('la:77')).toBeNull();
     } finally {
       cache.close();
     }
@@ -1041,6 +1077,107 @@ describe('Multi-shard LocalMenuIndex routing, border dedupe, and concurrent hot-
       fs.writeFileSync(corruptPath, 'not a sqlite file at all');
       expect(index.reloadShard('bay-area', corruptPath)).toBe(false);
       expect(index.getStatus().restaurantCount).toBe(2);
+    } finally {
+      index.close();
+      cache.close();
+    }
+  });
+
+  it('does not let nearer 0-dish or addon-only restaurants consume maxVectorScanRestaurants slots and evict valid menus', async () => {
+    const dir = makeTempDir();
+    const laPath = path.join(dir, 'la-dense-metro.db');
+
+    const spots: SeedSpot[] = [];
+    // 600 nearer unextracted (0-dish) restaurants clustered within ~2.1 miles of center
+    for (let i = 0; i < 600; i++) {
+      spots.push({
+        externalId: `overture:la-empty-${i}`,
+        name: `Unextracted Spot ${i}`,
+        city: 'LOS ANGELES',
+        lat: 34.0522 + i * 0.00005,
+        lng: -118.2437,
+        dishes: [],
+      });
+    }
+    // 10 nearer addon-only restaurants (must also be excluded by +d.is_addon = 0)
+    for (let i = 0; i < 10; i++) {
+      spots.push({
+        externalId: `overture:la-addon-${i}`,
+        name: `Addon Only Spot ${i}`,
+        city: 'LOS ANGELES',
+        lat: 34.053 + i * 0.0001,
+        lng: -118.2437,
+        dishes: [
+          {
+            rawName: 'Extra Chili Oil',
+            canonicalName: 'Extra Chili Oil',
+            isAddon: true,
+            vector: [100, 0, 0, 0],
+          },
+        ],
+      });
+    }
+    // 1 farther restaurant (~3.4 miles away) with a valid non-addon embedded dish
+    // whose text intentionally does NOT match the query via FTS5 (vector-only recall)
+    spots.push({
+      externalId: 'overture:la-valid-far',
+      name: 'Farther Indexed Kitchen',
+      city: 'LOS ANGELES',
+      lat: 34.102,
+      lng: -118.2437,
+      dishes: [
+        {
+          rawName: 'Chef Signature House Bowl',
+          canonicalName: 'Chef Signature House Bowl',
+          description: 'Seasonal house specialty',
+          vector: [100, 0, 0, 0],
+        },
+      ],
+    });
+
+    createRegionalShardDb(laPath, spots);
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const index = new LocalMenuIndex({
+      shards: [
+        {
+          id: 'la',
+          label: 'LA Menu Index',
+          dbPath: laPath,
+          s3Uri: null,
+          optional: false,
+        },
+      ],
+      minCoverageRestaurants: 1,
+      maxVectorScanRestaurants: 500,
+      hydeFn: async () => null,
+      embedQueryFn: async () => {
+        const vector = new Int8Array([100, 0, 0, 0]);
+        return { vector, l2Norm: computeL2NormInt8(vector) };
+      },
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [c.signatureHash, 'exact' as const]),
+        ),
+        modelId: 'test-stageb',
+      }),
+    });
+
+    try {
+      expect(index.getStatus().restaurantCount).toBe(1);
+      const res = await index.searchLocalIndex({
+        query: 'rich slow simmered bone broth',
+        lat: 34.0522,
+        lng: -118.2437,
+        radiusMiles: 10,
+        cache,
+      });
+
+      expect(res.usedVector).toBe(true);
+      expect(res.restaurants.map((r) => r.name)).toEqual([
+        'Farther Indexed Kitchen',
+      ]);
+      expect(res.restaurants[0].shardId).toBe('la');
     } finally {
       index.close();
       cache.close();
