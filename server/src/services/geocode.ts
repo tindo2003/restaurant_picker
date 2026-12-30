@@ -2,9 +2,6 @@ import type { BayAreaPreset, GeocodeResult } from '../../../shared/types.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { normalizeText } from '../utils/text.js';
 
-/**
- * Rough SF Bay Area bounding box (South Bay through North Bay / East Bay).
- */
 const BAY_AREA_BOUNDS = {
   minLat: 36.98,
   maxLat: 38.55,

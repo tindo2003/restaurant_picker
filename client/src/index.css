@@ -953,6 +953,77 @@ a:focus-visible {
   animation: spin 1s linear infinite;
 }
 
+/* === Track 3 Choice C3: Grounded Dish Filter Chips & Multi-Dish Matches === */
+.grounded-chips-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 8px 10px;
+  border: 2px solid var(--ink);
+  background: var(--paper-tint);
+}
+
+.grounded-dish-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 5px 11px;
+  font-size: 0.84rem;
+  font-weight: 800;
+  border: 1.5px solid var(--ink);
+  background: var(--chalk);
+  color: var(--ink);
+}
+
+.grounded-dish-chip:hover {
+  background: #fff4cc;
+}
+
+.grounded-dish-chip.active {
+  background: var(--ink);
+  color: var(--cab);
+  border-color: var(--ink);
+}
+
+.grounded-chip-count {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.85;
+  font-weight: 700;
+}
+
+.matched-dishes-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 7px 9px;
+  border: 1.5px solid var(--hairline);
+  background: var(--paper-tint);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.matched-dish-item {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 8px;
+  font-size: 0.8rem;
+  line-height: 1.35;
+}
+
+.matched-dish-name {
+  font-weight: 700;
+  color: var(--ink);
+}
+
+.matched-dish-price {
+  font-weight: 800;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  color: var(--ink);
+}
+
 @media (prefers-reduced-motion: reduce) {
   .spin {
     animation: none;

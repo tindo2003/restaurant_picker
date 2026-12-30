@@ -15,3 +15,37 @@ export function haversineMiles(
   const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
   return Math.round(EARTH_RADIUS_MILES * c * 100) / 100;
 }
+
+export interface GeoBoundingBox {
+  low: { latitude: number; longitude: number };
+  high: { latitude: number; longitude: number };
+}
+
+/**
+ * Converts a center point and straight-line radius (miles) into a tight
+ * rectangular bounding box for Google Places API (New) `locationRestriction`
+ * and SQLite geo pre-filtering. Includes a small safety pad (default 5%) so
+ * exact Haversine post-filtering never clips restaurants on the boundary.
+ */
+export function circleToBoundingBox(
+  lat: number,
+  lng: number,
+  radiusMiles: number,
+  padFactor = 1.05,
+): GeoBoundingBox {
+  const paddedMiles = Math.max(0.5, radiusMiles) * padFactor;
+  const latDelta = paddedMiles / 69.0548;
+  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const lngDelta = paddedMiles / (69.172 * cosLat);
+
+  return {
+    low: {
+      latitude: Math.max(-89.9, Number((lat - latDelta).toFixed(6))),
+      longitude: Math.max(-179.9, Number((lng - lngDelta).toFixed(6))),
+    },
+    high: {
+      latitude: Math.min(89.9, Number((lat + latDelta).toFixed(6))),
+      longitude: Math.min(179.9, Number((lng + lngDelta).toFixed(6))),
+    },
+  };
+}

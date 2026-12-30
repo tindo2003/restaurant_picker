@@ -5,42 +5,8 @@ import type {
   CachedPlaceReview,
   DishCacheStore,
 } from '../db/cache.js';
-import { haversineMiles } from '../utils/geo.js';
+import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
-
-interface GeoBoundingBox {
-  low: { latitude: number; longitude: number };
-  high: { latitude: number; longitude: number };
-}
-
-/**
- * Converts a center point and straight-line radius (miles) into a tight
- * rectangular bounding box for Google Places API (New) `locationRestriction`.
- * Includes a small safety pad (default 5%) so exact Haversine post-filtering
- * never clips restaurants right on the circle boundary.
- */
-export function circleToBoundingBox(
-  lat: number,
-  lng: number,
-  radiusMiles: number,
-  padFactor = 1.05,
-): GeoBoundingBox {
-  const paddedMiles = Math.max(0.5, radiusMiles) * padFactor;
-  const latDelta = paddedMiles / 69.0548;
-  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
-  const lngDelta = paddedMiles / (69.172 * cosLat);
-
-  return {
-    low: {
-      latitude: Math.max(-89.9, Number((lat - latDelta).toFixed(6))),
-      longitude: Math.max(-179.9, Number((lng - lngDelta).toFixed(6))),
-    },
-    high: {
-      latitude: Math.min(89.9, Number((lat + latDelta).toFixed(6))),
-      longitude: Math.min(179.9, Number((lng + lngDelta).toFixed(6))),
-    },
-  };
-}
 
 /**
  * Checks whether a Google Places `todayHours` string indicates late-night service
@@ -51,7 +17,6 @@ export function isOpenLateHours(todayHours: string | null): boolean {
   const lower = todayHours.toLowerCase();
   if (lower.includes('24 hours') || lower.includes('24/7')) return true;
 
-  // Match intervals like "11:00 AM – 11:30 PM" or "5:00 PM - 1:00 AM"
   const rangeRegex =
     /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[–—-]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
   let match: RegExpExecArray | null;
@@ -65,7 +30,6 @@ export function isOpenLateHours(todayHours: string | null): boolean {
     if (closePeriod === 'pm') close24 += 12;
 
     const closeMinutes = close24 * 60 + closeMin;
-    // Closing at/after 10:00 PM (1320 min) OR past midnight up to 5:00 AM (0..300 min)
     if (closeMinutes >= 22 * 60 || closeMinutes <= 5 * 60) {
       return true;
     }

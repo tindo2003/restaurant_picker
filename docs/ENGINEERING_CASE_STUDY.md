@@ -1,0 +1,170 @@
+# DishMap Bay Area — Engineering Case Study
+
+> **Scope:** End-to-end architecture, empirical benchmarks, and measured Santa Clara County production results for DishMap's offline menu indexer (`indexer/`) and Grounded Hybrid search engine (`server/` + `client/`).  
+> **Branch:** `feat/standalone-menu-indexer` · **Production App:** https://dishmap-50-112-93-136.sslip.io
+
+---
+
+## 1. Executive Summary & Measured Production Scorecard
+
+Google Maps indexes restaurants by business name and broad cuisine category rather than structured menu items. Finding a specific regional dish (*súp cua*, *bún đậu mắm tôm*, *khao soi*, *臭豆腐*) or a descriptive craving (*"something noodle soup and spicy"*, *"crispy savory Vietnamese drinking snacks"*) forces diners to manually inspect dozens of low-resolution menu photos.
+
+**DishMap** solves this with a two-part architecture:
+1. **Standalone Offline Menu Indexer (`indexer/`):** Discovers restaurants from public county permits (Santa Clara County DEH `vuw7-jmjk`), resolves websites via Overture Maps + Bedrock web grounding, crawls menus across an escalating 3-tier waterfall (Static HTML/PDF → Playwright Chromium + XHR interception → Bedrock Nova 2 Lite Vision OCR), backfills high-ROI gaps via a 1–2 call `--maps-first --verified-only` SerpApi flow, extracts strictly factual structured dishes, and embeds all main dishes with **Cohere Multilingual v3 (`int8`, 1024-D)** into a single portable SQLite database.
+2. **Option 4 Grounded Hybrid Runtime (`server/` + `client/`):** Serves sub-second geo-filtered **FTS5 + pure-Node `Int8Array` vector RRF** search directly from read-only SQLite on a single **AWS EC2 `t4g.small` (2 GB RAM)** with `$0/mo` external database cost, hydrates live hours/ratings from Google Places *only* for winning spots, surfaces instant results with grounded dish filter chips (**Choice C3 UX**), and falls back seamlessly to the 4-stage live verification pipeline outside indexed coverage.
+
+### Santa Clara County Production Scorecard
+
+| Stage / Metric | Measured Production Result | Notes |
+| :--- | :--- | :--- |
+| **Seed Pool (`vuw7-jmjk`)** | **5,738** SCC DEH restaurants | Filtered from ~9,730 raw county health-permit rows (non-restaurants, tech campuses, stadiums, top-25 national chains stripped; 75 m dedupe) |
+| **Waves 1–2 (Tiers 1–3 only, 0 SerpApi)** | **2,208** extracted (**38.5%** of raw DEH / **~49%** of real open spots) · **123,806** dishes | **15.2 hrs** unattended on EC2 `t3.large` · **$48.96** Bedrock (**$0.0222/indexed spot**) |
+| **Wave 3 (`--maps-first --verified-only`)** | **+71/74** extracted (**95.9%** extract rate) | **~200** free SerpApi calls · **~73%** Maps photo hit rate · 1-call skip on closed/grocery stores · lifted open golden coverage to **16/17 (94.1%)** |
+| **Final SCC Index Totals** | **2,292** restaurants · **129,656** total dishes (**126,643** main) | **$51.30** Bedrock + **~$0.40** Cohere Multilingual v3 `int8` embeddings |
+| **Automated Verification** | **27/27** `indexer/` tests · **18/18** `server/` tests | Clean `client/` production build (`tsc -b && vite build`) |
+
+---
+
+## 2. System Architecture (Option 4 — Grounded Hybrid)
+
+```mermaid
+flowchart TB
+    subgraph Offline["Offline Indexing Pipeline (indexer/ on temporary EC2 t3.large)"]
+        S1["1. Seed & Hygiene\nSCC DEH vuw7-jmjk (5,738 spots)"]
+        S2["2. Resolve URLs\nOverture Maps S3 (DuckDB) -> Bedrock nova_grounding"]
+        S3["3. Crawl Waterfall (Waves 1-2)\nT1 Static/PDF -> T2 Playwright/XHR -> T3 Nova 2 Lite OCR\n+ $0 regional sibling cloning"]
+        S4["4. Wave 3 ROI Backfill\n--maps-first --verified-only (1-2 SerpApi calls/spot)\n1-call closed/grocery skip -> Maps Menu Photos OCR"]
+        S5["5. Extract & Index\nNova 2 Lite factual JSON -> Dual FTS5 (Đ->D + CJK bigrams)"]
+        S6["6. Embed Main Dishes\nCohere Multilingual v3 int8 (1024-D, 96/batch, SHA-256 hash-gated)"]
+        S1 --> S2 --> S3 --> S4 --> S5 --> S6
+    end
+
+    DB[("scc-menus-compact.db\nRead-only SQLite\n2,292 spots · 129,656 dishes\nDual FTS5 + 126,643 int8 vectors")]
+    S6 -->|"VACUUM INTO + S3 upload"| DB
+
+    subgraph Online["Online Serving (server/ + client/ on AWS EC2 t4g.small, 2 GB RAM)"]
+        Req["GET /api/search (SSE)\nq, lat, lng, radius, filters"]
+        Cov{"Inside dynamic DB\ncoverage bounds?"}
+        T0["Tier 0 Local Hybrid Index\nSQLite geo bbox + FTS5 + HyDE + pure-Node Int8Array cosine RRF"]
+        Hyd["Places Live Hydrator\nReconcile once (restaurant_place_links)\nFetch live openNow / rating / hours (0 photo calls)"]
+        Live["4-Stage Live Fallback\nPlaces Text Search -> Cache/HTML/PDF -> OCR -> nova_grounding"]
+        UI["Choice C3 Client UX\nInstant dish-first clippings + grounded dish filter chips"]
+
+        Req --> Cov
+        Cov -->|"Yes"| T0
+        T0 -->|">= 3 local hits"| Hyd --> UI
+        T0 -->|"< 3 hits"| Live --> UI
+        Cov -->|"No (SF, Oakland, etc.)"| Live
+    end
+
+    DB -.->|"Read-only DatabaseSync"| T0
+```
+
+### Core Architectural Constraints & Decisions
+- **Zero External Database Cost:** Production runs on a single Ubuntu 24.04 ARM64 `t4g.small` (2 GB RAM) with Caddy automatic Let's Encrypt HTTPS. Both the live cache (`data/cache.db`) and the menu index (`scc-menus-compact.db`) use Node 22's built-in `node:sqlite` (`DatabaseSync`) — zero C++ native addon build failures on ARM64, zero Postgres/managed vector DB fees, and atomic single-file `VACUUM INTO` deployments via S3.
+- **Pure-Node `Int8Array` Vector Scoring over `sqlite-vec`:** After a SQLite `(lat, lng)` bounding-box pre-filter narrows candidates to restaurants inside the search radius, scoring 1024-D `int8` BLOBs with precomputed L2 norms in pure Node takes **38.2 ms** for 10,000 dishes and **149.6 ms** for 35,000 dishes (dense 5-mile San Jose radius). That eliminates native extension maintenance while keeping RSS comfortably inside 2 GB RAM.
+- **Strict Anti-Hallucination & Zero Places Photo Charges:** Offline extraction records only verbatim menu items with `source_url` provenance; live fallback `nova_grounding` enforces deterministic `findVariantInText` verification and `citationsContent`-only URL validation; Google Places FieldMasks strictly exclude photo fields to avoid per-photo billing.
+
+---
+
+## 3. Offline Indexing Pipeline: Key Engineering Decisions
+
+### 3.1 Seed Pool Hygiene (`vuw7-jmjk` → 5,738 Spots)
+Raw county health-department datasets contain thousands of non-dining permits (grocery aisles, school cafeterias, hospital kitchens, Stanford dorms/fraternities, stadium suites, corporate micro-kitchens, hotel pantries) plus multi-permit duplicates at the same address.
+- `indexer/src/seed/filters.ts` strips non-restaurants, corporate micro-kitchens, out-of-county ZIPs, and the top ~25 national fast-food/coffee chains (preserving Bay Area/California/Asian regional chains), then merges multi-permit duplicates within **75 m** using `O(N)` ZIP buckets.
+- Result: **~9,730 raw SCC DEH rows → 5,738 eligible Santa Clara County restaurants**.
+
+### 3.2 Escalating 3-Tier Crawl Waterfall & `$0` Deduplication (Waves 1–2)
+1. **Open-Data-First URL Resolution:** DuckDB S3 queries prune Overture Maps Places to the Santa Clara County bbox, caching locally and loading into an in-memory `0.01°` spatial grid + phone map for `O(1)` matching before spending a single Bedrock `nova_grounding` call.
+2. **Tier 1 (Static) → Tier 2 (Playwright) → Tier 3 (Vision OCR):**
+   - **Tier 1:** `fetch` + `cheerio` (including Schema.org JSON-LD) + `pdf-parse` with SSRF guards, `robots.txt` compliance, and per-domain rate limiting.
+   - **Tier 2:** `playwright-core` Chromium guarded by an async semaphore (`PLAYWRIGHT_CONCURRENCY=3`) with periodic browser recycling (`PLAYWRIGHT_RECYCLE_EVERY=100`), XHR/JSON interception (capturing Toast/Menufy/Square/Clover payloads), and menu tab clicking.
+   - **Tier 3:** `pdftoppm` PDF page splitting + AWS Bedrock Nova 2 Lite Vision OCR with disk transcript caching and automatic cleanup of rendered JPEGs/media binaries (`0` leftover binaries on disk).
+3. **`$0` Cost-Control Gates:**
+   - **Regional sibling cloning (`chain_clone`):** Sibling locations sharing a canonical brand and official registrable domain reuse snapshots or extracted dishes at `$0` (while distinct first-party ordering store slugs are still crawled individually).
+   - **Pre-extraction menu-likeness gate & 4-chunk cap:** Rejects cookie/navigation stubs and bare POS vendor roots before invoking Bedrock; prioritizes menu-like chunks and caps per-restaurant extraction to 4 chunks.
+   - **Brand-safe `combined_hash` reuse:** Reuses previously extracted dishes when normalized menu snapshots match identically within the same brand.
+4. **Waves 1–2 Production Outcome (0 SerpApi):**
+   - **2,208 restaurants extracted** (**38.5%** of raw DEH / **~49%** of real open restaurants)
+   - **123,806 dishes** indexed in **15.2 hrs** unattended inside `tmux` on EC2 `t3.large`
+   - **$48.96** total Bedrock spend (**$0.0222/indexed restaurant**)
+
+### 3.3 Wave 3: Redesigning SerpApi Backfill (`--maps-first --verified-only`)
+After Waves 1–2, remaining unindexed DEH rows fell into two very different buckets:
+- **High-value real restaurants** blocked by WAF/robots (`blocked_waf`, `blocked_robots`), marketplace-only storefronts (`marketplace_only`), or Overture-verified spots without an official website.
+- **Unverified DEH noise** (permanently closed businesses, misclassified grocery/convenience/liquor/hardware stores, ghost permits).
+
+Running a naive `google`-first SerpApi flow wastes 2–3 calls per dead DEH record before discovering there is no menu. In commit `f13b171`, we redesigned Wave 3 around two flags (`indexer/src/fetch/serpapiFallback.ts` & `indexer/src/db/store.ts`):
+- **`--verified-only` ROI priority ordering:** Filters out unverified DEH noise and orders targets strictly by expected yield: `is_golden` → `blocked_waf` → `blocked_robots` → `marketplace_only` → Overture-verified `no_website` → Overture-verified `empty_menu`.
+- **`--maps-first` 1–2 call strategy:** Starts directly with `engine=google_maps` (Call 1). If `open_state` / `business_status` signals `CLOSED_PERMANENTLY` or Maps types match non-food stores (`grocery store`, `supermarket`, `convenience store`, `pharmacy`, etc., while preserving food allowlist types), the spot is marked and skipped in **1 call**. Otherwise, Call 2 fetches Google Maps Menu Photos (`engine=google_maps_photos`, `category_id=CgIYIQ`) and runs Bedrock Nova 2 Lite Vision OCR on up to 4 menu photos.
+
+**Wave 3 Production Outcome (~200 free SerpApi calls):**
+- **+71/74 restaurants extracted** (**95.9%** extract rate)
+- **~73%** Google Maps menu photo hit rate
+- Instant **1-call skip** on permanently closed spots and grocery/non-food stores
+- Lifted open golden edge-case coverage to **16/17 (94.1%)**
+
+### 3.4 Multilingual FTS5 & The Vietnamese `Đ`/`đ` Edge Case
+SQLite's `unicode61 remove_diacritics 2` strips combining diacritics (`Ú` → `U`, `Ậ` → `A`), but Unicode treats Vietnamese `Đ`/`đ` (`U+0110`/`U+0111`) as distinct base letters rather than decomposed `D` + combining stroke. Without intervention, searching `"bun dau mam tom"` or `"pho dac biet"` silently misses `"Bún Đậu Mắm Tôm"` and `"Phở Đặc Biệt"`.
+- **Fix:** `foldVietnameseD()` applied deterministically on both FTS5 write/delete (`indexer/src/db/store.ts`) and query execution (`server/src/services/localMenuIndex.ts`), paired with a separate CJK bigram FTS5 index so unaccented Vietnamese, English, and CJK (`臭豆腐`) queries all execute in `< 15 ms`.
+
+---
+
+## 4. Empirical Vector Search & Sparse-Menu Benchmark
+
+Audit of the Wave 0 cross-county canary DB revealed a critical data characteristic: **51.2%** of extracted dishes across all restaurants—and **65.9%** of native-script ethnic dishes—have no menu description (`description IS NULL` or `< 15` chars).
+
+We ran a controlled A/B benchmark on **1,086 main dishes** across 10 diverse golden restaurants (69.4% sparse menus) comparing extraction-time LLM `vibe_cues` against raw multilingual embeddings + query-time HyDE:
+
+| Approach | Result on 10 Sparse/Abstract Vibe Queries | Engineering Verdict |
+| :--- | :--- | :--- |
+| **Extraction-time Nova 2 Lite `vibe_cues`** | Hallucinated ingredients on unaccented Vietnamese names (`Hot Vit Lon` balut → *"steamed chicken"*; `Bap Xao Tep Kho` stir-fried corn → *"fried rice with eggs"*) | **Rejected.** Keeps `extract` strictly factual and avoids ~$14/county in extra tokens and index pollution. |
+| **Amazon Titan Text V2 (`512-D`)** | Good vectors, but **1 text/request only**; throttled at ~76 RPM on Bedrock (~41 hrs online at county scale) | **Deferred** (viable only via Bedrock Batch Inference at multi-million dish scale). |
+| **Cohere Multilingual v3 (`int8`, 1024-D) + Query-Time HyDE + FTS5 RRF (`k=60`)** | Rescued **8/10** abstract/sparse vibe queries with zero re-extraction; **96 texts/request** with **0 throttles** | **Selected.** Embedded all **126,643** SCC main dishes for **~$0.40**, hash-gated by SHA-256 `text_hash`. |
+
+### Measured Embedding & Retrieval Characteristics
+- **Embedding input construction (`indexer/src/embed/dishEmbedder.ts`):** Concatenates `raw_name`, distinct `canonical_name` (crucial for bridging native dish names with English terms), `native_name`, `[category]`, `description`, `flavor_tags`, `dietary_tags`, and `@ restaurant_name`, hashed with SHA-256 (`text_hash`) so incremental re-runs skip unchanged rows at `$0`.
+- **Latency budget on `t4g.small`:**
+  - FTS5 lexical query: `~10 ms`
+  - Geo-filtered pure-Node `Int8Array` cosine scan: `38.2 ms` (10k dishes) – `149.6 ms` (35k dishes)
+  - Cohere `search_query` embedding: `~209 ms`
+  - Query-time HyDE expansion: `~1.0 s` cold (`0 ms` on cached normalized queries, 7-day TTL)
+  - **Total Tier 0 latency:** `~0.3 s` cached / `~1.3 s` cold HyDE (vs. 10–25 s for live web crawling & grounding).
+
+---
+
+## 5. Online Integration, Live Hydration & Choice C3 UX
+
+### Tier 0 Local Index (`server/src/services/localMenuIndex.ts`)
+- Opens `scc-menus-compact.db` in read-only mode (`readOnly: true`) and computes **dynamic coverage bounds** directly from indexed restaurant coordinates rather than relying on hardcoded bounding boxes.
+- Preserves **Reciprocal Rank Fusion (`k = 60`)** relevance order across FTS5 (with relaxed `OR` fallback when strict `AND` returns `< 5` hits) and `Int8Array` cosine similarity.
+- Groups top matching dishes by restaurant (deduping variants, retaining top matched dishes with exact prices and `source_url`) and falls back automatically to the 4-stage live pipeline if the query falls outside indexed bounds or yields `< 3` local restaurant matches.
+
+### Lightweight Live Hydration (`server/src/services/placesHydrator.ts`)
+- Reconciles winning indexed restaurants to Google Places **once** in a persistent `restaurant_place_links` table (also caching unmatched Places misses so dead/unlisted spots are not repeatedly re-queried).
+- Fetches live `rating`, `userRatingCount`, `currentOpeningHours` / `openNow`, and `priceLevel` only for top winners—honoring `"open now"` / `"open late"` filters without running Places Text Search or `nova_grounding`.
+
+### Choice C3 Client UX (`client/`)
+- **Inside indexed coverage:** Renders matching restaurants immediately on submit with top 1–3 matched dishes and real extracted prices, paired with a horizontal bar of **grounded dish filter chips** (`All (18)` · `Bún Bò Huế (5)` · `Phở Gà (4)` · `Laksa (3)`) guaranteed to have local matches—eliminating mandatory intermediate modal clicks.
+- **Outside indexed coverage (SF, Oakland, etc.):** Preserves the two-step vibe picker and 4-stage live SSE streaming pipeline with zero regression.
+
+---
+
+## 6. Final Unit Economics & Statewide Scaling Path
+
+### Santa Clara County Cost Breakdown
+- **Waves 1–2 (Tiers 1–3, 2,208 spots / 123,806 dishes):** `$48.96` Bedrock (`$0.0222/indexed spot`, 15.2 hrs)
+- **Wave 3 (`--maps-first --verified-only`, +71/74 spots):** `~200` free-tier SerpApi calls + `$2.34` incremental Bedrock OCR/extraction (bringing total Bedrock spend to **`$51.30`** across **2,292** indexed restaurants and **129,656** total dishes / **126,643** main dishes)
+- **Vector Embeddings (126,643 main dishes, Cohere Multilingual v3 `int8`):** **`~$0.40`**
+- **All-in Santa Clara County LLM + Embedding Spend:** **`~$51.70`** (`~$0.0226` per indexed restaurant)
+
+### Verification Status
+- **`indexer/` unit & integration tests:** **27/27 passing** (filters, Vietnamese `Đ`→`D` FTS5 folding, CJK bigrams, `chain_clone`, `combined_hash` reuse, `--maps-first` closed/non-food skip logic, `--verified-only` ROI ordering, `text_hash` idempotency, `Int8Array` cosine math, RRF ordering).
+- **`server/` unit & integration tests:** **18/18 passing** (offline mock-forced live pipeline, Tier 0 local hybrid search, RRF sort preservation, dynamic coverage bounds, Places hydrator reconciliation + unmatched miss caching, SSE streaming, 15-mile auto-widening).
+- **`client/` production build:** Clean TypeScript check and Vite bundle (`tsc -b && vite build`).
+
+### Next: Generic Expansion Across the 9-County Bay Area & California
+Because county health-permit APIs vary widely (or do not exist), expansion beyond Santa Clara County standardizes on **Overture Maps Places** (`seed --source overture --bbox`) as the universal Stage 1 seed (`operating_status = 'open'`, `confidence >= 0.75`), paired with:
+1. **Regional read-only SQLite shards** (`bay_area.db`, `la_oc.db`, `san_diego.db`) routed by `(lat, lng)` on a single `t4g.medium` before ever needing Postgres + `pgvector`.
+2. **AWS Bedrock Batch Inference** for 50% token savings and zero RPM throttling at 500k–1.5M+ dish scale.
+3. **Demand-driven auto-growth flywheel:** Logging live-fallback discoveries from user searches into an incremental crawl/embed queue, with `combined_hash` and `text_hash` skipping unchanged menus at `$0`.

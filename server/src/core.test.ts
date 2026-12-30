@@ -1,30 +1,46 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SearchSSEEvent } from '../../shared/types.js';
+import { compareRestaurants } from '../../shared/sortRestaurants.js';
+import type { SearchSSEEvent, VerifiedRestaurant } from '../../shared/types.js';
 import { buildDishKey, DishCacheDb } from './db/cache.js';
 import { expandDishQuery, expandMultipleDishes } from './services/dishExpander.js';
+import {
+  classifyGroundedDishMatch,
+  findMatchingCitation,
+  findVariantInText,
+} from './services/dishMatcher.js';
+import {
+  computeL2NormInt8,
+  LocalMenuIndex,
+} from './services/localMenuIndex.js';
 import {
   htmlToCleanText,
   selectMenuSubLinks,
   shouldSkipStaticScrape,
 } from './services/menuFetcher.js';
 import {
-  circleToBoundingBox,
   extractCityFromAddress,
   isOpenLateHours,
   rankCandidates,
   type CandidatePlace,
 } from './services/places.js';
 import {
+  hydrateLocalRestaurants,
+  UNMATCHED_PLACE_LINK_SENTINEL,
+  type HydratorFetchFn,
+} from './services/placesHydrator.js';
+import {
   buildAutoWidenSteps,
   runDishSearchStream,
 } from './services/searchEngine.js';
-import { haversineMiles } from './utils/geo.js';
 import {
-  classifyGroundedDishMatch,
-  findMatchingCitation,
-  findVariantInText,
-  normalizeText,
-} from './utils/text.js';
+  circleToBoundingBox,
+  haversineMiles,
+} from './utils/geo.js';
+import { normalizeText } from './utils/text.js';
 
 describe('Vietnamese, CJK & Unicode text matching and citation guards', () => {
   it('normalizes Vietnamese diacritics including đ/Đ and preserves CJK characters', () => {
@@ -260,9 +276,9 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       buildDishKey('Súp Cua', ['quail egg']),
     );
 
-    // Deterministic clock: Positive TTL = 60s, Negative (cuisine_only) TTL = 5s
-    let nowMs = 1_700_000_000_000;
-    cache = new DishCacheDb(':memory:', 60_000, 5_000, 10_000, () => nowMs);
+    // Positive TTL = 60s, Negative (cuisine_only) TTL = 5s with injectable fake clock
+    let clockMs = 1_700_000_000_000;
+    cache = new DishCacheDb(':memory:', 60_000, 5_000, 10_000, () => clockMs);
 
     await cache.setVerification('place-1', 'Súp Cua', {
       tier: 'confirmed_menu',
@@ -273,10 +289,9 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       sourceLabel: 'Official Menu',
       sourceType: 'official_menu',
       modifierMatch: false,
-      verifiedAt: nowMs,
+      verifiedAt: clockMs,
       fromCache: false,
     });
-
     await cache.setVerification('place-miss', 'Súp Cua', {
       tier: 'cuisine_only',
       matchedItemName: null,
@@ -286,12 +301,12 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
       sourceLabel: null,
       sourceType: 'none',
       modifierMatch: false,
-      verifiedAt: nowMs,
+      verifiedAt: clockMs,
       fromCache: false,
     });
 
-    // Advance 10s: positive entry (60s TTL) stays valid, negative entry (5s TTL) expires
-    nowMs += 10_000;
+    // Advance fake clock 10s -> positive (60s TTL) still valid, negative (5s TTL) expired
+    clockMs += 10_000;
 
     const pos = await cache.getVerification('place-1', 'Súp Cua', ['open late']);
     expect(pos?.fromCache).toBe(true);
@@ -364,5 +379,788 @@ describe('Dish expansion, multi-dish selection, SQLite cache hygiene, and SSE au
     const names = restaurants.map((r) => r.evidence.matchedItemName ?? '');
     expect(names.some((n) => n.toLowerCase().includes('bún bò huế'))).toBe(true);
     expect(names.some((n) => n.toLowerCase().includes('khao soi'))).toBe(true);
+  });
+});
+
+function createFixtureMenuIndexDb(): { dbPath: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-track3-test-'));
+  const dbPath = path.join(dir, 'scc-menus-compact.db');
+  const db = new DatabaseSync(dbPath);
+
+  db.exec(`
+    CREATE TABLE restaurants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT 'SAN JOSE',
+      postal_code TEXT NOT NULL DEFAULT '',
+      lat REAL,
+      lng REAL,
+      phone TEXT,
+      website_url TEXT,
+      source_type TEXT
+    );
+
+    CREATE TABLE dishes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      restaurant_id INTEGER NOT NULL,
+      raw_name TEXT NOT NULL,
+      canonical_name TEXT NOT NULL,
+      native_name TEXT,
+      category TEXT,
+      description TEXT,
+      price_raw TEXT,
+      price_min_cents INTEGER,
+      is_addon INTEGER NOT NULL DEFAULT 0,
+      flavor_tags TEXT NOT NULL DEFAULT '[]',
+      dietary_tags TEXT NOT NULL DEFAULT '[]',
+      source_url TEXT NOT NULL
+    );
+
+    CREATE VIRTUAL TABLE dishes_fts USING fts5(
+      raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+      content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    );
+
+    CREATE VIRTUAL TABLE dishes_fts_cjk USING fts5(
+      cjk_tokens, tokenize='unicode61'
+    );
+
+    CREATE TABLE dish_embeddings (
+      dish_id INTEGER PRIMARY KEY,
+      model_id TEXT NOT NULL,
+      dims INTEGER NOT NULL,
+      text_hash TEXT NOT NULL,
+      vector_i8 BLOB NOT NULL,
+      l2_norm REAL NOT NULL,
+      vibe_cues TEXT
+    );
+  `);
+
+  const insertRest = db.prepare(
+    `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, phone, website_url, source_type)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'official_site') RETURNING id`,
+  );
+  const insertDish = db.prepare(
+    `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, '[]', ?) RETURNING id`,
+  );
+  const insertFts = db.prepare(
+    `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+     VALUES (?, ?, ?, ?, ?, ?, '')`,
+  );
+  const insertEmb = db.prepare(
+    `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+     VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+  );
+
+  const addRestaurantWithDishes = (
+    r: { name: string; address: string; city: string; zip: string; lat: number; lng: number; phone: string; url: string },
+    dishes: Array<{
+      raw: string;
+      canonical: string;
+      native: string | null;
+      desc: string;
+      price: string;
+      cents: number;
+      flavors: string[];
+      vec: number[];
+    }>,
+  ) => {
+    const rRow = insertRest.get(
+      r.name,
+      r.address,
+      r.city,
+      r.zip,
+      r.lat,
+      r.lng,
+      r.phone,
+      r.url,
+    ) as { id: number };
+    for (const d of dishes) {
+      const dRow = insertDish.get(
+        rRow.id,
+        d.raw,
+        d.canonical,
+        d.native,
+        'Noodle Soups',
+        d.desc,
+        d.price,
+        d.cents,
+        JSON.stringify(d.flavors),
+        r.url,
+      ) as { id: number };
+      const fold = (s: string) => s.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+      insertFts.run(
+        dRow.id,
+        fold(d.raw),
+        fold(d.canonical),
+        fold(d.native ?? ''),
+        fold(d.desc),
+        d.flavors.join(' '),
+      );
+      const vec = new Int8Array(d.vec);
+      insertEmb.run(
+        dRow.id,
+        `hash-${dRow.id}`,
+        new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+        computeL2NormInt8(vec),
+      );
+    }
+  };
+
+  addRestaurantWithDishes(
+    {
+      name: 'Pho Ha Noi',
+      address: '969 Story Rd',
+      city: 'SAN JOSE',
+      zip: '95122',
+      lat: 37.3316,
+      lng: -121.8568,
+      phone: '(408) 555-1001',
+      url: 'https://phohanoi.example.com/menu',
+    },
+    [
+      {
+        raw: 'Phở Gà Ta',
+        canonical: 'Phở Gà',
+        native: 'Phở Gà',
+        desc: 'Comforting free-range ginger chicken noodle soup',
+        price: '$15.50',
+        cents: 1550,
+        flavors: ['brothy', 'comforting'],
+        vec: [100, 15, 0, 0],
+      },
+      {
+        raw: 'Bún Bò Huế Đặc Biệt',
+        canonical: 'Bún Bò Huế',
+        native: 'Bún Bò Huế',
+        desc: 'Spicy lemongrass beef noodle soup',
+        price: '$16.95',
+        cents: 1695,
+        flavors: ['spicy', 'brothy'],
+        vec: [95, 25, 0, 0],
+      },
+    ],
+  );
+
+  addRestaurantWithDishes(
+    {
+      name: 'Bun Bo Hue An Nam',
+      address: '740 Story Rd',
+      city: 'SAN JOSE',
+      zip: '95122',
+      lat: 37.3324,
+      lng: -121.8581,
+      phone: '(408) 555-1002',
+      url: 'https://bbhannam.example.com/menu',
+    },
+    [
+      {
+        raw: '1. Bún Bò Huế',
+        canonical: 'Bún Bò Huế',
+        native: 'Bún Bò Huế',
+        desc: 'Fiery Hue beef and pork knuckle noodle soup',
+        price: '$16.50',
+        cents: 1650,
+        flavors: ['spicy', 'brothy'],
+        vec: [98, 20, 0, 0],
+      },
+    ],
+  );
+
+  addRestaurantWithDishes(
+    {
+      name: 'Penang Curry House',
+      address: '300 S 2nd St',
+      city: 'SAN JOSE',
+      zip: '95113',
+      lat: 37.3335,
+      lng: -121.8861,
+      phone: '(408) 555-1003',
+      url: 'https://penangcurry.example.com/menu',
+    },
+    [
+      {
+        raw: 'Curry Laksa',
+        canonical: 'Laksa',
+        native: null,
+        desc: 'Rich spicy coconut curry noodle broth',
+        price: '$17.25',
+        cents: 1725,
+        flavors: ['spicy', 'creamy', 'brothy'],
+        vec: [92, 30, 0, 0],
+      },
+      {
+        raw: 'Phở Gà',
+        canonical: 'Phở Gà',
+        native: 'Phở Gà',
+        desc: 'Warm aromatic chicken noodle broth',
+        price: '$14.95',
+        cents: 1495,
+        flavors: ['warm', 'brothy'],
+        vec: [88, 10, 0, 0],
+      },
+    ],
+  );
+
+  db.close();
+  return {
+    dbPath,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator + Choice C3 Chips)', () => {
+  let cache: DishCacheDb | null = null;
+
+  afterEach(() => {
+    cache?.close();
+    cache = null;
+  });
+
+  it('detects Santa Clara County coverage accurately and rejects SF/Oakland outside coverage', () => {
+    const fixture = createFixtureMenuIndexDb();
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+    });
+    try {
+      expect(index.isAvailable()).toBe(true);
+      const status = index.getStatus();
+      expect(status.enabled).toBe(true);
+      expect(status.restaurantCount).toBe(3);
+      expect(status.embeddedDishCount).toBe(5);
+
+      // San Jose inside SCC coverage
+      expect(index.isInIndexedCoverage(37.3382, -121.8863, 5)).toBe(true);
+      // San Francisco outside SCC coverage
+      expect(index.isInIndexedCoverage(37.7749, -122.4194, 5)).toBe(false);
+      // Oakland outside SCC coverage
+      expect(index.isInIndexedCoverage(37.8044, -122.2712, 5)).toBe(false);
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('runs HyDE + Cohere vector + FTS5 RRF with 7-day cache reuse and builds Choice C3 grounded dish chips', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+    let hydeCalls = 0;
+    let embedCalls = 0;
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => {
+        hydeCalls++;
+        return {
+          hydeText: 'warm comforting rainy day spicy noodle broth Pho Ga Bun Bo Hue Laksa',
+          canonicalTitle: 'Warm Rainy Day Noodle Broth',
+          modelId: 'test-haiku',
+        };
+      },
+      embedQueryFn: async () => {
+        embedCalls++;
+        const vec = new Int8Array([100, 20, 0, 0]);
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+    });
+
+    try {
+      const first = await index.searchLocalIndex({
+        query: 'comforting rainy day broth',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+
+      expect(first.isVibeQuery).toBe(true);
+      expect(first.usedVector).toBe(true);
+      expect(first.hydeCacheHit).toBe(false);
+      expect(hydeCalls).toBe(1);
+      expect(embedCalls).toBe(1);
+      expect(first.restaurants.length).toBe(3);
+
+      // Pho Ha Noi matched 2 distinct dishes (Phở Gà + Bún Bò Huế)
+      const phoHaNoi = first.restaurants.find((r) => r.name === 'Pho Ha Noi');
+      expect(phoHaNoi?.matchedDishes.length).toBe(2);
+
+      // Grounded Choice C3 dish chips guarantee >= 1 local restaurant match per chip
+      expect(first.chips.length).toBeGreaterThanOrEqual(2);
+      for (const chip of first.chips) {
+        expect(chip.restaurantCount).toBeGreaterThanOrEqual(1);
+        expect(chip.placeIds.length).toBe(chip.restaurantCount);
+      }
+      const bbhChip = first.chips.find((c) => c.label.includes('Bún Bò Huế'));
+      expect(bbhChip?.restaurantCount).toBe(2);
+
+      // Second identical query hits LRU/SQLite HyDE cache -> 0 new HyDE or embed calls!
+      const second = await index.searchLocalIndex({
+        query: 'comforting rainy day broth',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(second.hydeCacheHit).toBe(true);
+      expect(hydeCalls).toBe(1);
+      expect(embedCalls).toBe(1);
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('reconciles local restaurants once via restaurant_place_links and serves Tier 0 SSE stream end-to-end', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => ({
+        hydeText: 'spicy noodle broth Bun Bo Hue Laksa Pho Ga',
+        canonicalTitle: 'Spicy Noodle Broth',
+        modelId: 'test-haiku',
+      }),
+      embedQueryFn: async () => {
+        const vec = new Int8Array([100, 20, 0, 0]);
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+    });
+
+    let placesSearchCalls = 0;
+    const mockFetch: HydratorFetchFn = async (url) => {
+      if (url.includes('places:searchText')) {
+        placesSearchCalls++;
+        return new Response(
+          JSON.stringify({
+            places: [
+              {
+                id: `gplace-${placesSearchCalls}`,
+                displayName: { text: 'Pho Ha Noi' },
+                formattedAddress: '969 Story Rd, San Jose, CA 95122',
+                location: { latitude: 37.3316, longitude: -121.8568 },
+                rating: 4.6,
+                userRatingCount: 1200,
+                priceLevel: 'PRICE_LEVEL_MODERATE',
+                nationalPhoneNumber: '(408) 555-1001',
+                currentOpeningHours: {
+                  openNow: true,
+                  weekdayDescriptions: [
+                    'Monday: 9:00 AM – 11:00 PM',
+                    'Tuesday: 9:00 AM – 11:00 PM',
+                    'Wednesday: 9:00 AM – 11:00 PM',
+                    'Thursday: 9:00 AM – 11:00 PM',
+                    'Friday: 9:00 AM – 11:00 PM',
+                    'Saturday: 9:00 AM – 11:00 PM',
+                    'Sunday: 9:00 AM – 11:00 PM',
+                  ],
+                },
+              },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response('{}', { status: 404 });
+    };
+
+    try {
+      // 1. Hydrator reconciles Pho Ha Noi once, persists link, and reuses cache on repeat call
+      const localRes = await index.searchLocalIndex({
+        query: 'spicy noodle soup',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      const phoOnly = localRes.restaurants.filter((r) => r.name === 'Pho Ha Noi');
+      const h1 = await hydrateLocalRestaurants(phoOnly, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: mockFetch,
+      });
+      expect(h1.placesApiCalls).toBe(1);
+      expect(h1.restaurants[0].placeId).toBe('gplace-1');
+      expect(h1.restaurants[0].rating).toBe(4.6);
+      expect(h1.restaurants[0].isOpenNow).toBe(true);
+      expect(await cache.getPlaceLink(phoOnly[0].restaurantId)).not.toBeNull();
+
+      // Repeat hydration hits restaurant_place_links + places_cache -> 0 Places API calls!
+      const h2 = await hydrateLocalRestaurants(phoOnly, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: mockFetch,
+      });
+      expect(h2.placesApiCalls).toBe(0);
+      expect(h2.cacheHits).toBe(1);
+      expect(h2.restaurants[0].placeId).toBe('gplace-1');
+
+      // 2. Full Option 4 Tier 0 SSE stream inside Santa Clara County
+      const events: SearchSSEEvent[] = [];
+      await runDishSearchStream(
+        {
+          query: 'something warm and brothy',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 5,
+          refresh: false,
+          offset: 0,
+          forceMock: false,
+        },
+        cache,
+        (ev) => events.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          hydrateOptions: { skipNetwork: true },
+        },
+      );
+
+      const expansionEv = events.find((e) => e.type === 'expansion');
+      const chipsEv = events.find((e) => e.type === 'chips');
+      const restEvs = events.filter(
+        (e): e is Extract<SearchSSEEvent, { type: 'restaurant' }> =>
+          e.type === 'restaurant',
+      );
+      const doneEv = events.find((e) => e.type === 'done');
+
+      expect(expansionEv?.type).toBe('expansion');
+      if (expansionEv?.type === 'expansion') {
+        expect(expansionEv.searchSource).toBe('local_index');
+      }
+      expect(chipsEv?.type).toBe('chips');
+      if (chipsEv?.type === 'chips') {
+        expect(chipsEv.chips.length).toBeGreaterThanOrEqual(2);
+      }
+      expect(restEvs.length).toBe(3);
+      expect(restEvs[0].restaurant.matchedDishes?.length).toBeGreaterThanOrEqual(1);
+      expect(doneEv?.type).toBe('done');
+      if (doneEv?.type === 'done') {
+        expect(doneEv.stats.searchSource).toBe('local_index');
+        expect(doneEv.stats.confirmedCount).toBe(3);
+      }
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('expands coverage dynamically to new Bay Area counties from DB bounds and caches unmatched Places misses', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    // Add 3 San Francisco restaurants directly to the fixture DB to verify dynamic bounds
+    const db = new DatabaseSync(fixture.dbPath);
+    for (let i = 1; i <= 3; i++) {
+      const r = db
+        .prepare(
+          `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, website_url, source_type)
+           VALUES (?, ?, 'SAN FRANCISCO', '94103', ?, ?, 'https://sf.example.com/menu', 'official_site') RETURNING id`,
+        )
+        .get(`SF Spot ${i}`, `${100 + i} Mission St`, 37.775 + i * 0.001, -122.419) as {
+        id: number;
+      };
+      const d = db
+        .prepare(
+          `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+           VALUES (?, 'Spicy Dan Dan Noodles', 'Dan Dan Noodles', 'Numbing chili sesame noodles', '$16.00', 1600, 0, '["spicy"]', '[]', 'https://sf.example.com/menu') RETURNING id`,
+        )
+        .get(r.id) as { id: number };
+      db.prepare(
+        `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+         VALUES (?, 'Spicy Dan Dan Noodles', 'Dan Dan Noodles', '', 'Numbing chili sesame noodles', 'spicy', '')`,
+      ).run(d.id);
+    }
+    db.close();
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+    });
+
+    try {
+      // SF is now automatically in coverage without changing hardcoded bounds,
+      // while unindexed Oakland still returns false because nearby count < 3
+      expect(index.isInIndexedCoverage(37.7749, -122.4194, 5)).toBe(true);
+      expect(index.isInIndexedCoverage(37.8044, -122.2712, 5)).toBe(false);
+
+      // Negative reconciliation cache: genuine HTTP 200 empty Places miss caches sentinel for 24h
+      const localRes = await index.searchLocalIndex({
+        query: 'Dan Dan Noodles',
+        lat: 37.7749,
+        lng: -122.4194,
+        radiusMiles: 5,
+        cache,
+        skipLlm: true,
+      });
+      const target = [localRes.restaurants[0]];
+
+      let calls = 0;
+      const transientErrorFetch: HydratorFetchFn = async () => {
+        calls++;
+        return new Response('Service Unavailable', { status: 503 });
+      };
+      // Transient 503 must NOT store a negative sentinel
+      const errRes = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: transientErrorFetch,
+      });
+      expect(errRes.placesApiCalls).toBe(1);
+      expect(await cache.getPlaceLink(target[0].restaurantId)).toBeNull();
+
+      // Genuine 200 with no matching places caches UNMATCHED_PLACE_LINK_SENTINEL
+      const emptyFetch: HydratorFetchFn = async () => {
+        calls++;
+        return new Response(JSON.stringify({ places: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      };
+      const miss1 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+      });
+      expect(miss1.placesApiCalls).toBe(1);
+      expect((await cache.getPlaceLink(target[0].restaurantId))?.googlePlaceId).toBe(
+        UNMATCHED_PLACE_LINK_SENTINEL,
+      );
+
+      // Repeat hydration hits the 24h negative cache -> 0 Places API calls!
+      const miss2 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+      });
+      expect(miss2.placesApiCalls).toBe(0);
+      expect(miss2.cacheHits).toBe(1);
+      expect(calls).toBe(2);
+
+      // Explicit refresh bypasses the negative miss sentinel and retries Places
+      const miss3 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+        refresh: true,
+      });
+      expect(miss3.placesApiCalls).toBe(1);
+      expect(calls).toBe(3);
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('preserves Tier 0 RRF relevance order on "best" sort while honoring distance/rating and live-pipeline sorting', () => {
+    const makeRestaurant = (
+      id: string,
+      distanceMiles: number,
+      rating: number,
+      tier: VerifiedRestaurant['evidence']['tier'] = 'confirmed_menu',
+      modifierMatch = false,
+    ): VerifiedRestaurant => ({
+      placeId: id,
+      name: id,
+      address: '100 Main St, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles,
+      rating,
+      ratingCount: 100,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 9:00 PM',
+      websiteUri: 'https://example.com',
+      googleMapsUri: 'https://maps.google.com',
+      cuisineLabel: 'Vietnamese',
+      evidence: {
+        tier,
+        matchedItemName: 'Bun Bo Hue',
+        price: '$16.00',
+        snippet: 'Menu match',
+        sourceUrl: 'https://example.com/menu',
+        sourceLabel: 'Menu Index',
+        sourceType: 'official_menu',
+        modifierMatch,
+        verifiedAt: Date.now(),
+        fromCache: true,
+      },
+    });
+
+    // Arrival order from Tier 0 RRF: far-high-relevance (#1), mid (#2), close-low-relevance (#3)
+    const rrfOrdered = [
+      makeRestaurant('rrf-1-far', 4.6, 4.4),
+      makeRestaurant('rrf-2-mid', 2.3, 4.8),
+      makeRestaurant('rrf-3-close', 0.7, 4.2),
+    ];
+
+    // 1. Tier 0 `best` preserves server RRF order instead of re-sorting by distance
+    const tier0Best = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'local_index'),
+    );
+    expect(tier0Best.map((r) => r.placeId)).toEqual([
+      'rrf-1-far',
+      'rrf-2-mid',
+      'rrf-3-close',
+    ]);
+
+    // 2. Tier 0 `best` still promotes explicit modifier matches while keeping relative RRF order
+    const withModifier = [
+      makeRestaurant('rrf-1-far', 4.6, 4.4, 'confirmed_menu', false),
+      makeRestaurant('rrf-2-mod', 3.1, 4.5, 'confirmed_menu', true),
+      makeRestaurant('rrf-3-close', 0.5, 4.2, 'confirmed_menu', false),
+    ];
+    const tier0ModBest = [...withModifier].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'local_index'),
+    );
+    expect(tier0ModBest.map((r) => r.placeId)).toEqual([
+      'rrf-2-mod',
+      'rrf-1-far',
+      'rrf-3-close',
+    ]);
+
+    // 3. Explicit `distance` and `rating` sorts still work under Tier 0
+    const tier0Dist = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'distance', 'local_index'),
+    );
+    expect(tier0Dist.map((r) => r.placeId)).toEqual([
+      'rrf-3-close',
+      'rrf-2-mid',
+      'rrf-1-far',
+    ]);
+
+    const tier0Rating = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'rating', 'local_index'),
+    );
+    expect(tier0Rating.map((r) => r.placeId)).toEqual([
+      'rrf-2-mid',
+      'rrf-1-far',
+      'rrf-3-close',
+    ]);
+
+    // 4. Live pipeline `best` still ranks by evidence tier -> distance
+    const liveList = [
+      makeRestaurant('mentioned-close', 0.4, 4.9, 'mentioned'),
+      makeRestaurant('confirmed-far', 4.1, 4.3, 'confirmed_menu'),
+      makeRestaurant('confirmed-close', 1.2, 4.1, 'confirmed_menu'),
+    ];
+    const liveBest = [...liveList].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'live_pipeline'),
+    );
+    expect(liveBest.map((r) => r.placeId)).toEqual([
+      'confirmed-close',
+      'confirmed-far',
+      'mentioned-close',
+    ]);
+  });
+
+  it('ranks strict all-term AND FTS5 dish matches ahead of relaxed OR partial matches', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-exact-and-test-'));
+    const dbPath = path.join(dir, 'scc-menus-compact.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL, vibe_cues TEXT
+        );
+      `);
+
+      const addRow = (
+        restName: string,
+        dishes: Array<{ name: string; vec: number[] }>,
+      ) => {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '1111 Story Rd', 'SAN JOSE', '95122', 37.3328, -121.8563, 'official_site') RETURNING id`,
+          )
+          .get(restName) as { id: number };
+        for (const d of dishes) {
+          const dRow = db
+            .prepare(
+              `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+               VALUES (?, ?, ?, 0, 'https://example.com') RETURNING id`,
+            )
+            .get(r.id, d.name, d.name) as { id: number };
+          const folded = d.name.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+          db.prepare(
+            `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+             VALUES (?, ?, ?, '', '', '', '')`,
+          ).run(dRow.id, folded, folded);
+          const v = new Int8Array(d.vec);
+          db.prepare(
+            `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+             VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+          ).run(
+            dRow.id,
+            `h-${dRow.id}`,
+            new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+            computeL2NormInt8(v),
+          );
+        }
+      };
+
+      // Restaurant A only matches 1 term via OR ("Dau") across 2 dishes, with high vector score
+      addRow('Nuoc Mia Stall', [
+        { name: 'Mia Dau', vec: [120, 0, 0, 0] },
+        { name: 'Mia Thom', vec: [115, 10, 0, 0] },
+      ]);
+      // Restaurant B has the exact 4-term Vietnamese dish (matching strict AND) with lower vector score
+      addRow('Buon Me Cafe', [
+        { name: 'Bún Đậu Mắm Tôm', vec: [40, 90, 0, 0] },
+      ]);
+      // Third restaurant so coverage >= 3
+      addRow('Dong Phuong Tofu', [
+        { name: 'Bún Mắm', vec: [60, 60, 0, 0] },
+      ]);
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const qVec = new Int8Array([120, 0, 0, 0]);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      embedQueryFn: async () => ({
+        vector: qVec,
+        l2Norm: computeL2NormInt8(qVec),
+      }),
+      hydeFn: async () => null,
+    });
+
+    try {
+      const res = await idx.searchLocalIndex({
+        query: 'bun dau mam tom',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 8,
+        cache,
+      });
+      expect(res.restaurants.length).toBeGreaterThanOrEqual(2);
+      expect(res.restaurants[0].name).toBe('Buon Me Cafe');
+      expect(res.restaurants[0].matchedDishes[0].name).toBe('Bún Đậu Mắm Tôm');
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

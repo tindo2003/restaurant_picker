@@ -1,17 +1,18 @@
 import {
   BedrockRuntimeClient,
   ConverseCommand,
+  InvokeModelCommand,
   type ContentBlock,
   type Tool,
 } from '@aws-sdk/client-bedrock-runtime';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
+import { extractJsonFromText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
-  extractJsonFromText,
   findMatchingCitation,
   type CitationCandidate,
-} from '../utils/text.js';
+} from './dishMatcher.js';
 
 let bedrockClient: BedrockRuntimeClient | null = null;
 
@@ -483,4 +484,134 @@ export async function verifyBatchWithBedrockGrounding(params: {
   } finally {
     cleanup();
   }
+}
+
+/**
+ * Embeds a single search query via AWS Bedrock Cohere Multilingual v3 (`int8`, 1024-D)
+ * with `input_type: "search_query"` for Track 3 Tier 0 hybrid vector search.
+ */
+export async function embedQueryCohereInt8(
+  queryText: string,
+  options: {
+    modelId?: string;
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  } = {},
+): Promise<{ vector: Int8Array; l2Norm: number } | null> {
+  const cleaned = queryText.trim();
+  if (!cleaned || !isBedrockConfigured() || options.signal?.aborted) {
+    return null;
+  }
+
+  const modelId = options.modelId ?? config.cohereEmbedModelId;
+  const { signal, cleanup } = createTimedSignal(
+    options.timeoutMs ?? 8_000,
+    options.signal,
+  );
+
+  try {
+    const body = JSON.stringify({
+      texts: [cleaned.slice(0, 1800)],
+      input_type: 'search_query',
+      embedding_types: ['int8'],
+      truncate: 'END',
+    });
+
+    const command = new InvokeModelCommand({
+      modelId,
+      contentType: 'application/json',
+      accept: 'application/json',
+      body: new TextEncoder().encode(body),
+    });
+
+    const response = await getClient().send(command, { abortSignal: signal });
+    const rawJson = new TextDecoder().decode(response.body);
+    const parsed = JSON.parse(rawJson) as {
+      embeddings?: { int8?: number[][] } | number[][];
+    };
+
+    const rawVectors = Array.isArray(parsed.embeddings)
+      ? parsed.embeddings
+      : parsed.embeddings?.int8;
+
+    if (!Array.isArray(rawVectors) || !Array.isArray(rawVectors[0])) {
+      return null;
+    }
+
+    const raw = rawVectors[0];
+    const vector = new Int8Array(raw.length);
+    let sumSq = 0;
+    for (let i = 0; i < raw.length; i++) {
+      const clamped = Math.max(-128, Math.min(127, Math.round(Number(raw[i]) || 0)));
+      vector[i] = clamped;
+      sumSq += clamped * clamped;
+    }
+
+    return {
+      vector,
+      l2Norm: Math.sqrt(sumSq),
+    };
+  } catch (error) {
+    if (!options.signal?.aborted) {
+      console.warn(
+        `[bedrock] Cohere query embed failed (${modelId}):`,
+        (error as Error).message,
+      );
+    }
+    return null;
+  } finally {
+    cleanup();
+  }
+}
+
+interface RawHydeExpansion {
+  hydeText?: string;
+  canonicalTitle?: string;
+}
+
+/**
+ * Generates a concise 35-50 word HyDE sensory + concrete Bay Area dish expansion
+ * for abstract vibe/craving queries before embedding with Cohere `search_query`.
+ */
+export async function generateHydeQueryExpansion(
+  rawQuery: string,
+  options: { signal?: AbortSignal; timeoutMs?: number } = {},
+): Promise<{
+  hydeText: string;
+  canonicalTitle: string | null;
+  modelId: string;
+} | null> {
+  const cleaned = rawQuery.trim();
+  if (!cleaned || !isBedrockConfigured() || options.signal?.aborted) {
+    return null;
+  }
+
+  const systemPrompt =
+    'You are a San Francisco Bay Area culinary search assistant. Expand food cravings into concrete menu language for multilingual semantic dish retrieval. Return ONLY valid JSON.';
+  const userPrompt = [
+    `User food query: "${cleaned}"`,
+    'Write a 35-50 word hypothetical menu description combining key sensory cues (flavor, texture, temperature, broth/sauce) and 4-6 concrete dishes commonly found on Santa Clara County / Bay Area restaurant menus (including Vietnamese, Chinese, Taiwanese, Japanese, Korean, Thai, Mexican, Indian, or American names where relevant).',
+    'Return ONLY JSON: {"canonicalTitle": "<2-4 word clean title>", "hydeText": "<35-50 word menu-style sensory & dish text>"}',
+  ].join('\n');
+
+  const parsed = await invokeBedrockJson<RawHydeExpansion>(
+    systemPrompt,
+    userPrompt,
+    240,
+    {
+      modelOrder: [config.bedrockExpandModelId, config.bedrockFastModelId],
+      signal: options.signal,
+      timeoutMs: options.timeoutMs ?? 8_000,
+      temperature: 0.15,
+    },
+  );
+
+  const hydeText = parsed?.hydeText?.trim();
+  if (!hydeText) return null;
+
+  return {
+    hydeText,
+    canonicalTitle: parsed?.canonicalTitle?.trim() || null,
+    modelId: config.bedrockExpandModelId,
+  };
 }

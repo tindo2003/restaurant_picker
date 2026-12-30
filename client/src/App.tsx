@@ -2,8 +2,10 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import type {
   BayAreaPreset,
   GeocodeResult,
+  LocalIndexStatus,
   VerifiedRestaurant,
 } from '../../shared/types';
+import { compareRestaurants } from '../../shared/sortRestaurants';
 import { FilterBar, type FilterState } from './components/FilterBar';
 import { MapView } from './components/MapView';
 import { ProgressBanner } from './components/ProgressBanner';
@@ -36,6 +38,8 @@ export function App() {
   const [showUnverified, setShowUnverified] = useState(false);
   const [mobileView, setMobileView] = useState<'list' | 'map'>('list');
   const [serverMockMode, setServerMockMode] = useState(true);
+  const [localIndexStatus, setLocalIndexStatus] =
+    useState<LocalIndexStatus | null>(null);
 
   const [filters, setFilters] = useState<FilterState>({
     openNow: false,
@@ -48,13 +52,14 @@ export function App() {
   const {
     state,
     search,
+    selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,
     searchVibeAsLiteral,
     refreshVibeIdeas,
     refreshLive,
     loadMore,
-  } = useDishSearch();
+  } = useDishSearch(localIndexStatus);
 
   useEffect(() => {
     fetch('/api/presets')
@@ -66,9 +71,14 @@ export function App() {
 
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
-      .then((data: { mockMode?: boolean } | null) => {
-        if (typeof data?.mockMode === 'boolean') setServerMockMode(data.mockMode);
-      })
+      .then(
+        (
+          data: { mockMode?: boolean; localIndex?: LocalIndexStatus } | null,
+        ) => {
+          if (typeof data?.mockMode === 'boolean') setServerMockMode(data.mockMode);
+          if (data?.localIndex) setLocalIndexStatus(data.localIndex);
+        },
+      )
       .catch(() => {});
   }, []);
 
@@ -164,69 +174,78 @@ export function App() {
     }
   }, []);
 
-  const { verified, similar, unverified, mapRestaurants } = useMemo(() => {
-    const passesCommonFilters = (r: VerifiedRestaurant) => {
-      if (filters.openNow && r.isOpenNow === false) return false;
-      if (filters.price !== 'all' && r.priceLevel !== filters.price) return false;
-      if (filters.minRating > 0 && (r.rating ?? 0) < filters.minRating) return false;
-      return true;
-    };
+  const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
+    useMemo(() => {
+      const activeChip = state.activeDishChipId
+        ? state.groundedChips.find((c) => c.id === state.activeDishChipId) ?? null
+        : null;
 
-    const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) => {
-      if (filters.sortBy === 'distance') {
-        return a.distanceMiles - b.distanceMiles;
-      }
-      if (filters.sortBy === 'rating') {
-        return (b.rating ?? 0) - (a.rating ?? 0) || a.distanceMiles - b.distanceMiles;
-      }
-      const tierRank = {
-        confirmed_menu: 0,
-        mentioned: 1,
-        similar_dish: 2,
-        cuisine_only: 3,
+      const passesDishChip = (r: VerifiedRestaurant) => {
+        if (!state.activeDishChipId) return true;
+        if (
+          r.matchedDishes?.some((d) => d.clusterKey === state.activeDishChipId)
+        ) {
+          return true;
+        }
+        return Boolean(activeChip?.placeIds.includes(r.placeId));
       };
-      const tDiff = tierRank[a.evidence.tier] - tierRank[b.evidence.tier];
-      if (tDiff !== 0) return tDiff;
-      if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
-        return a.evidence.modifierMatch ? -1 : 1;
-      }
-      return a.distanceMiles - b.distanceMiles;
-    };
 
-    const verifiedList = state.restaurants
-      .filter((r) => {
-        if (filters.confirmedOnly) return r.evidence.tier === 'confirmed_menu';
-        return (
-          r.evidence.tier === 'confirmed_menu' ||
-          r.evidence.tier === 'mentioned'
-        );
-      })
-      .filter(passesCommonFilters)
-      .sort(sortFn);
+      const passesCommonFilters = (r: VerifiedRestaurant) => {
+        if (filters.openNow && r.isOpenNow === false) return false;
+        if (filters.price !== 'all' && r.priceLevel !== filters.price) return false;
+        if (filters.minRating > 0 && (r.rating ?? 0) < filters.minRating) return false;
+        return true;
+      };
 
-    const similarList = state.restaurants
-      .filter((r) => r.evidence.tier === 'similar_dish')
-      .filter(passesCommonFilters)
-      .sort(sortFn);
+      const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) =>
+        compareRestaurants(a, b, filters.sortBy, state.searchSource);
 
-    const unverifiedList = state.restaurants
-      .filter((r) => r.evidence.tier === 'cuisine_only')
-      .filter(passesCommonFilters)
-      .sort((a, b) => a.distanceMiles - b.distanceMiles);
+      const verifiedBeforeChip = state.restaurants
+        .filter((r) => {
+          if (filters.confirmedOnly) return r.evidence.tier === 'confirmed_menu';
+          return (
+            r.evidence.tier === 'confirmed_menu' ||
+            r.evidence.tier === 'mentioned'
+          );
+        })
+        .filter(passesCommonFilters);
 
-    const pins: VerifiedRestaurant[] = [
-      ...verifiedList,
-      ...(verifiedList.length < 3 ? similarList : []),
-      ...(showUnverified ? unverifiedList : []),
-    ];
+      const verifiedList = verifiedBeforeChip
+        .filter(passesDishChip)
+        .sort(sortFn);
 
-    return {
-      verified: verifiedList,
-      similar: similarList,
-      unverified: unverifiedList,
-      mapRestaurants: pins,
-    };
-  }, [filters, showUnverified, state.restaurants]);
+      const similarList = state.restaurants
+        .filter((r) => r.evidence.tier === 'similar_dish')
+        .filter(passesCommonFilters)
+        .filter(passesDishChip)
+        .sort(sortFn);
+
+      const unverifiedList = state.restaurants
+        .filter((r) => r.evidence.tier === 'cuisine_only')
+        .filter(passesCommonFilters)
+        .sort((a, b) => a.distanceMiles - b.distanceMiles);
+
+      const pins: VerifiedRestaurant[] = [
+        ...verifiedList,
+        ...(verifiedList.length < 3 ? similarList : []),
+        ...(showUnverified ? unverifiedList : []),
+      ];
+
+      return {
+        verified: verifiedList,
+        similar: similarList,
+        unverified: unverifiedList,
+        mapRestaurants: pins,
+        totalGroundedCount: verifiedBeforeChip.length,
+      };
+    }, [
+      filters,
+      showUnverified,
+      state.activeDishChipId,
+      state.groundedChips,
+      state.restaurants,
+      state.searchSource,
+    ]);
 
   const effectiveRadius = state.hasSearched
     ? state.effectiveRadiusMiles
@@ -254,6 +273,7 @@ export function App() {
         }}
         loading={state.expanding || state.loading}
         mockMode={state.hasSearched || Boolean(state.vibePicker) ? state.mockMode : serverMockMode}
+        searchSource={state.hasSearched && !state.vibePicker ? state.searchSource : null}
         expansion={state.expansion}
         hasSearched={state.hasSearched}
       />
@@ -315,6 +335,10 @@ export function App() {
               onRefreshLive={refreshLive}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
+              groundedChips={state.groundedChips}
+              activeDishChipId={state.activeDishChipId}
+              totalGroundedCount={totalGroundedCount}
+              onSelectDishChip={selectDishChip}
             />
           )}
 
@@ -325,6 +349,7 @@ export function App() {
               unverified={unverified}
               expansion={state.expansion}
               selectedPlaceId={selectedPlaceId}
+              activeDishChipId={state.activeDishChipId}
               onSelectPlace={handleSelectPlace}
               showUnverified={showUnverified}
               onToggleUnverified={() => setShowUnverified((v) => !v)}

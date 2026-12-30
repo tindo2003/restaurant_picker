@@ -3,25 +3,41 @@
 A single-page web app for finding Bay Area restaurants that actually serve a **specific dish** (like *súp cua*, *bún bò huế*, *khao soi*, or *xiao long bao*), a **broad cuisine**, or a **descriptive dish vibe** (like *"something noodle soup and spicy"*) within a straight-line radius ($N$ miles).
 
 - **Live HTTPS App (AWS EC2):** https://dishmap-50-112-93-136.sslip.io
-- **Architecture & Roadmap:** See [docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md)
+- **Engineering Case Study & Benchmarks:** See [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md)
+- **Architecture & Roadmap:** See [docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md) & [indexer/IMPLEMENTATION_PLAN.md](./indexer/IMPLEMENTATION_PLAN.md)
 
 ## Why This Exists
 
-Google Maps searches restaurants by category and business name rather than structured menu items—leaving you to dig through menu photos across dozens of Vietnamese restaurants just to see who serves *súp cua* (often listed locally as *Soup Măng Cua* or *Crab & Asparagus Soup*). DishMap expands multilingual/diacritic dish names and vibes, enforces your straight-line radius, verifies restaurant websites, PDFs, scanned menu images, and live web mentions, and streams back verified matches with evidence snippets and direct source links.
+Google Maps searches restaurants by category and business name rather than structured menu items—leaving you to dig through menu photos across dozens of Vietnamese restaurants just to see who serves *súp cua* (often listed locally as *Soup Măng Cua* or *Crab & Asparagus Soup*). DishMap pairs an **offline county-scale menu index** (dual FTS5 + quantized `int8` multilingual embeddings in read-only SQLite) with a **4-stage live verification fallback**, delivering sub-second grounded dish matches inside indexed regions and live website/PDF/OCR/web verification everywhere else in the Bay Area.
+
+## Santa Clara County Production Results
+
+Measured production metrics from the standalone menu indexer (`indexer/`) across Santa Clara County:
+
+- **Seed pool:** **5,738** Santa Clara County DEH restaurants (`vuw7-jmjk`, cleaned from ~9,730 raw permit rows)
+- **Waves 1–2 (Tiers 1–3 only, 0 SerpApi):** **2,208** restaurants extracted (**38.5%** of raw DEH / **~49%** of real open spots), **123,806** dishes in **15.2 hrs** for **$48.96** (**$0.0222/indexed spot**)
+- **Wave 3 (`--maps-first --verified-only`, ~200 free SerpApi calls):** **+71/74** extracted (**95.9%** extract rate, **~73%** Maps photo hit rate, 1-call skip on closed/grocery stores), lifting open golden coverage to **16/17 (94.1%)**
+- **Final SCC Totals:** **2,292** restaurants · **129,656** total dishes (**126,643** main) · **$51.30** Bedrock + **~$0.40** Cohere Multilingual v3 `int8` embeddings
+- **Tests & Build:** **27/27** `indexer/` tests + **18/18** `server/` tests + clean `client/` production build
+
+See [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md) for the full architecture breakdown, sparse-menu vector benchmark, and unit economics.
 
 ## Features
 
-- **Exact dish, cuisine, or descriptive vibe queries:** Handles Vietnamese/Unicode diacritics (`súp cua` ↔ `sup cua` ↔ `súp măng cua` ↔ `Crab & Asparagus Soup`), natural modifiers (`with quail egg`, `spicy`, `open late`), and descriptive cravings (`something noodle soup and spicy`).
-- **Two-tier verified evidence:** Surfaces **Confirmed on menu** and **Mentioned in reviews / posts** with clickable source links; close culinary cousins appear in a separate **Similar dishes nearby** section when exact matches are scarce (`< 3`), and unverified nearby spots stay collapsed.
+- **Exact dish, cuisine, or descriptive vibe queries:** Handles Vietnamese/Unicode diacritics (including `Đ`/`đ` → `D`/`d` folding: `bún đậu mắm tôm` ↔ `bun dau mam tom`, `súp cua` ↔ `sup cua` ↔ `Crab & Asparagus Soup`), CJK bigrams (`臭豆腐`), natural modifiers (`with quail egg`, `spicy`, `open late`), and descriptive cravings (`something noodle soup and spicy`).
+- **Option 4 Grounded Hybrid Search (`Tier 0` + Live Fallback):**
+  - Inside indexed coverage (Santa Clara County), searches a read-only SQLite menu index via geo-filtered **FTS5 + Cohere Multilingual v3 `int8` pure-Node cosine RRF** (+ cached query-time HyDE) in ~0.3 s cached / ~1.3 s cold, hydrating live hours/ratings from Google Places only for winning restaurants.
+  - Outside indexed coverage (SF, Oakland, etc.) or when local matches `< 3`, falls back seamlessly to the 4-stage live pipeline (Google Places Text Search → SQLite cache / HTML / PDF → Bedrock Vision OCR → batched `nova_grounding`).
+- **Choice C3 UX + Two-tier verified evidence:** Surfaces instant dish-first matches with real extracted prices and **grounded dish filter chips** (`All` · `Bún Bò Huế` · `Phở Gà` · …) inside indexed regions, plus **Confirmed on menu**, **Mentioned in reviews / posts**, and **Similar dishes nearby** with clickable source links.
 - **Straight-line radius + 15-mile auto-widening:** Enforces Haversine straight-line distance visualized on an interactive Leaflet + OpenStreetMap map; automatically widens along `[5, 10, 15]` mi if fewer than 3 verified matches are found inside a tighter radius.
 - **Prototype 3 UI (Chinatown Awning & Food Zine):** High-contrast chalk/ink/awning-orange/cab-yellow/jade design with a reversed split view (interactive map on the left, 2-column dish-first clippings on the right).
 - **Minimal-cost AWS-first architecture:**
   - **Maps & Geocoding:** Leaflet + OpenStreetMap (`tile.openstreetmap.org`) + Browser Geolocation + OSM Nominatim (**\$0, no API key**).
-  - **Restaurant Discovery:** Google Places API (New) `Text Search` with strict photo-free FieldMask (zero Places Photo charges).
-  - **Fast Dish/Vibe Expansion & Snippet Parsing:** **AWS Bedrock (`us.amazon.nova-micro-v1:0`)** (~480 ms, covered by AWS credits, falls back to Nova 2 Lite).
-  - **Scanned Menu OCR & Live Web Grounding:** **AWS Bedrock (`us.amazon.nova-2-lite-v1:0`)** with magic-byte image sniffing (`WebP`/`PNG`/`JPEG`/PDF) and batched `nova_grounding` web search (3 restaurants per batch, deterministic anti-hallucination variant filter + strict `citationsContent`-only URL validation).
+  - **Restaurant Discovery & Live Hydration:** Google Places API (New) with strict photo-free FieldMasks (zero Places Photo charges) and persistent `restaurant_place_links` caching.
+  - **Dish/Vibe Expansion, OCR & Grounding:** **AWS Bedrock** (`us.anthropic.claude-haiku-4-5-20251001-v1:0` primary dish/vibe expander, `us.amazon.nova-2-lite-v1:0` multimodal PDF/image OCR, HyDE & batched `nova_grounding` with deterministic anti-hallucination filtering and strict `citationsContent`-only URL validation).
+  - **Multilingual Embeddings:** **AWS Bedrock Cohere Multilingual v3** (`cohere.embed-multilingual-v3`, `int8` 1024-D, 96 texts/batch) scored in pure Node (`Int8Array`) with zero native `sqlite-vec` dependencies.
   - **Optional Fallback:** Gemini API (`GEMINI_API_KEY`) is optional and not required when Bedrock `nova_grounding` is configured.
-  - **Built-in SQLite Cache (`data/cache.db`):** Node 22 native `node:sqlite` (`DatabaseSync`), 7-day TTL + discreet **Check again live** cache-bypass control.
+  - **Built-in SQLite Storage (`data/cache.db` + read-only menu index):** Node 22 native `node:sqlite` (`DatabaseSync`), 7-day TTL cache + discreet **Check again live** cache-bypass control.
 
 ## Quick Start (Local Development)
 
@@ -35,13 +51,20 @@ npm run dev
 
 Open `http://127.0.0.1:5173`. By default `USE_MOCK_DATA=true`, so you can immediately explore Bay Area searches (e.g. `súp cua` or `something noodle soup and spicy`) with zero API spend.
 
+To run or test the standalone county menu indexer separately, see [indexer/README.md](./indexer/README.md):
+
+```bash
+cd indexer && npm install && npm test
+```
+
 ## Switching to Live Bay Area Verification
 
 Edit `.env` (gitignored) and set `USE_MOCK_DATA=false` alongside your credentials:
 
 1. **Google Places API (New):** Enable Places API (New) in Google Cloud Console and set `GOOGLE_PLACES_API_KEY`.
-2. **AWS Bedrock (`us-west-2`):** Ensure IAM permissions for `bedrock:InvokeModel` on `us.amazon.nova-micro-v1:0` and `us.amazon.nova-2-lite-v1:0` plus `bedrock:InvokeTool` on `amazon.nova_grounding`. Configure either `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or `USE_AWS_IAM_ROLE=true` on EC2 with an IAM Instance Profile.
-3. **Gemini API (Optional):** Only needed if you want Google Search Grounding fallback without Bedrock `nova_grounding`.
+2. **AWS Bedrock (`us-west-2`):** Ensure IAM permissions for `bedrock:InvokeModel` on `us.anthropic.claude-haiku-4-5-20251001-v1:0`, `us.amazon.nova-2-lite-v1:0`, and `cohere.embed-multilingual-v3` plus `bedrock:InvokeTool` on `amazon.nova_grounding`. Configure either `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`, `AWS_PROFILE`, or `USE_AWS_IAM_ROLE=true` on EC2 with an IAM Instance Profile.
+3. **Local Menu Index (Optional Tier 0):** Point `LOCAL_MENU_DB_PATH` to a compacted `indexer/` SQLite artifact (e.g. `scc-menus-compact.db`) to enable sub-second Grounded Hybrid search in Santa Clara County.
+4. **Gemini API (Optional):** Only needed if you want Google Search Grounding fallback without Bedrock `nova_grounding`.
 
 ## AWS EC2 Production Deployment
 
@@ -57,6 +80,7 @@ The live app runs on a single Ubuntu 24.04 ARM64 EC2 instance in `us-west-2` wit
 ## Scripts
 
 - `npm run dev` — Starts both Express API (`127.0.0.1:3001`) and Vite SPA (`127.0.0.1:5173`).
-- `npm run test` — Runs unit tests (`server/src/core.test.ts`, offline mock-forced).
+- `npm run test` — Runs `server/` Vitest suite (**18/18** passing, offline mock-forced).
 - `npm run build` — Type-checks and builds both `server` and `client`.
 - `npm start` — Runs the compiled production server (serves `client/dist` + `/api/*`).
+- `cd indexer && npm test` — Compiles and runs `indexer/` test suite (**27/27** passing).

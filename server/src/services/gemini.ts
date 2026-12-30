@@ -1,12 +1,12 @@
 import { GoogleGenAI } from '@google/genai';
 import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
+import { extractJsonFromText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
-  extractJsonFromText,
   findMatchingCitation,
   type CitationCandidate,
-} from '../utils/text.js';
+} from './dishMatcher.js';
 import type {
   GroundedBatchResult,
   GroundedCandidateInput,
