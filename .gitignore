@@ -5,6 +5,8 @@ dist/
 data/*.db
 data/*.db-shm
 data/*.db-wal
+data/*.etag
+data/*.tmp
 *.log
 .DS_Store
 eval-results/

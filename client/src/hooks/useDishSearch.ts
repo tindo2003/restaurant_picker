@@ -142,6 +142,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           ? {}
           : {
               restaurants: [],
+              searchSource: null,
               groundedChips: [],
               activeDishChipId: null,
               widenNotice: null,

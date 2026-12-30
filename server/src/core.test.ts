@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { SearchSSEEvent } from '../../shared/types.js';
+import { compareRestaurants } from '../../shared/sortRestaurants.js';
+import type { SearchSSEEvent, VerifiedRestaurant } from '../../shared/types.js';
 import { buildDishKey, DishCacheDb } from './db/cache.js';
 import { expandDishQuery, expandMultipleDishes } from './services/dishExpander.js';
 import {
@@ -611,10 +612,11 @@ function createFixtureMenuIndexDb(): { dbPath: string; cleanup: () => void } {
 }
 
 describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator + Choice C3 Chips)', () => {
-  let cache: DishCacheDb;
+  let cache: DishCacheDb | null = null;
 
   afterEach(() => {
     cache?.close();
+    cache = null;
   });
 
   it('detects Santa Clara County coverage accurately and rejects SF/Oakland outside coverage', () => {
@@ -934,9 +936,122 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       expect(miss2.placesApiCalls).toBe(0);
       expect(miss2.cacheHits).toBe(1);
       expect(calls).toBe(2);
+
+      // Explicit refresh bypasses the negative miss sentinel and retries Places
+      const miss3 = await hydrateLocalRestaurants(target, cache, {
+        apiKey: 'test-places-key',
+        fetchImpl: emptyFetch,
+        refresh: true,
+      });
+      expect(miss3.placesApiCalls).toBe(1);
+      expect(calls).toBe(3);
     } finally {
       index.close();
       fixture.cleanup();
     }
+  });
+
+  it('preserves Tier 0 RRF relevance order on "best" sort while honoring distance/rating and live-pipeline sorting', () => {
+    const makeRestaurant = (
+      id: string,
+      distanceMiles: number,
+      rating: number,
+      tier: VerifiedRestaurant['evidence']['tier'] = 'confirmed_menu',
+      modifierMatch = false,
+    ): VerifiedRestaurant => ({
+      placeId: id,
+      name: id,
+      address: '100 Main St, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles,
+      rating,
+      ratingCount: 100,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 9:00 PM',
+      websiteUri: 'https://example.com',
+      googleMapsUri: 'https://maps.google.com',
+      cuisineLabel: 'Vietnamese',
+      evidence: {
+        tier,
+        matchedItemName: 'Bun Bo Hue',
+        price: '$16.00',
+        snippet: 'Menu match',
+        sourceUrl: 'https://example.com/menu',
+        sourceLabel: 'Menu Index',
+        sourceType: 'official_menu',
+        modifierMatch,
+        verifiedAt: Date.now(),
+        fromCache: true,
+      },
+    });
+
+    // Arrival order from Tier 0 RRF: far-high-relevance (#1), mid (#2), close-low-relevance (#3)
+    const rrfOrdered = [
+      makeRestaurant('rrf-1-far', 4.6, 4.4),
+      makeRestaurant('rrf-2-mid', 2.3, 4.8),
+      makeRestaurant('rrf-3-close', 0.7, 4.2),
+    ];
+
+    // 1. Tier 0 `best` preserves server RRF order instead of re-sorting by distance
+    const tier0Best = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'local_index'),
+    );
+    expect(tier0Best.map((r) => r.placeId)).toEqual([
+      'rrf-1-far',
+      'rrf-2-mid',
+      'rrf-3-close',
+    ]);
+
+    // 2. Tier 0 `best` still promotes explicit modifier matches while keeping relative RRF order
+    const withModifier = [
+      makeRestaurant('rrf-1-far', 4.6, 4.4, 'confirmed_menu', false),
+      makeRestaurant('rrf-2-mod', 3.1, 4.5, 'confirmed_menu', true),
+      makeRestaurant('rrf-3-close', 0.5, 4.2, 'confirmed_menu', false),
+    ];
+    const tier0ModBest = [...withModifier].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'local_index'),
+    );
+    expect(tier0ModBest.map((r) => r.placeId)).toEqual([
+      'rrf-2-mod',
+      'rrf-1-far',
+      'rrf-3-close',
+    ]);
+
+    // 3. Explicit `distance` and `rating` sorts still work under Tier 0
+    const tier0Dist = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'distance', 'local_index'),
+    );
+    expect(tier0Dist.map((r) => r.placeId)).toEqual([
+      'rrf-3-close',
+      'rrf-2-mid',
+      'rrf-1-far',
+    ]);
+
+    const tier0Rating = [...rrfOrdered].sort((a, b) =>
+      compareRestaurants(a, b, 'rating', 'local_index'),
+    );
+    expect(tier0Rating.map((r) => r.placeId)).toEqual([
+      'rrf-2-mid',
+      'rrf-1-far',
+      'rrf-3-close',
+    ]);
+
+    // 4. Live pipeline `best` still ranks by evidence tier -> distance
+    const liveList = [
+      makeRestaurant('mentioned-close', 0.4, 4.9, 'mentioned'),
+      makeRestaurant('confirmed-far', 4.1, 4.3, 'confirmed_menu'),
+      makeRestaurant('confirmed-close', 1.2, 4.1, 'confirmed_menu'),
+    ];
+    const liveBest = [...liveList].sort((a, b) =>
+      compareRestaurants(a, b, 'best', 'live_pipeline'),
+    );
+    expect(liveBest.map((r) => r.placeId)).toEqual([
+      'confirmed-close',
+      'confirmed-far',
+      'mentioned-close',
+    ]);
   });
 });

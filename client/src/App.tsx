@@ -5,6 +5,7 @@ import type {
   LocalIndexStatus,
   VerifiedRestaurant,
 } from '../../shared/types';
+import { compareRestaurants } from '../../shared/sortRestaurants';
 import { FilterBar, type FilterState } from './components/FilterBar';
 import { MapView } from './components/MapView';
 import { ProgressBanner } from './components/ProgressBanner';
@@ -196,33 +197,8 @@ export function App() {
         return true;
       };
 
-      const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) => {
-        if (filters.sortBy === 'distance') {
-          return a.distanceMiles - b.distanceMiles;
-        }
-        if (filters.sortBy === 'rating') {
-          return (b.rating ?? 0) - (a.rating ?? 0) || a.distanceMiles - b.distanceMiles;
-        }
-        // Preserve Tier 0 semantic/RRF ranking from the local menu index
-        if (state.searchSource === 'local_index') {
-          if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
-            return a.evidence.modifierMatch ? -1 : 1;
-          }
-          return 0;
-        }
-        const tierRank = {
-          confirmed_menu: 0,
-          mentioned: 1,
-          similar_dish: 2,
-          cuisine_only: 3,
-        };
-        const tDiff = tierRank[a.evidence.tier] - tierRank[b.evidence.tier];
-        if (tDiff !== 0) return tDiff;
-        if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
-          return a.evidence.modifierMatch ? -1 : 1;
-        }
-        return a.distanceMiles - b.distanceMiles;
-      };
+      const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) =>
+        compareRestaurants(a, b, filters.sortBy, state.searchSource);
 
       const verifiedBeforeChip = state.restaurants
         .filter((r) => {
