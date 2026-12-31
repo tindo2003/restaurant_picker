@@ -1894,8 +1894,10 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
         judgeMissing: opts.judgeQrels,
         maxBudgetUsd: remainingBudgetUsd,
       });
-      extraMetrics.qrelsPrecisionAt5 = qrelsScore.precisionAt5;
-      extraMetrics.qrelsNdcgAt10 = qrelsScore.ndcgAt10;
+      if (qrelsScore.judgedPairs > 0) {
+        extraMetrics.qrelsPrecisionAt5 = qrelsScore.precisionAt5;
+        extraMetrics.qrelsNdcgAt10 = qrelsScore.ndcgAt10;
+      }
       extraMetrics.qrelsJudgedPairs = qrelsScore.judgedPairs;
       extraMetrics.qrelsNewPairs = qrelsScore.newlyJudgedPairs;
       usage.estimatedCostUsd =

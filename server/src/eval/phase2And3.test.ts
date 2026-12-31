@@ -20,6 +20,7 @@ import {
   scoreTier0WithQrels,
 } from './qrelsJudge.js';
 import { runStageBDriftEval } from './runStageBDrift.js';
+import { runTier0Evaluation } from './runTier0Eval.js';
 import { STAGE_B_DRIFT_PAIRS } from './stageBDriftDataset.js';
 
 describe('Continuous Eval Phase 2 & 3 Suites', () => {
@@ -442,4 +443,40 @@ describe('Continuous Eval Phase 2 & 3 Suites', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('runTier0Evaluation omits qrelsPrecisionAt5 and qrelsNdcgAt10 when qrels store has 0 judged pairs', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-empty-qrels-'));
+    try {
+      const qrelsPath = path.join(dir, 'empty-qrels.json');
+      fs.writeFileSync(
+        qrelsPath,
+        JSON.stringify({ schemaVersion: 1, rubricVersion: 'v1', updatedAt: '', entries: {} }),
+        'utf8',
+      );
+      const { record } = await runTier0Evaluation({
+        fixture: true,
+        skipLlm: false,
+        strict: false,
+        save: false,
+        jsonOnly: false,
+        recordJson: false,
+        recordOutPath: null,
+        dbPath: null,
+        onlyFilter: 'tier0-sup-cua',
+        label: 'empty-qrels-check',
+        compareBaselinePath: null,
+        updateBaselinePath: null,
+        appendHistoryPath: null,
+        stepSummary: false,
+        maxBudgetUsd: undefined,
+        qrelsPath,
+        judgeQrels: false,
+      });
+      expect(record.metrics.qrelsJudgedPairs).toBe(0);
+      expect(record.metrics.qrelsPrecisionAt5).toBeUndefined();
+      expect(record.metrics.qrelsNdcgAt10).toBeUndefined();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  }, 15_000);
 });
