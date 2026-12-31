@@ -55,6 +55,7 @@ export type LocalMenuDbSyncStatus =
   | 'up_to_date'
   | 'downloaded'
   | 'missing'
+  | 'partial_failure'
   | 'failed';
 
 export interface LocalMenuDbSyncResult {
@@ -249,7 +250,15 @@ async function isValidSqliteFile(filePath: string): Promise<{
 function validateSqliteMenuDbSchema(filePath: string, s3Uri: string): void {
   let db: DatabaseSync | null = null;
   try {
-    db = new DatabaseSync(filePath, { readOnly: true });
+    // Open unpublished tmp download read-write so we can switch any WAL-mode DB
+    // to rollback (DELETE) journal mode before atomic swap; immutable read-only
+    // shards in DELETE mode never create -wal/-shm sidecars during live reads.
+    db = new DatabaseSync(filePath);
+    try {
+      db.exec('PRAGMA journal_mode = DELETE;');
+    } catch {
+      // Non-fatal if SQLite refuses journal mode switch on an already-DELETE file
+    }
     const tables = db
       .prepare(`SELECT name FROM sqlite_master WHERE type IN ('table', 'view')`)
       .all() as Array<{ name: string }>;
@@ -486,6 +495,11 @@ async function runSingleShardSync(
     // Atomic same-directory rename so readers never observe a partial DB file
     await fs.promises.rename(tmpPath, targetPath);
     tmpPath = null;
+    // Remove any legacy -wal/-shm sidecars left by an older WAL-mode DB at targetPath
+    await Promise.all([
+      fs.promises.rm(`${targetPath}-wal`, { force: true }).catch(() => {}),
+      fs.promises.rm(`${targetPath}-shm`, { force: true }).catch(() => {}),
+    ]);
 
     const syncedAt = Date.now();
     const finalEtag = normalizeEtag(download.etag) ?? remoteEtag;
@@ -690,12 +704,15 @@ export async function syncLocalMenuShardsFromS3(
 
   const activeResults = s3Shards.map((s) => shardResults[s.id]);
   let aggStatus: LocalMenuDbSyncStatus = 'up_to_date';
-  if (activeResults.some((r) => r.status === 'downloaded')) {
+  const failedCount = activeResults.filter((r) => r.status === 'failed').length;
+  if (failedCount === activeResults.length && activeResults.length > 0) {
+    aggStatus = 'failed';
+  } else if (failedCount > 0) {
+    aggStatus = 'partial_failure';
+  } else if (activeResults.some((r) => r.status === 'downloaded')) {
     aggStatus = 'downloaded';
   } else if (activeResults.some((r) => r.status === 'up_to_date')) {
     aggStatus = 'up_to_date';
-  } else if (activeResults.some((r) => r.status === 'failed')) {
-    aggStatus = 'failed';
   } else if (activeResults.every((r) => r.status === 'missing')) {
     aggStatus = 'missing';
   }

@@ -146,7 +146,8 @@ export function parseLocalMenuShards(
   baseRoot = repoRoot,
 ): LocalMenuShardConfig[] {
   const trimmed = rawValue.trim();
-  if (!trimmed) return [];
+  const lowered = trimmed.toLowerCase();
+  if (!trimmed || lowered === 'none' || lowered === 'false') return [];
 
   const parsedEntries: LocalMenuShardConfig[] = [];
 
@@ -236,7 +237,11 @@ export function parseLocalMenuShards(
           if (k === 'optional') {
             optional = v === '' ? true : parseBool(v, true);
           } else if (k === 'label' && v) {
-            customLabel = decodeURIComponent(v);
+            try {
+              customLabel = decodeURIComponent(v);
+            } catch {
+              customLabel = v;
+            }
           }
         }
       }
@@ -316,6 +321,10 @@ function resolveLocalMenuDbPath(s3Uri: string | null): string | null {
 const resolvedSingleLocalMenuDbPath = resolveLocalMenuDbPath(localMenuDbS3Uri);
 
 function resolveConfiguredLocalMenuShards(): LocalMenuShardConfig[] {
+  const rawDbPath = (process.env.LOCAL_MENU_DB_PATH ?? '').trim().toLowerCase();
+  if (rawDbPath === 'none' || rawDbPath === 'false') {
+    return [];
+  }
   const rawShards = (process.env.LOCAL_MENU_SHARDS ?? '').trim();
   if (rawShards.length > 0) {
     return parseLocalMenuShards(rawShards, localMenuDataDir, repoRoot);
@@ -465,6 +474,52 @@ export const config = {
   negativeCacheTtlMs: 24 * 60 * 60 * 1000, // 24h TTL for genuine cuisine_only misses
   candidatePoolTtlMs: 15 * 60 * 1000, // 15m TTL for Places candidate pools (stable pagination)
   dbPath: path.join(repoRoot, 'data', 'cache.db'),
+  telemetryEnabled: parseBool(process.env.TELEMETRY_ENABLED, true),
+  telemetryDbPath: (() => {
+    const raw = (process.env.TELEMETRY_DB_PATH ?? '').trim();
+    if (!raw) return path.join(repoRoot, 'data', 'telemetry.db');
+    if (raw === ':memory:') return ':memory:';
+    return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+  })(),
+  telemetryAdminToken: (process.env.TELEMETRY_ADMIN_TOKEN ?? '').trim(),
+  telemetryMaxDbMb: parseIntClamped(process.env.TELEMETRY_MAX_DB_MB, 256, 16, 2048),
+  telemetrySearchRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_SEARCH_RETENTION_DAYS,
+    90,
+    1,
+    365,
+  ),
+  telemetryEventRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_EVENT_RETENTION_DAYS,
+    30,
+    1,
+    180,
+  ),
+  telemetryRollupRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_ROLLUP_RETENTION_DAYS,
+    365,
+    30,
+    1825,
+  ),
+  telemetryS3BackupUri: (process.env.TELEMETRY_S3_BACKUP_URI ?? '').trim() || null,
+  telemetryS3BackupIntervalHours: parseIntClamped(
+    process.env.TELEMETRY_S3_BACKUP_INTERVAL_HOURS,
+    24,
+    1,
+    168,
+  ),
+  telemetryStdoutJsonl: parseBool(
+    process.env.TELEMETRY_STDOUT_JSONL,
+    process.env.NODE_ENV === 'production',
+  ),
+  trustProxy: ((): boolean | number => {
+    const raw = (process.env.TRUST_PROXY ?? '').trim().toLowerCase();
+    if (!raw) return 1;
+    if (raw === 'false' || raw === '0' || raw === 'off' || raw === 'no') return false;
+    if (raw === 'true' || raw === 'on' || raw === 'yes') return true;
+    const hops = Number.parseInt(raw, 10);
+    return Number.isFinite(hops) && hops > 0 ? hops : 1;
+  })(),
   clientDistDir: path.join(repoRoot, 'client', 'dist'),
   fetchTimeoutMs: 4500,
   placesTimeoutMs: 10_000,

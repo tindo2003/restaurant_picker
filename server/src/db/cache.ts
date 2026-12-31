@@ -8,6 +8,7 @@ import type {
   PriceLevel,
 } from '../../../shared/types.js';
 import { config, DEFAULT_MENU_SHARD_ID } from '../config.js';
+import { recordCacheLookup } from '../telemetry/context.js';
 import { canonicalKey, normalizeText } from '../utils/text.js';
 
 export { DEFAULT_MENU_SHARD_ID };
@@ -103,6 +104,7 @@ export interface CachedPlace {
 
 export interface CachedHydeEntry {
   hydeText: string;
+  canonicalTitle: string | null;
   modelId: string;
   queryVector: Int8Array | null;
   createdAt: number;
@@ -123,6 +125,74 @@ export interface CachedStageBVerdict {
   verdict: StageBVerdict;
   modelId: string;
   createdAt: number;
+}
+
+export interface TelemetryDishSnapshot {
+  restaurant: string;
+  dish: string;
+  tier: string;
+}
+
+export interface SearchTelemetryInput {
+  searchId: string;
+  tabSessionHash?: string | null;
+  query: string;
+  lat: number;
+  lng: number;
+  requestedRadiusMiles: number;
+  effectiveRadiusMiles: number;
+  widened: boolean;
+  searchSource: 'local_index' | 'live_pipeline' | 'mock';
+  confirmedCount: number;
+  mentionedCount: number;
+  similarCount: number;
+  stageBOmissions: number;
+  elapsedMs: number;
+  bedrockCalls: number;
+  placesCalls: number;
+  estimatedCostUsd: number;
+  topDishes: TelemetryDishSnapshot[];
+}
+
+export interface SearchTelemetryRecord {
+  searchId: string;
+  query: string;
+  normalizedQuery: string;
+  latRounded: number;
+  lngRounded: number;
+  requestedRadiusMiles: number;
+  effectiveRadiusMiles: number;
+  widened: boolean;
+  searchSource: string;
+  confirmedCount: number;
+  mentionedCount: number;
+  similarCount: number;
+  stageBOmissions: number;
+  elapsedMs: number;
+  bedrockCalls: number;
+  placesCalls: number;
+  estimatedCostUsd: number;
+  isReformulation: boolean;
+  clickCount: number;
+  topDishes: TelemetryDishSnapshot[];
+  createdAt: number;
+}
+
+export interface TelemetryClickInput {
+  searchId: string;
+  targetType: 'menu' | 'maps' | 'card';
+  placeId: string;
+  restaurantName?: string | null;
+  dishName?: string | null;
+  tier?: string | null;
+}
+
+/**
+ * Rounds coordinates to 0.01° (~1.1 km) before storing in search_telemetry
+ * to avoid persisting precise user locations.
+ */
+export function roundCoordForPrivacy(coord: number): number {
+  return Math.round(coord * 100) / 100;
 }
 
 export interface DishCacheStore {
@@ -159,7 +229,12 @@ export interface DishCacheStore {
   ): Promise<CachedHydeEntry | null>;
   setHydeEntry(
     queryKey: string,
-    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+    entry: {
+      hydeText: string;
+      canonicalTitle?: string | null;
+      modelId: string;
+      queryVector: Int8Array | null;
+    },
   ): Promise<void>;
   getPlaceLink(key: RestaurantLinkKey): Promise<RestaurantPlaceLink | null>;
   setPlaceLink(key: RestaurantLinkKey, googlePlaceId: string): Promise<void>;
@@ -179,6 +254,14 @@ export interface DishCacheStore {
       modelId: string;
     }>,
   ): Promise<void>;
+  recordSearchTelemetry(input: SearchTelemetryInput): { isReformulation: boolean };
+  recordTelemetryClick(input: TelemetryClickInput): void;
+  getTelemetryRowsForExport(
+    sinceMs: number,
+    limit?: number,
+    untilMs?: number,
+  ): SearchTelemetryRecord[];
+  pruneExpiredRows(telemetryRetentionDays?: number): number;
   close(): void;
 }
 
@@ -211,6 +294,7 @@ export class DishCacheDb implements DishCacheStore {
   private candidatePoolTtlMs: number;
   private now: () => number;
   private defaultShardId: string;
+  private readonly isFileBacked: boolean;
 
   constructor(
     dbPath = config.dbPath,
@@ -220,7 +304,8 @@ export class DishCacheDb implements DishCacheStore {
     now: () => number = Date.now,
     defaultShardId = DEFAULT_MENU_SHARD_ID,
   ) {
-    if (dbPath !== ':memory:') {
+    this.isFileBacked = dbPath !== ':memory:';
+    if (this.isFileBacked) {
       fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     }
     this.db = new DatabaseSync(dbPath);
@@ -229,8 +314,9 @@ export class DishCacheDb implements DishCacheStore {
     this.candidatePoolTtlMs = candidatePoolTtlMs;
     this.now = now;
     this.defaultShardId = defaultShardId.trim().toLowerCase() || DEFAULT_MENU_SHARD_ID;
-    if (dbPath !== ':memory:') {
+    if (this.isFileBacked) {
       this.db.exec('PRAGMA journal_mode = WAL;');
+      this.db.exec('PRAGMA busy_timeout = 5000;');
     }
     this.initSchema();
   }
@@ -272,6 +358,7 @@ export class DishCacheDb implements DishCacheStore {
       CREATE TABLE IF NOT EXISTS hyde_cache (
         query_key TEXT PRIMARY KEY,
         hyde_text TEXT NOT NULL,
+        canonical_title TEXT,
         model_id TEXT NOT NULL,
         query_vector_i8 BLOB,
         created_at INTEGER NOT NULL
@@ -292,7 +379,59 @@ export class DishCacheDb implements DishCacheStore {
         created_at INTEGER NOT NULL,
         PRIMARY KEY (normalized_query, mode, dish_signature_hash)
       );
+
+      CREATE TABLE IF NOT EXISTS search_telemetry (
+        search_id TEXT PRIMARY KEY,
+        tab_session_hash TEXT,
+        query TEXT NOT NULL,
+        normalized_query TEXT NOT NULL,
+        lat_rounded REAL NOT NULL,
+        lng_rounded REAL NOT NULL,
+        requested_radius_miles INTEGER NOT NULL,
+        effective_radius_miles INTEGER NOT NULL,
+        widened INTEGER NOT NULL DEFAULT 0,
+        search_source TEXT NOT NULL,
+        confirmed_count INTEGER NOT NULL DEFAULT 0,
+        mentioned_count INTEGER NOT NULL DEFAULT 0,
+        similar_count INTEGER NOT NULL DEFAULT 0,
+        stage_b_omissions INTEGER NOT NULL DEFAULT 0,
+        elapsed_ms REAL NOT NULL DEFAULT 0,
+        bedrock_calls INTEGER NOT NULL DEFAULT 0,
+        places_calls INTEGER NOT NULL DEFAULT 0,
+        estimated_cost_usd REAL NOT NULL DEFAULT 0,
+        is_reformulation INTEGER NOT NULL DEFAULT 0,
+        top_dishes_json TEXT NOT NULL DEFAULT '[]',
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_search_telemetry_created_at
+        ON search_telemetry (created_at);
+      CREATE INDEX IF NOT EXISTS idx_search_telemetry_session
+        ON search_telemetry (tab_session_hash, created_at);
+
+      CREATE TABLE IF NOT EXISTS telemetry_clicks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        search_id TEXT NOT NULL,
+        target_type TEXT NOT NULL,
+        place_id TEXT NOT NULL,
+        restaurant_name TEXT,
+        dish_name TEXT,
+        tier TEXT,
+        created_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_telemetry_clicks_search_id
+        ON telemetry_clicks (search_id);
+      CREATE INDEX IF NOT EXISTS idx_telemetry_clicks_created_at
+        ON telemetry_clicks (created_at);
     `);
+
+    const hydeColumns = this.db
+      .prepare('PRAGMA table_info(hyde_cache)')
+      .all() as Array<{ name: string }>;
+    if (!hydeColumns.some((col) => col.name === 'canonical_title')) {
+      this.db.exec('ALTER TABLE hyde_cache ADD COLUMN canonical_title TEXT;');
+    }
 
     this.migrateRestaurantPlaceLinks();
   }
@@ -364,11 +503,16 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, created_at FROM dish_expansions WHERE query_key = ?',
       )
       .get(key) as { payload_json: string; created_at: number } | undefined;
-    if (!row) return null;
-    if (!ignoreTtl && this.now() - row.created_at > this.ttlMs) return null;
+    if (!row || (!ignoreTtl && this.now() - row.created_at > this.ttlMs)) {
+      recordCacheLookup('dish_expansions', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as DishExpansion;
+      const parsed = JSON.parse(row.payload_json) as DishExpansion;
+      recordCacheLookup('dish_expansions', true);
+      return parsed;
     } catch {
+      recordCacheLookup('dish_expansions', false);
       return null;
     }
   }
@@ -399,12 +543,17 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?',
       )
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
     const effectiveTtl = customTtlMs ?? this.ttlMs;
-    if (!ignoreTtl && this.now() - row.updated_at > effectiveTtl) return null;
+    if (!row || (!ignoreTtl && this.now() - row.updated_at > effectiveTtl)) {
+      recordCacheLookup('places_cache', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as CachedPlace;
+      const parsed = JSON.parse(row.payload_json) as CachedPlace;
+      recordCacheLookup('places_cache', true);
+      return parsed;
     } catch {
+      recordCacheLookup('places_cache', false);
       return null;
     }
   }
@@ -434,14 +583,22 @@ export class DishCacheDb implements DishCacheStore {
       .get(placeId, dishKey) as
       | { payload_json: string; verified_at: number }
       | undefined;
-    if (!row) return null;
+    if (!row) {
+      recordCacheLookup('verifications', false);
+      return null;
+    }
     try {
       const parsed = JSON.parse(row.payload_json) as DishEvidence;
       const effectiveTtl =
         parsed.tier === 'cuisine_only' ? this.negativeTtlMs : this.ttlMs;
-      if (this.now() - row.verified_at > effectiveTtl) return null;
+      if (this.now() - row.verified_at > effectiveTtl) {
+        recordCacheLookup('verifications', false);
+        return null;
+      }
+      recordCacheLookup('verifications', true);
       return { ...parsed, fromCache: true };
     } catch {
+      recordCacheLookup('verifications', false);
       return null;
     }
   }
@@ -470,12 +627,20 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM candidate_pools WHERE pool_key = ?',
       )
       .get(poolKey) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
-    if (this.now() - row.updated_at > this.candidatePoolTtlMs) return null;
+    if (!row || this.now() - row.updated_at > this.candidatePoolTtlMs) {
+      recordCacheLookup('candidate_pools', false);
+      return null;
+    }
     try {
       const parsed = JSON.parse(row.payload_json);
-      return Array.isArray(parsed) ? (parsed as T[]) : null;
+      if (Array.isArray(parsed)) {
+        recordCacheLookup('candidate_pools', true);
+        return parsed as T[];
+      }
+      recordCacheLookup('candidate_pools', false);
+      return null;
     } catch {
+      recordCacheLookup('candidate_pools', false);
       return null;
     }
   }
@@ -499,11 +664,16 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?',
       )
       .get(key) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
-    if (this.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
+    if (!row || this.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) {
+      recordCacheLookup('geocode_cache', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as GeocodeResult;
+      const parsed = JSON.parse(row.payload_json) as GeocodeResult;
+      recordCacheLookup('geocode_cache', true);
+      return parsed;
     } catch {
+      recordCacheLookup('geocode_cache', false);
       return null;
     }
   }
@@ -528,18 +698,22 @@ export class DishCacheDb implements DishCacheStore {
     const key = normalizeText(queryKey);
     const row = this.db
       .prepare(
-        'SELECT hyde_text, model_id, query_vector_i8, created_at FROM hyde_cache WHERE query_key = ?',
+        'SELECT hyde_text, canonical_title, model_id, query_vector_i8, created_at FROM hyde_cache WHERE query_key = ?',
       )
       .get(key) as
       | {
           hyde_text: string;
+          canonical_title: string | null;
           model_id: string;
           query_vector_i8: Uint8Array | null;
           created_at: number;
         }
       | undefined;
-    if (!row) return null;
-    if (this.now() - row.created_at > ttlMs) return null;
+    if (!row || this.now() - row.created_at > ttlMs) {
+      recordCacheLookup('hyde_cache', false);
+      return null;
+    }
+    recordCacheLookup('hyde_cache', true);
     const vec = row.query_vector_i8
       ? new Int8Array(
           row.query_vector_i8.buffer.slice(
@@ -550,6 +724,7 @@ export class DishCacheDb implements DishCacheStore {
       : null;
     return {
       hydeText: row.hyde_text,
+      canonicalTitle: row.canonical_title ?? null,
       modelId: row.model_id,
       queryVector: vec,
       createdAt: row.created_at,
@@ -558,7 +733,12 @@ export class DishCacheDb implements DishCacheStore {
 
   async setHydeEntry(
     queryKey: string,
-    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+    entry: {
+      hydeText: string;
+      canonicalTitle?: string | null;
+      modelId: string;
+      queryVector: Int8Array | null;
+    },
   ): Promise<void> {
     const key = normalizeText(queryKey);
     const blob = entry.queryVector
@@ -570,15 +750,23 @@ export class DishCacheDb implements DishCacheStore {
       : null;
     this.db
       .prepare(
-        `INSERT INTO hyde_cache (query_key, hyde_text, model_id, query_vector_i8, created_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO hyde_cache (query_key, hyde_text, canonical_title, model_id, query_vector_i8, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(query_key) DO UPDATE SET
            hyde_text = excluded.hyde_text,
+           canonical_title = excluded.canonical_title,
            model_id = excluded.model_id,
            query_vector_i8 = excluded.query_vector_i8,
            created_at = excluded.created_at`,
       )
-      .run(key, entry.hydeText, entry.modelId, blob, this.now());
+      .run(
+        key,
+        entry.hydeText,
+        entry.canonicalTitle ?? null,
+        entry.modelId,
+        blob,
+        this.now(),
+      );
   }
 
   async getPlaceLink(
@@ -596,7 +784,11 @@ export class DishCacheDb implements DishCacheStore {
           matched_at: number;
         }
       | undefined;
-    if (!row) return null;
+    if (!row) {
+      recordCacheLookup('restaurant_place_links', false);
+      return null;
+    }
+    recordCacheLookup('restaurant_place_links', true);
     const parsed = parsePlaceLinkKey(row.restaurant_key);
     return {
       restaurantKey: row.restaurant_key,
@@ -681,6 +873,12 @@ export class DishCacheDb implements DishCacheStore {
         }
       }
     }
+    for (let i = 0; i < out.size; i++) {
+      recordCacheLookup('stage_b_verdicts', true);
+    }
+    for (let i = 0; i < Math.max(0, uniqueHashes.length - out.size); i++) {
+      recordCacheLookup('stage_b_verdicts', false);
+    }
     return out;
   }
 
@@ -715,6 +913,222 @@ export class DishCacheDb implements DishCacheStore {
         nowMs,
       );
     }
+  }
+
+  recordSearchTelemetry(input: SearchTelemetryInput): { isReformulation: boolean } {
+    const nowMs = this.now();
+    const normQuery = normalizeText(input.query);
+    let isReformulation = false;
+
+    if (input.tabSessionHash) {
+      const prev = this.db
+        .prepare(
+          `SELECT search_id, normalized_query, created_at
+           FROM search_telemetry
+           WHERE tab_session_hash = ? AND created_at >= ?
+           ORDER BY created_at DESC
+           LIMIT 1`,
+        )
+        .get(input.tabSessionHash, nowMs - 15_000) as
+        | { search_id: string; normalized_query: string; created_at: number }
+        | undefined;
+
+      if (prev && prev.normalized_query !== normQuery) {
+        const clicks = this.db
+          .prepare('SELECT COUNT(*) AS c FROM telemetry_clicks WHERE search_id = ?')
+          .get(prev.search_id) as { c: number };
+        if (Number(clicks?.c ?? 0) === 0) {
+          isReformulation = true;
+        }
+      }
+    }
+
+    const topDishes = input.topDishes.slice(0, 3).map((d) => ({
+      restaurant: String(d.restaurant || '').slice(0, 100),
+      dish: String(d.dish || '').slice(0, 120),
+      tier: String(d.tier || '').slice(0, 32),
+    }));
+
+    this.db
+      .prepare(
+        `INSERT INTO search_telemetry (
+           search_id, tab_session_hash, query, normalized_query,
+           lat_rounded, lng_rounded, requested_radius_miles, effective_radius_miles,
+           widened, search_source, confirmed_count, mentioned_count, similar_count,
+           stage_b_omissions, elapsed_ms, bedrock_calls, places_calls,
+           estimated_cost_usd, is_reformulation, top_dishes_json, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(search_id) DO UPDATE SET
+           effective_radius_miles = excluded.effective_radius_miles,
+           widened = excluded.widened,
+           confirmed_count = excluded.confirmed_count,
+           mentioned_count = excluded.mentioned_count,
+           similar_count = excluded.similar_count,
+           stage_b_omissions = excluded.stage_b_omissions,
+           elapsed_ms = excluded.elapsed_ms,
+           bedrock_calls = excluded.bedrock_calls,
+           places_calls = excluded.places_calls,
+           estimated_cost_usd = excluded.estimated_cost_usd,
+           top_dishes_json = excluded.top_dishes_json`,
+      )
+      .run(
+        input.searchId.slice(0, 64),
+        input.tabSessionHash ? input.tabSessionHash.slice(0, 32) : null,
+        input.query.trim().slice(0, 200),
+        normQuery.slice(0, 200),
+        roundCoordForPrivacy(input.lat),
+        roundCoordForPrivacy(input.lng),
+        Math.round(input.requestedRadiusMiles),
+        Math.round(input.effectiveRadiusMiles),
+        input.widened ? 1 : 0,
+        input.searchSource,
+        input.confirmedCount,
+        input.mentionedCount,
+        input.similarCount,
+        input.stageBOmissions,
+        Math.round(input.elapsedMs * 100) / 100,
+        input.bedrockCalls,
+        input.placesCalls,
+        Math.round(input.estimatedCostUsd * 1_000_000) / 1_000_000,
+        isReformulation ? 1 : 0,
+        JSON.stringify(topDishes),
+        nowMs,
+      );
+
+    return { isReformulation };
+  }
+
+  recordTelemetryClick(input: TelemetryClickInput): void {
+    const nowMs = this.now();
+    this.db
+      .prepare(
+        `INSERT INTO telemetry_clicks (
+           search_id, target_type, place_id, restaurant_name, dish_name, tier, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        input.searchId.slice(0, 64),
+        input.targetType,
+        input.placeId.slice(0, 128),
+        input.restaurantName ? input.restaurantName.slice(0, 120) : null,
+        input.dishName ? input.dishName.slice(0, 140) : null,
+        input.tier ? input.tier.slice(0, 32) : null,
+        nowMs,
+      );
+  }
+
+  getTelemetryRowsForExport(
+    sinceMs: number,
+    limit = 5000,
+    untilMs?: number,
+  ): SearchTelemetryRecord[] {
+    const safeLimit = Math.max(1, Math.min(20000, limit));
+    const whereClause =
+      untilMs !== undefined
+        ? 'WHERE t.created_at >= ? AND t.created_at < ?'
+        : 'WHERE t.created_at >= ?';
+    const queryParams =
+      untilMs !== undefined ? [sinceMs, untilMs, safeLimit] : [sinceMs, safeLimit];
+
+    const rows = this.db
+      .prepare(
+        `SELECT
+           t.search_id, t.query, t.normalized_query, t.lat_rounded, t.lng_rounded,
+           t.requested_radius_miles, t.effective_radius_miles, t.widened,
+           t.search_source, t.confirmed_count, t.mentioned_count, t.similar_count,
+           t.stage_b_omissions, t.elapsed_ms, t.bedrock_calls, t.places_calls,
+           t.estimated_cost_usd, t.is_reformulation, t.top_dishes_json, t.created_at,
+           (SELECT COUNT(*) FROM telemetry_clicks c WHERE c.search_id = t.search_id) AS click_count
+         FROM search_telemetry t
+         ${whereClause}
+         ORDER BY t.created_at ASC
+         LIMIT ?`,
+      )
+      .all(...queryParams) as Array<{
+      search_id: string;
+      query: string;
+      normalized_query: string;
+      lat_rounded: number;
+      lng_rounded: number;
+      requested_radius_miles: number;
+      effective_radius_miles: number;
+      widened: number;
+      search_source: string;
+      confirmed_count: number;
+      mentioned_count: number;
+      similar_count: number;
+      stage_b_omissions: number;
+      elapsed_ms: number;
+      bedrock_calls: number;
+      places_calls: number;
+      estimated_cost_usd: number;
+      is_reformulation: number;
+      top_dishes_json: string;
+      created_at: number;
+      click_count: number;
+    }>;
+
+    return rows.map((r) => {
+      let topDishes: TelemetryDishSnapshot[] = [];
+      try {
+        const parsed = JSON.parse(r.top_dishes_json);
+        if (Array.isArray(parsed)) topDishes = parsed as TelemetryDishSnapshot[];
+      } catch {
+        topDishes = [];
+      }
+      return {
+        searchId: r.search_id,
+        query: r.query,
+        normalizedQuery: r.normalized_query,
+        latRounded: r.lat_rounded,
+        lngRounded: r.lng_rounded,
+        requestedRadiusMiles: r.requested_radius_miles,
+        effectiveRadiusMiles: r.effective_radius_miles,
+        widened: r.widened === 1,
+        searchSource: r.search_source,
+        confirmedCount: r.confirmed_count,
+        mentionedCount: r.mentioned_count,
+        similarCount: r.similar_count,
+        stageBOmissions: r.stage_b_omissions,
+        elapsedMs: r.elapsed_ms,
+        bedrockCalls: r.bedrock_calls,
+        placesCalls: r.places_calls,
+        estimatedCostUsd: r.estimated_cost_usd,
+        isReformulation: r.is_reformulation === 1,
+        clickCount: Number(r.click_count ?? 0),
+        topDishes,
+        createdAt: r.created_at,
+      };
+    });
+  }
+
+  pruneExpiredRows(telemetryRetentionDays = 30): number {
+    const nowMs = this.now();
+    const telemetryCutoff = nowMs - telemetryRetentionDays * 24 * 60 * 60 * 1000;
+    const cacheCutoff = nowMs - Math.max(this.ttlMs, 7 * 24 * 60 * 60 * 1000);
+    const poolCutoff = nowMs - Math.max(this.candidatePoolTtlMs, 60 * 60 * 1000);
+
+    let totalChanges = 0;
+    const runDelete = (sql: string, cutoff: number) => {
+      const res = this.db.prepare(sql).run(cutoff);
+      totalChanges += Number(res.changes ?? 0);
+    };
+
+    runDelete('DELETE FROM search_telemetry WHERE created_at < ?', telemetryCutoff);
+    runDelete('DELETE FROM telemetry_clicks WHERE created_at < ?', telemetryCutoff);
+    runDelete('DELETE FROM candidate_pools WHERE updated_at < ?', poolCutoff);
+    runDelete('DELETE FROM dish_expansions WHERE created_at < ?', cacheCutoff);
+    runDelete('DELETE FROM hyde_cache WHERE created_at < ?', cacheCutoff);
+    runDelete('DELETE FROM stage_b_verdicts WHERE created_at < ?', cacheCutoff);
+
+    if (this.isFileBacked) {
+      try {
+        this.db.exec('PRAGMA wal_checkpoint(PASSIVE);');
+      } catch {
+        // best effort
+      }
+    }
+    return totalChanges;
   }
 
   close(): void {

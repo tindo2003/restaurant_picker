@@ -24,6 +24,7 @@ import {
 } from './gemini.js';
 import { fetchRestaurantMenu } from './menuFetcher.js';
 import type { CandidatePlace } from './places.js';
+import { recordSpan } from '../telemetry/context.js';
 
 export interface VerificationRunCounters {
   cacheHits: number;
@@ -223,6 +224,8 @@ export async function verifyCandidateWave(params: {
 
   async function processGroundingBatch(slice: GroundingQueueItem[]): Promise<void> {
     if (signal?.aborted || slice.length === 0) return;
+    const groundingStart = performance.now();
+    const groundingWallStart = Date.now();
 
     const batchInput = {
       candidates: slice.map((item) => ({
@@ -259,6 +262,17 @@ export async function verifyCandidateWave(params: {
       counters.geminiGroundingCalls += 1;
       batchResult = await verifyBatchWithGeminiGrounding(batchInput);
     }
+
+    recordSpan(
+      'live.grounding',
+      performance.now() - groundingStart,
+      signal?.aborted ? 'aborted' : batchResult.succeeded ? 'ok' : 'error',
+      {
+        batchSize: slice.length,
+        responded: batchResult.respondedPlaceIds.size,
+      },
+      groundingWallStart,
+    );
 
     if (signal?.aborted) return;
 
@@ -367,7 +381,16 @@ export async function verifyCandidateWave(params: {
 
       // 2. Check direct restaurant website (skips JS-SPAs/social; parallel sub-links; OCR for scanned PDFs/images)
       if (candidate.websiteUri && !signal?.aborted) {
+        const menuStart = performance.now();
+        const menuWallStart = Date.now();
         const menuBundle = await fetchRestaurantMenu(candidate.websiteUri, signal);
+        recordSpan(
+          'live.menu_fetch',
+          performance.now() - menuStart,
+          signal?.aborted ? 'aborted' : menuBundle ? 'ok' : 'error',
+          { found: Boolean(menuBundle) },
+          menuWallStart,
+        );
         if (menuBundle && !signal?.aborted) {
           // 2A. Exact dish match in extracted HTML / PDF text
           const exactHit = findVariantInText(
@@ -439,6 +462,8 @@ export async function verifyCandidateWave(params: {
           ) {
             // 2B. Scanned PDF or menu photo -> AWS Bedrock Amazon Nova 2 Lite multimodal OCR
             counters.bedrockCalls += 1;
+            const ocrStart = performance.now();
+            const ocrWallStart = Date.now();
             const ocr = await extractDishFromMenuMedia({
               restaurantName: candidate.name,
               canonicalDish: expansion.canonicalName,
@@ -449,6 +474,13 @@ export async function verifyCandidateWave(params: {
               mediaKind: menuBundle.scannedMedia.mediaKind,
               signal,
             });
+            recordSpan(
+              'live.ocr',
+              performance.now() - ocrStart,
+              signal?.aborted ? 'aborted' : ocr ? 'ok' : 'error',
+              { mediaKind: menuBundle.scannedMedia.mediaKind, found: Boolean(ocr?.found) },
+              ocrWallStart,
+            );
             if (ocr?.found) {
               const ocrEvidence: DishEvidence = {
                 tier: ocr.isSimilarCousin ? 'similar_dish' : 'confirmed_menu',

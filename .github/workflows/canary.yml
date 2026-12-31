@@ -1,0 +1,72 @@
+name: 6-Hourly Live Canary
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      base_url:
+        description: 'Target DishMap base URL to probe'
+        required: false
+        default: 'https://dishmap-50-112-93-136.sslip.io'
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: live-canary
+  cancel-in-progress: false
+
+jobs:
+  canary-probe:
+    name: Health & Cached SSE Probes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run live canary against public DishMap URL
+        id: canary
+        continue-on-error: true
+        env:
+          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
+        run: |
+          npm run eval:canary -- --base-url "$TARGET" --step-summary
+
+      - name: Open or update canary-outage issue on failure
+        if: steps.canary.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          BODY="DishMap 6-hourly live canary FAILED against ${TARGET}. Inspect probe output: ${RUN_URL}"
+          gh label create "canary-outage" --color "b60205" --description "Production canary health or SSE probe failure" 2>/dev/null || true
+          ISSUE_NUM=$(gh issue list --label "canary-outage" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue comment "$ISSUE_NUM" --body "$BODY"
+          else
+            gh issue create --title "Canary Outage: DishMap live probes failing" --label "canary-outage" --body "$BODY"
+          fi
+          exit 1
+
+      - name: Auto-close canary-outage issue on recovery
+        if: steps.canary.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM=$(gh issue list --label "canary-outage" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue close "$ISSUE_NUM" --comment "Canary recovered: all health and SSE probes passed in run #${{ github.run_number }}."
+          fi

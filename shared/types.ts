@@ -37,6 +37,7 @@ export interface ExpandResponse {
   mockMode: boolean;
   fromCache: boolean;
   inIndexedCoverage?: boolean;
+  searchId?: string;
 }
 
 export interface LocalIndexBounds {
@@ -154,6 +155,12 @@ export interface SearchStats {
   geminiGroundingCalls: number;
   searchSource?: 'local_index' | 'live_pipeline' | 'mock';
   localIndexMs?: number;
+  stageBUsed?: boolean;
+  stageBCacheHits?: number;
+  stageBOmissions?: number;
+  hydeCacheHit?: boolean;
+  usedVector?: boolean;
+  estimatedBedrockCostUsd?: number;
 }
 
 export type SearchSSEEvent =
@@ -162,6 +169,7 @@ export type SearchSSEEvent =
       expansion: DishExpansion;
       mockMode: boolean;
       searchSource?: 'local_index' | 'live_pipeline' | 'mock';
+      searchId?: string;
     }
   | {
       type: 'chips';
@@ -187,6 +195,7 @@ export type SearchSSEEvent =
     }
   | {
       type: 'done';
+      searchId?: string;
       effectiveRadiusMiles: number;
       requestedRadiusMiles: number;
       widened: boolean;
@@ -198,3 +207,34 @@ export type SearchSSEEvent =
       type: 'error';
       message: string;
     };
+
+export const TELEMETRY_CLIENT_EVENT_TYPES = [
+  'outbound_click',
+  'card_select',
+  'extra_dishes_expand',
+  'dish_chip_click',
+  'filter_change',
+  'vibe_picker_shown',
+  'vibe_picker_action',
+  'refresh_live_click',
+  'load_more_click',
+  'unverified_toggle',
+  'mobile_tab_switch',
+  'location_method',
+  'sse_client_error',
+] as const;
+
+export type TelemetryClientEventType =
+  (typeof TELEMETRY_CLIENT_EVENT_TYPES)[number];
+
+export interface TelemetryClientEventInput {
+  eventType: TelemetryClientEventType;
+  searchId?: string | null;
+  payload?: Record<string, unknown>;
+  createdAt?: number;
+}
+
+export interface TelemetryClientBatchRequest {
+  sessionId: string;
+  events: TelemetryClientEventInput[];
+}

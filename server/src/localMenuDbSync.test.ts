@@ -607,8 +607,13 @@ describe('Section 5 Step 3 — S3 startup sync for LocalMenuIndex', () => {
     });
     expect(acceptedRes.status).toBe('downloaded');
     expect(
-      fs.readdirSync(dir).filter((f) => f.includes('.tmp')),
+      fs.readdirSync(dir).filter((f) => f.includes('.tmp') || f.endsWith('-wal') || f.endsWith('-shm')),
     ).toEqual([]);
+    const checkDb = new DatabaseSync(targetPath, { readOnly: true });
+    const jmRow = checkDb.prepare('PRAGMA journal_mode;').get() as { journal_mode: string };
+    checkDb.close();
+    expect(jmRow.journal_mode.toLowerCase()).toBe('delete');
+    const acceptedBytes = fs.readFileSync(targetPath);
 
     // Case 2: Rejected WAL-mode DB -> fails before rename, ZERO .tmp* sidecars left behind
     const rejectedRes = await syncLocalMenuDbFromS3({
@@ -630,8 +635,8 @@ describe('Section 5 Step 3 — S3 startup sync for LocalMenuIndex', () => {
     expect(rejectedRes.status).toBe('failed');
     expect(rejectedRes.error).toMatch(/missing required table/i);
     expect(
-      fs.readdirSync(dir).filter((f) => f.includes('.tmp')),
+      fs.readdirSync(dir).filter((f) => f.includes('.tmp') || f.endsWith('-wal') || f.endsWith('-shm')),
     ).toEqual([]);
-    expect(fs.readFileSync(targetPath).equals(validWalBytes)).toBe(true);
+    expect(fs.readFileSync(targetPath).equals(acceptedBytes)).toBe(true);
   });
 });

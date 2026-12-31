@@ -1,13 +1,42 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
+import { trackClientEvent } from '../telemetry/telemetry';
 
 interface RestaurantCardProps {
   restaurant: VerifiedRestaurant;
+  rank?: number;
+  searchId?: string | null;
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
   onSelect: (placeId: string) => void;
+}
+
+function sendClickBeacon(payload: {
+  searchId: string;
+  targetType: 'menu' | 'maps';
+  placeId: string;
+  restaurantName: string;
+  dishName: string;
+  tier: string;
+}): void {
+  try {
+    const body = JSON.stringify(payload);
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon('/api/telemetry/click', blob);
+      return;
+    }
+    void fetch('/api/telemetry/click', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // telemetry is strictly best-effort
+  }
 }
 
 function normalizeDishLabel(text: string): string {
@@ -37,6 +66,8 @@ function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean 
 
 export function RestaurantCard({
   restaurant,
+  rank,
+  searchId = null,
   selected,
   modifiers,
   activeDishChipId = null,
@@ -99,6 +130,30 @@ export function RestaurantCard({
       ? 'Menu'
       : evidence.sourceLabel || 'Menu';
 
+  const emitOutboundClick = (target: 'maps' | 'menu') => {
+    trackClientEvent(
+      'outbound_click',
+      {
+        target,
+        rank: rank ?? null,
+        tier: evidence.tier,
+        placeId: restaurant.placeId,
+        sourceType: evidence.sourceType,
+      },
+      searchId,
+    );
+    if (searchId) {
+      sendClickBeacon({
+        searchId,
+        targetType: target,
+        placeId: restaurant.placeId,
+        restaurantName: restaurant.name,
+        dishName: bandTitle,
+        tier: evidence.tier,
+      });
+    }
+  };
+
   return (
     <article
       id={`card-${restaurant.placeId}`}
@@ -150,7 +205,18 @@ export function RestaurantCard({
               aria-expanded={showExtraDishes}
               onClick={(e) => {
                 e.stopPropagation();
-                setShowExtraDishes((open) => !open);
+                const next = !showExtraDishes;
+                setShowExtraDishes(next);
+                trackClientEvent(
+                  'extra_dishes_expand',
+                  {
+                    expanded: next,
+                    extraCount: extraDishes.length,
+                    placeId: restaurant.placeId,
+                    rank: rank ?? null,
+                  },
+                  searchId,
+                );
               }}
             >
               <span>
@@ -185,7 +251,10 @@ export function RestaurantCard({
                   href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    emitOutboundClick('menu');
+                  }}
                 >
                   <ExternalLink size={12} />
                   {sourceLinkLabel}
@@ -195,7 +264,10 @@ export function RestaurantCard({
               href={restaurant.googleMapsUri}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                emitOutboundClick('maps');
+              }}
             >
               <MapPin size={12} />
               Maps

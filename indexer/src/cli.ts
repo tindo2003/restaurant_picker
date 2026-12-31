@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Command } from 'commander';
 import { config, ensureRuntimeDirs } from './config.js';
 import { MenuStore } from './db/store.js';
@@ -24,6 +26,7 @@ import {
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
+import { formatIndexGateReport, runIndexGate } from './eval/indexGate.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -1134,6 +1137,103 @@ program
     } finally {
       store.close();
     }
+  });
+
+program
+  .command('gate')
+  .description(
+    '3B Counterfactual Index Release Gate: verify structural DB invariants and optionally run candidate vs prod Tier 0 retrieval A/B diff via server CLI subprocess',
+  )
+  .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
+  .option('--prod <path>', 'Optional path to current production SQLite index DB for A/B counterfactual diff')
+  .option('--offline', 'Run fast $0 offline structural + retrieval-candidate check (--skip-llm)')
+  .option('--structural-only', 'Run structural DB invariants only (< 5s, $0)')
+  .option('--max-duplicate-rate <pct>', 'Hard max duplicate dish rate %', '0.5')
+  .option('--min-vibe-coverage <pct>', 'Hard min vibe_cues coverage % on main dishes', '98')
+  .option('--min-embedding-coverage <pct>', 'Hard min embedding coverage % on main dishes', '99')
+  .option('--min-golden <n>', 'Hard min golden restaurants with >= 1 dish')
+  .option('--max-budget-usd <usd>', 'Bedrock budget cap passed to live counterfactual Tier 0 eval')
+  .option('--json', 'Output raw JSON gate report')
+  .action((opts) => {
+    const report = runIndexGate({
+      candidatePath: opts.candidate,
+      prodPath: opts.prod ?? null,
+      offline: Boolean(opts.offline),
+      structuralOnly: Boolean(opts.structuralOnly),
+      maxDuplicateRatePct: parseFloatOpt(opts.maxDuplicateRate),
+      minVibeCueCoveragePct: parseFloatOpt(opts.minVibeCoverage),
+      minEmbeddingCoveragePct: parseFloatOpt(opts.minEmbeddingCoverage),
+      minGoldenWithDishes: parseNonNegIntOpt(opts.minGolden),
+      maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),
+    });
+
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatIndexGateReport(report));
+    }
+
+    if (!report.passed) {
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command('publish')
+  .description(
+    'Guarded S3 index release: runs `indexer gate` first and blocks upload to S3 on FAIL unless --force is explicitly passed',
+  )
+  .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
+  .option('--prod <path>', 'Optional current production DB for counterfactual 2x2 A/B diff')
+  .option('--bucket <name>', 'Target S3 bucket', process.env.DISHMAP_INDEX_BUCKET ?? 'dishmap-menu-index-236553837104')
+  .option('--key <key>', 'Target S3 object key', 'scc-menus-compact.db')
+  .option('--region <region>', 'AWS region', process.env.AWS_REGION ?? 'us-west-2')
+  .option('--offline', 'Run offline ($0) gate instead of live Bedrock counterfactual diff')
+  .option('--structural-only', 'Run structural gate only')
+  .option('--max-budget-usd <usd>', 'Bedrock budget cap for live counterfactual gate', '0.50')
+  .option('--force', 'Override gate failures and proceed with S3 upload')
+  .option('--dry-run', 'Run gate and print S3 upload command without uploading')
+  .action((opts) => {
+    if (!fs.existsSync(opts.candidate)) {
+      console.error(`[publish] Candidate DB not found: ${opts.candidate}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    const report = runIndexGate({
+      candidatePath: opts.candidate,
+      prodPath: opts.prod ?? null,
+      offline: Boolean(opts.offline),
+      structuralOnly: Boolean(opts.structuralOnly),
+      maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),
+    });
+    console.log(formatIndexGateReport(report));
+
+    if (!report.passed && !opts.force) {
+      console.error(
+        '\n[publish] BLOCKED: Candidate DB failed release gate. Fix regressions or re-run with --force to override.',
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    if (!report.passed && opts.force) {
+      console.warn('\n[publish] WARNING: Proceeding despite gate failures because --force was passed.');
+    }
+
+    const s3Uri = `s3://${opts.bucket}/${opts.key}`;
+    if (opts.dryRun) {
+      console.log(
+        `\n[publish:dry-run] Gate passed. Would run: aws s3 cp ${opts.candidate} ${s3Uri} --region ${opts.region}`,
+      );
+      return;
+    }
+
+    console.log(`\n[publish] Uploading ${opts.candidate} -> ${s3Uri} (${opts.region})...`);
+    execFileSync('aws', ['s3', 'cp', opts.candidate, s3Uri, '--region', opts.region], {
+      stdio: 'inherit',
+    });
+    console.log(`[publish] Successfully promoted index artifact to ${s3Uri}`);
   });
 
 program.parseAsync(process.argv).catch((err) => {

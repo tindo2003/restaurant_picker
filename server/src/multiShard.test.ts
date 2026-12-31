@@ -15,6 +15,8 @@ import {
   formatPlaceLinkKey,
   normalizePlaceLinkKey,
 } from './db/cache.js';
+import { geocodeLocation } from './services/geocode.js';
+import { syncLocalMenuShardsFromS3 } from './services/localMenuDbSync.js';
 import {
   buildGroundedDishChips,
   computeL2NormInt8,
@@ -29,6 +31,7 @@ import {
   UNMATCHED_PLACE_LINK_SENTINEL,
   type HydratorFetchFn,
 } from './services/placesHydrator.js';
+import { runDishSearchStream } from './services/searchEngine.js';
 
 interface SeedSpot {
   externalId?: string;
@@ -1265,3 +1268,458 @@ describe('Client per-shard bounds check (isWithinLocalIndexBounds)', () => {
     expect(isWithinLocalIndexBounds(37.3382, -121.8863, null)).toBe(false);
   });
 });
+
+describe('PR #2 Review Fixes & Multi-Region Geocoding', () => {
+  const tempDirs: string[] = [];
+  const makeTempDir = (): string => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-pr2-review-'));
+    tempDirs.push(dir);
+    return dir;
+  };
+  afterEach(() => {
+    for (const dir of tempDirs.splice(0, tempDirs.length)) {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('handles LOCAL_MENU_SHARDS=none/false and malformed % in CSV label without throwing URIError (Review #8 & Low #4)', () => {
+    const dir = makeTempDir();
+    expect(parseLocalMenuShards('none', dir)).toEqual([]);
+    expect(parseLocalMenuShards('false', dir)).toEqual([]);
+    const parsed = parseLocalMenuShards(
+      'la=s3://dishmap-bucket/la-menus-compact.db?label=100%Beef',
+      dir,
+    );
+    expect(parsed).toHaveLength(1);
+    expect(parsed[0].label).toBe('100%Beef');
+  });
+
+  it('surfaces partial_failure instead of up_to_date when one shard fails S3 sync (Review #4)', async () => {
+    const dir = makeTempDir();
+    const okPath = path.join(dir, 'bay-area-menus-compact.db');
+    const failPath = path.join(dir, 'la-menus-compact.db');
+    createRegionalShardDb(okPath, [
+      {
+        name: 'Bay Pho',
+        city: 'SAN JOSE',
+        lat: 37.33,
+        lng: -121.89,
+        dishes: [{ rawName: 'Pho Tai', canonicalName: 'Pho Tai' }],
+      },
+    ]);
+    const validBytes = fs.readFileSync(okPath);
+
+    const res = await syncLocalMenuShardsFromS3({
+      shards: [
+        {
+          id: 'bay-area',
+          label: 'Bay Area Menu Index',
+          dbPath: okPath,
+          s3Uri: 's3://dishmap-bucket/bay-area-menus-compact.db',
+          optional: false,
+        },
+        {
+          id: 'la',
+          label: 'LA Menu Index',
+          dbPath: failPath,
+          s3Uri: 's3://dishmap-bucket/la-menus-compact.db',
+          optional: false,
+        },
+      ],
+      adapter: {
+        async headObject(_b, key) {
+          if (key.includes('la-menus')) {
+            throw new Error('503 SlowDown');
+          }
+          return { etag: '"bay-ok-1"', contentLength: validBytes.length };
+        },
+        async getObject() {
+          return { etag: '"bay-ok-1"', contentLength: validBytes.length, body: validBytes };
+        },
+      },
+    });
+    expect(res.status).toBe('partial_failure');
+    expect(res.shards['bay-area'].status).toBe('downloaded');
+    expect(res.shards['la'].status).toBe('failed');
+  });
+
+  it('detects ID-generation change on reloadShard rebuild vs append-preserving merge (Review #3)', () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'la-menus-compact.db');
+    const appendPath = path.join(dir, 'la-append.db');
+    const rebuildPath = path.join(dir, 'la-rebuild.db');
+
+    createRegionalShardDb(dbPath, [
+      {
+        externalId: 'overture:spot-alpha',
+        name: 'Alpha Tacos',
+        city: 'LOS ANGELES',
+        lat: 34.05,
+        lng: -118.25,
+        dishes: [{ rawName: 'Carne Asada Taco', canonicalName: 'Carne Asada Taco' }],
+      },
+    ]);
+    // Append-preserving update: id=1 still maps to overture:spot-alpha
+    createRegionalShardDb(appendPath, [
+      {
+        externalId: 'overture:spot-alpha',
+        name: 'Alpha Tacos',
+        city: 'LOS ANGELES',
+        lat: 34.05,
+        lng: -118.25,
+        dishes: [{ rawName: 'Carne Asada Taco', canonicalName: 'Carne Asada Taco' }],
+      },
+      {
+        externalId: 'overture:spot-beta',
+        name: 'Beta Tacos',
+        city: 'LOS ANGELES',
+        lat: 34.06,
+        lng: -118.24,
+        dishes: [{ rawName: 'Al Pastor Taco', canonicalName: 'Al Pastor Taco' }],
+      },
+    ]);
+    // From-scratch rebuild: id=1 now maps to a completely different external_id!
+    createRegionalShardDb(rebuildPath, [
+      {
+        externalId: 'overture:spot-gamma',
+        name: 'Gamma Ramen',
+        city: 'LOS ANGELES',
+        lat: 34.05,
+        lng: -118.25,
+        dishes: [{ rawName: 'Tonkotsu Ramen', canonicalName: 'Tonkotsu Ramen' }],
+      },
+    ]);
+
+    const index = new LocalMenuIndex({
+      shards: [
+        { id: 'la', label: 'LA Menu Index', dbPath, s3Uri: null, optional: false },
+      ],
+    });
+    try {
+      const invalidated: string[] = [];
+      expect(index.isShardEnabled('la')).toBe(true);
+      expect(
+        index.reloadShard('la', appendPath, {
+          onIdGenerationChanged: (id) => invalidated.push(id),
+        }),
+      ).toBe(true);
+      expect(invalidated).toEqual([]);
+
+      expect(
+        index.reloadShard('la', rebuildPath, {
+          onIdGenerationChanged: (id) => invalidated.push(id),
+        }),
+      ).toBe(true);
+      expect(invalidated).toEqual(['la']);
+    } finally {
+      index.close();
+    }
+  });
+
+  it('does not over-merge distinct neighboring strip-mall spots with short generic names on shard borders (Review #7)', async () => {
+    const dir = makeTempDir();
+    const laPath = path.join(dir, 'la-menus-compact.db');
+    const ocPath = path.join(dir, 'oc-menus-compact.db');
+
+    createRegionalShardDb(laPath, [
+      {
+        externalId: 'overture:sushi-bar-1',
+        name: 'Sushi Bar',
+        city: 'CERRITOS',
+        lat: 33.861,
+        lng: -118.062,
+        dishes: [{ rawName: 'Spicy Tuna Roll', canonicalName: 'Spicy Tuna Roll' }],
+      },
+    ]);
+    createRegionalShardDb(ocPath, [
+      {
+        externalId: 'overture:kura-revolving-2',
+        name: 'Kura Revolving Sushi Bar',
+        city: 'CERRITOS',
+        lat: 33.8611,
+        lng: -118.0621,
+        dishes: [{ rawName: 'Spicy Tuna Roll', canonicalName: 'Spicy Tuna Roll' }],
+      },
+    ]);
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const index = new LocalMenuIndex({
+      shards: [
+        { id: 'la', label: 'LA', dbPath: laPath, s3Uri: null, optional: false },
+        { id: 'oc', label: 'OC', dbPath: ocPath, s3Uri: null, optional: false },
+      ],
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+        modelId: 'test-stageb',
+      }),
+    });
+    try {
+      const res = await index.searchLocalIndex({
+        query: 'spicy tuna roll',
+        lat: 33.861,
+        lng: -118.062,
+        radiusMiles: 3,
+        cache,
+      });
+      expect(res.restaurants.map((r) => r.name).sort()).toEqual([
+        'Kura Revolving Sushi Bar',
+        'Sushi Bar',
+      ]);
+    } finally {
+      index.close();
+      cache.close();
+    }
+  });
+
+  it('merges up to 3 unique same-tier matchedDishes when hydration dedupes duplicate cross-shard placeIds (Review Low #1)', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    try {
+      await cache.setPlaceLink('la:10', 'ChIJSharedBorderSpot');
+      await cache.setPlaceLink('oc:20', 'ChIJSharedBorderSpot');
+      await cache.upsertPlace({
+        placeId: 'ChIJSharedBorderSpot',
+        name: 'Border Birria House',
+        address: '100 Border Way, Cerritos, CA',
+        lat: 33.861,
+        lng: -118.062,
+        rating: 4.7,
+        ratingCount: 250,
+        priceLevel: '$$',
+        isOpenNow: true,
+        todayHours: '11:00 AM – 10:00 PM',
+        websiteUri: 'https://borderbirria.example.com',
+        googleMapsUri: 'https://maps.google.com/?cid=123',
+        primaryTypeDisplayName: 'Mexican Restaurant',
+        businessStatus: 'OPERATIONAL',
+        updatedAt: Date.now(),
+      });
+
+      const mkLocal = (
+        shardId: string,
+        restaurantId: number,
+        dishName: string,
+      ): LocalMatchedRestaurant => ({
+        shardId,
+        restaurantKey: `${shardId}:${restaurantId}`,
+        restaurantId,
+        placeId: `local:${shardId}:${restaurantId}`,
+        matchTier: 'confirmed_menu',
+        name: 'Border Birria House',
+        address: '100 Border Way',
+        city: 'Cerritos',
+        postalCode: '90703',
+        lat: 33.861,
+        lng: -118.062,
+        phone: null,
+        websiteUrl: 'https://borderbirria.example.com',
+        sourceType: 'official_site',
+        distanceMiles: 0.4,
+        bestRrfScore: 0.03,
+        bestVectorScore: 0.85,
+        matchedDishes: [
+          {
+            name: dishName,
+            canonicalName: dishName,
+            nativeName: null,
+            category: 'Tacos',
+            description: null,
+            priceRaw: '$5',
+            sourceUrl: 'https://borderbirria.example.com/menu',
+            clusterKey: dishName.toLowerCase(),
+          },
+        ],
+        clusterLabels: new Map([[dishName.toLowerCase(), dishName]]),
+      });
+
+      const hydrated = await hydrateLocalRestaurants(
+        [mkLocal('la', 10, 'Birria Tacos'), mkLocal('oc', 20, 'Quesabirria')],
+        cache,
+        { apiKey: '' },
+      );
+      expect(hydrated.restaurants).toHaveLength(1);
+      expect(
+        hydrated.restaurants[0].matchedDishes?.map((d) => d.name).sort(),
+      ).toEqual(['Birria Tacos', 'Quesabirria']);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('falls through to live backfill when CLOSED_PERMANENTLY drops post-hydration confirmed_menu below minMatches (Review #1)', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'bay-area-menus-compact.db');
+    createRegionalShardDb(dbPath, [
+      {
+        name: 'Closed Spot 1',
+        city: 'SAN JOSE',
+        lat: 37.332,
+        lng: -121.856,
+        dishes: [{ rawName: 'Pho Tai', canonicalName: 'Pho Tai' }],
+      },
+      {
+        name: 'Closed Spot 2',
+        city: 'SAN JOSE',
+        lat: 37.333,
+        lng: -121.857,
+        dishes: [{ rawName: 'Pho Tai', canonicalName: 'Pho Tai' }],
+      },
+      {
+        name: 'Open Spot 3',
+        city: 'SAN JOSE',
+        lat: 37.334,
+        lng: -121.858,
+        dishes: [{ rawName: 'Pho Tai', canonicalName: 'Pho Tai' }],
+      },
+    ]);
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    await cache.setPlaceLink('bay-area:1', `${CLOSED_PERMANENTLY_LINK_PREFIX}:ChIJClosed1`);
+    await cache.setPlaceLink('bay-area:2', `${CLOSED_PERMANENTLY_LINK_PREFIX}:ChIJClosed2`);
+    await cache.setPlaceLink('bay-area:3', 'ChIJOpen3');
+    await cache.upsertPlace({
+      placeId: 'ChIJOpen3',
+      name: 'Open Spot 3',
+      address: '3 Main St, San Jose, CA',
+      lat: 37.334,
+      lng: -121.858,
+      rating: 4.5,
+      ratingCount: 100,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '10:00 AM – 9:00 PM',
+      websiteUri: 'https://open3.example.com',
+      googleMapsUri: 'https://maps.google.com/?cid=3',
+      primaryTypeDisplayName: 'Vietnamese Restaurant',
+      businessStatus: 'OPERATIONAL',
+      updatedAt: Date.now(),
+    });
+
+    const index = new LocalMenuIndex({
+      shards: [
+        { id: 'bay-area', label: 'Bay Area Menu Index', dbPath, s3Uri: null, optional: false },
+      ],
+      minCoverageRestaurants: 3,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+        modelId: 'test-stageb',
+      }),
+    });
+
+    let liveSearchCalled = false;
+    const events: Array<{ type: string; [k: string]: unknown }> = [];
+    try {
+      await runDishSearchStream(
+        {
+          query: 'pho tai',
+          lat: 37.333,
+          lng: -121.857,
+          radiusMiles: 5,
+          refresh: false,
+          offset: 0,
+          forceMock: false,
+        },
+        cache,
+        (evt) => events.push(evt as unknown as { type: string; [k: string]: unknown }),
+        () => false,
+        new AbortController().signal,
+        {
+          localIndex: index,
+          hydrateOptions: { apiKey: '' },
+          expandDishFn: async () => ({
+            expansion: {
+              rawQuery: 'pho tai',
+              queryType: 'dish',
+              canonicalName: 'Pho Tai',
+              variants: ['Pho Tai'],
+              suggestedDishes: ['Pho Tai'],
+              modifiers: [],
+              inferredCuisine: 'Vietnamese',
+              relatedCousins: [],
+              openLateRequested: false,
+              searchQueries: ['pho tai'],
+            },
+            fromCache: false,
+            mockMode: false,
+          }),
+          discoverCandidatesFn: async () => {
+            liveSearchCalled = true;
+            return {
+              candidates: [],
+              fromCache: false,
+              apiCallsUsed: 0,
+            };
+          },
+        },
+      );
+
+      // Post-hydration confirmed count dropped from 3 -> 1 (< MIN_VERIFIED_BEFORE_WIDEN=3), so live backfill MUST run!
+      expect(liveSearchCalled).toBe(true);
+      const emittedPlaces = events
+        .filter((e) => e.type === 'restaurant')
+        .map((e) => (e.restaurant as { placeId: string }).placeId);
+      expect(emittedPlaces).toEqual(['ChIJOpen3']);
+      const statusMessages = events
+        .filter((e) => e.type === 'status')
+        .map((e) => String(e.message));
+      expect(statusMessages.some((m) => m.includes('Matched 3 confirmed'))).toBe(false);
+    } finally {
+      index.close();
+      cache.close();
+    }
+  });
+
+  it('geocodes LA, OC, and NYC presets and free-text Nominatim queries without forcing ", California"', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    try {
+      const nyc = await geocodeLocation('Manhattan', cache);
+      expect(nyc?.displayName).toBe('Manhattan, NY');
+      expect(nyc?.isBayArea).toBe(false);
+      expect(nyc?.lat).toBeGreaterThan(40.7);
+
+      const flushing = await geocodeLocation('Flushing', cache);
+      expect(flushing?.displayName).toBe('Flushing, Queens, NY');
+
+      const irvine = await geocodeLocation('Irvine', cache);
+      expect(irvine?.displayName).toBe('Irvine, CA');
+      expect(irvine?.lat).toBeLessThan(34);
+
+      const la = await geocodeLocation('LA', cache);
+      expect(la?.displayName).toBe('Los Angeles, CA');
+
+      // Free-text NYC neighborhood query must NOT append ", California" and should prefer active NYC shard bounds
+      let requestedUrl = '';
+      const mockFetch = (async (input: string | URL) => {
+        requestedUrl = String(input);
+        return new Response(
+          JSON.stringify([
+            {
+              display_name: 'Greenpoint, Ohio, United States',
+              lat: '40.1',
+              lon: '-83.0',
+            },
+            {
+              display_name: 'Greenpoint, Brooklyn, New York, United States',
+              lat: '40.7282',
+              lon: '-73.9542',
+            },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      const greenpoint = await geocodeLocation('Greenpoint', cache, {
+        fetchFn: mockFetch,
+        activeBounds: [
+          { minLat: 40.48, maxLat: 40.93, minLng: -74.27, maxLng: -73.68 },
+        ],
+      });
+      expect(requestedUrl).toContain('q=Greenpoint');
+      expect(requestedUrl).not.toContain('California');
+      expect(greenpoint?.displayName).toBe('Greenpoint, Brooklyn, New York');
+      expect(greenpoint?.lat).toBeCloseTo(40.7282, 3);
+    } finally {
+      cache.close();
+    }
+  });
+});
+

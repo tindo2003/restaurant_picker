@@ -41,6 +41,11 @@ import {
   getCuratedDishVariants,
   stripHoursModifiers,
 } from './dishExpander.js';
+import {
+  recordSpan,
+  recordStageBMetrics,
+  recordTier0Signals,
+} from '../telemetry/context.js';
 
 export type {
   StageBCandidateInput,
@@ -95,8 +100,15 @@ function nameTokenOverlap(a: string, b: string): number {
   for (const t of sa) {
     if (sb.has(t)) inter++;
   }
-  const denom = Math.min(sa.size, sb.size);
-  return denom === 0 ? 0 : inter / denom;
+  const union = sa.size + sb.size - inter;
+  if (union === 0) return 0;
+  const jaccard = inter / union;
+  // Extra guard for short generic names (<= 2 tokens) so e.g. "Sushi Bar"
+  // does not collapse with "Kura Revolving Sushi Bar" in a border strip mall.
+  if (Math.min(sa.size, sb.size) <= 2 && jaccard < 0.75) {
+    return 0;
+  }
+  return jaccard;
 }
 
 /**
@@ -290,6 +302,7 @@ export interface LocalSearchResult {
   similarRestaurantCount: number;
   stageBCacheHits: number;
   stageBUsed: boolean;
+  stageBOmissions: number;
   elapsedMs: number;
 }
 
@@ -370,6 +383,7 @@ interface ShardHandle {
   hasEmbeddingsTable: boolean;
   hasCjkTable: boolean;
   hasExternalId: boolean;
+  idAnchors: Map<number, string>;
   ftsBm25Expr: string;
   ftsVariantColumns: string;
   status: LocalIndexShardStatus;
@@ -502,13 +516,10 @@ export class LocalMenuIndex {
   }
 
   private computePerShardCacheKb(activeCount: number): number {
-    return Math.max(
-      8192,
-      Math.min(
-        65536,
-        Math.floor((this.totalCacheMb * 1024) / Math.max(1, activeCount)),
-      ),
+    const budgetPerShardKb = Math.floor(
+      (this.totalCacheMb * 1024) / Math.max(1, activeCount),
     );
+    return Math.max(1024, Math.min(65536, budgetPerShardKb));
   }
 
   private openShardHandle(
@@ -553,6 +564,33 @@ export class LocalMenuIndex {
         hasExternalId = restCols.some((c) => c.name === 'external_id');
       } catch {
         hasExternalId = false;
+      }
+
+      // Sample deterministic (id -> external_id) anchors so reloadShard() can detect
+      // from-scratch AUTOINCREMENT rebuilds and invalidate stale restaurant_place_links
+      // while keeping links warm on append-preserving updates (e.g. Bay Area Core 5 merges).
+      const idAnchors = new Map<number, string>();
+      if (hasExternalId) {
+        try {
+          const anchorRows = db
+            .prepare(
+              `SELECT id, external_id FROM (
+                 SELECT id, external_id FROM restaurants WHERE external_id IS NOT NULL ORDER BY id ASC LIMIT 25
+               )
+               UNION
+               SELECT id, external_id FROM (
+                 SELECT id, external_id FROM restaurants WHERE external_id IS NOT NULL ORDER BY id DESC LIMIT 25
+               )`,
+            )
+            .all() as Array<{ id: number; external_id: string }>;
+          for (const row of anchorRows) {
+            if (row.external_id && row.external_id.trim()) {
+              idAnchors.set(row.id, row.external_id.trim());
+            }
+          }
+        } catch {
+          // Non-fatal
+        }
       }
 
       // Dynamically detect 9-column enriched dishes_fts vs legacy 6-column dishes_fts
@@ -671,6 +709,7 @@ export class LocalMenuIndex {
         hasEmbeddingsTable,
         hasCjkTable,
         hasExternalId,
+        idAnchors,
         ftsBm25Expr,
         ftsVariantColumns,
         status,
@@ -797,14 +836,28 @@ export class LocalMenuIndex {
     }
   }
 
+  public isShardEnabled(shardId: string): boolean {
+    const cleanId = sanitizeShardId(shardId);
+    const slot = this.shards.get(cleanId);
+    return Boolean(slot?.active?.status.enabled);
+  }
+
   /**
    * Atomically hot-reloads a configured shard after S3 sync swaps its `.db` file on disk.
    * Uses refcounted `ShardHandle` retirement so any concurrent in-flight `searchLocalIndex`
    * suspended across `await` boundaries keeps reading its pinned snapshot until completion,
    * then closes the retired handle cleanly. If the candidate file fails validation, the
    * currently active shard remains untouched.
+   *
+   * When an existing shard is replaced and any sampled `(id -> external_id)` anchor changes
+   * (indicating a from-scratch AUTOINCREMENT rebuild rather than an ID-preserving append),
+   * invokes `options.onIdGenerationChanged(cleanId)` so callers can clear stale place links.
    */
-  public reloadShard(shardId: string, newDbPath?: string): boolean {
+  public reloadShard(
+    shardId: string,
+    newDbPath?: string,
+    options?: { onIdGenerationChanged?: (shardId: string) => void },
+  ): boolean {
     const cleanId = sanitizeShardId(shardId);
     const slot = this.shards.get(cleanId);
     if (!slot) {
@@ -841,13 +894,39 @@ export class LocalMenuIndex {
       return false;
     }
 
+    const previousHandle = slot.active;
+    let idGenerationChanged = false;
+    if (
+      previousHandle &&
+      previousHandle.idAnchors.size > 0 &&
+      nextHandle.idAnchors.size > 0
+    ) {
+      let overlapChecked = 0;
+      for (const [id, prevExt] of previousHandle.idAnchors) {
+        const nextExt = nextHandle.idAnchors.get(id);
+        if (nextExt !== undefined) {
+          overlapChecked++;
+          if (nextExt !== prevExt) {
+            idGenerationChanged = true;
+            break;
+          }
+        }
+      }
+      // If none of the previously anchored IDs even exist in the rebuilt DB, treat as new generation
+      if (!idGenerationChanged && overlapChecked === 0) {
+        idGenerationChanged = true;
+      }
+    }
+
     if (newDbPath) {
       slot.config.dbPath = newDbPath;
     }
-    const previousHandle = slot.active;
     slot.active = nextHandle;
     this.retireHandle(slot, previousHandle);
     this.recomputeStatusAndCacheBudget();
+    if (idGenerationChanged) {
+      options?.onIdGenerationChanged?.(cleanId);
+    }
     return true;
   }
 
@@ -1097,12 +1176,16 @@ export class LocalMenuIndex {
 
     const parseLatinTerms = (rawQ: string): string[] => {
       const latinPart = foldVietnameseD(
-        rawQ.replace(CJK_RUN_REGEX, ' ').trim(),
+        rawQ.normalize('NFC').replace(CJK_RUN_REGEX, ' ').trim(),
       );
       if (!latinPart) return [];
       return latinPart
+        // Normalize English possessives ("tso's" -> "tso") so strict AND doesn't require a standalone "s" token
+        .replace(/(\p{L}\p{M}*)['’]s\b/giu, '$1')
+        // Split on any non-letter/non-number punctuation just like SQLite unicode61
+        .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+        .trim()
         .split(/\s+/)
-        .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
         .filter((t) => t.length > 0);
     };
 
@@ -1211,6 +1294,7 @@ export class LocalMenuIndex {
       similarRestaurantCount: 0,
       stageBCacheHits: 0,
       stageBUsed: false,
+      stageBOmissions: 0,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     });
 
@@ -1266,6 +1350,7 @@ export class LocalMenuIndex {
     let canonicalTitle: string | null = null;
     let queryVector: Int8Array | null = null;
     let hydeCacheHit = false;
+    let needsHyde = false;
     let usedBedrock = false;
     let usedVector = false;
 
@@ -1279,7 +1364,6 @@ export class LocalMenuIndex {
           new Set(ftsQueries.flatMap((q) => getCuratedDishVariants(q))),
         )
       : [];
-
     // Pin all target shard handles across Step 1 (FTS5), Step 2 (await HyDE/Cohere),
     // and Step 3 (vector scan + hydration) so concurrent reloadShard() never closes
     // an in-use DatabaseSync handle mid-query. Acquire inside try/finally so no
@@ -1296,6 +1380,8 @@ export class LocalMenuIndex {
         return emptyResult();
       }
       // 1. Stage A FTS5 across all intersecting shards
+      const ftsStart = performance.now();
+      const ftsWallStart = Date.now();
       let totalFtsCount = 0;
       for (const { handle } of pinned) {
         const leg = this.runFtsLegForHandle(
@@ -1316,6 +1402,18 @@ export class LocalMenuIndex {
           exactMatchDishKeys.add(k);
         }
       }
+      recordSpan(
+        'tier0.fts',
+        performance.now() - ftsStart,
+        'ok',
+        {
+          radiusMiles: params.radiusMiles,
+          shards: pinned.length,
+          hits: totalFtsCount,
+          exactHits: exactMatchDishKeys.size,
+        },
+        ftsWallStart,
+      );
 
       // 2. Shared HyDE + Cohere query embedding (computed ONCE across all intersecting shards)
       const embedQueryText = hasSelectedDishes
@@ -1329,7 +1427,8 @@ export class LocalMenuIndex {
         ({ handle }) =>
           handle.hasEmbeddingsTable && handle.status.embeddedDishCount > 0,
       );
-      const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${this.cohereModelId}::${normEmbedQuery}`;
+      needsHyde = isVibe || totalFtsCount < 5;
+      const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
 
       if (canUseVectors && embedQueryText && !params.signal?.aborted) {
         if (!params.refresh) {
@@ -1339,6 +1438,10 @@ export class LocalMenuIndex {
             canonicalTitle = lruHit.canonicalTitle;
             queryVector = lruHit.queryVector;
             hydeCacheHit = true;
+            recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+              layer: 'lru',
+              needsHyde,
+            });
           } else {
             const dbHit = await params.cache.getHydeEntry(
               cacheKey,
@@ -1346,11 +1449,16 @@ export class LocalMenuIndex {
             );
             if (dbHit && dbHit.queryVector) {
               hydeText = dbHit.hydeText;
+              canonicalTitle = dbHit.canonicalTitle;
               queryVector = dbHit.queryVector;
               hydeCacheHit = true;
+              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                layer: 'sqlite',
+                needsHyde,
+              });
               this.setInLru(cacheKey, {
                 hydeText: dbHit.hydeText,
-                canonicalTitle: null,
+                canonicalTitle: dbHit.canonicalTitle,
                 modelId: dbHit.modelId,
                 queryVector: dbHit.queryVector,
                 createdAt: dbHit.createdAt,
@@ -1359,11 +1467,23 @@ export class LocalMenuIndex {
           }
         }
 
-        const needsHyde = isVibe || totalFtsCount < 5;
         if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
           let textToEmbed = embedQueryText;
           if (needsHyde) {
+            const hydeStart = performance.now();
+            const hydeWallStart = Date.now();
             const hydeRes = await this.hydeFn(embedQueryText, params.signal);
+            recordSpan(
+              'tier0.hyde',
+              performance.now() - hydeStart,
+              params.signal?.aborted
+                ? 'aborted'
+                : hydeRes?.hydeText
+                  ? 'ok'
+                  : 'error',
+              { layer: 'bedrock', isVibe },
+              hydeWallStart,
+            );
             if (hydeRes?.hydeText) {
               hydeText = hydeRes.hydeText;
               canonicalTitle = hydeRes.canonicalTitle;
@@ -1373,7 +1493,20 @@ export class LocalMenuIndex {
           }
 
           if (!params.signal?.aborted) {
+            const embedStart = performance.now();
+            const embedWallStart = Date.now();
             const emb = await this.embedQueryFn(textToEmbed, params.signal);
+            recordSpan(
+              'tier0.embed',
+              performance.now() - embedStart,
+              params.signal?.aborted
+                ? 'aborted'
+                : emb && emb.vector.length > 0
+                  ? 'ok'
+                  : 'error',
+              { textLen: textToEmbed.length },
+              embedWallStart,
+            );
             if (emb && emb.vector.length > 0) {
               queryVector = emb.vector;
               usedBedrock = true;
@@ -1387,6 +1520,7 @@ export class LocalMenuIndex {
               });
               await params.cache.setHydeEntry(cacheKey, {
                 hydeText: storedText,
+                canonicalTitle,
                 modelId: this.cohereModelId,
                 queryVector,
               });
@@ -1398,6 +1532,8 @@ export class LocalMenuIndex {
       // 3. Pure-Node Int8Array cosine scan over geo-filtered dish_embeddings per intersecting shard
       usedVector = Boolean(queryVector && queryVector.length > 0);
       if (usedVector && queryVector && !params.signal?.aborted) {
+        const vecStart = performance.now();
+        const vecWallStart = Date.now();
         const qNorm = computeL2NormInt8(queryVector);
         if (qNorm > 0) {
           const CHUNK_SIZE = 500;
@@ -1559,6 +1695,13 @@ export class LocalMenuIndex {
             }
           }
         }
+        recordSpan(
+          'tier0.vector_scan',
+          performance.now() - vecStart,
+          'ok',
+          { hits: vectorRanked.length, radiusMiles: params.radiusMiles },
+          vecWallStart,
+        );
       }
     } finally {
       for (const { slot, handle } of pinned) {
@@ -1567,24 +1710,39 @@ export class LocalMenuIndex {
     }
 
     // 4. Stage A Reciprocal Rank Fusion (k = 60) -> dedupe top-40 unique dish signatures
+    // Merge FTS hits across intersecting shards by exact-match tier + BM25 rank BEFORE
+    // computing RRF so a lone weak border-shard hit never receives rank #1 (1/61) over
+    // stronger primary-shard matches.
+    const unifiedFtsByDish = new Map<string, number>();
+    for (const shardFts of perShardFtsRanked) {
+      for (const [dishKey, bm25Rank] of shardFts) {
+        const prev = unifiedFtsByDish.get(dishKey);
+        if (prev === undefined || bm25Rank < prev) {
+          unifiedFtsByDish.set(dishKey, bm25Rank);
+        }
+      }
+    }
+    const unifiedFtsRanked = Array.from(unifiedFtsByDish.entries())
+      .sort((a, b) => {
+        const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
+        const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        return a[1] - b[1];
+      })
+      .slice(0, poolSize);
+
     const rrfByDish = new Map<
       string,
       { rrf: number; vecScore: number | null }
     >();
     const exactMatchBonus = !isVibe ? 1 / (rrfK + 1) : 0;
-    for (const shardFts of perShardFtsRanked) {
-      for (let i = 0; i < shardFts.length; i++) {
-        const [dishKey] = shardFts[i];
-        const bonus = exactMatchDishKeys.has(dishKey) ? exactMatchBonus : 0;
-        const contrib = 1 / (rrfK + i + 1) + bonus;
-        const existing = rrfByDish.get(dishKey);
-        if (!existing || contrib > existing.rrf) {
-          rrfByDish.set(dishKey, {
-            rrf: contrib,
-            vecScore: existing?.vecScore ?? null,
-          });
-        }
-      }
+    for (let i = 0; i < unifiedFtsRanked.length; i++) {
+      const [dishKey] = unifiedFtsRanked[i];
+      const bonus = exactMatchDishKeys.has(dishKey) ? exactMatchBonus : 0;
+      rrfByDish.set(dishKey, {
+        rrf: 1 / (rrfK + i + 1) + bonus,
+        vecScore: null,
+      });
     }
     for (let i = 0; i < vectorRanked.length; i++) {
       const v = vectorRanked[i];
@@ -1696,10 +1854,13 @@ export class LocalMenuIndex {
     const verdictBySig = new Map<string, StageBVerdict>();
     let stageBCacheHits = 0;
     let stageBUsed = false;
-    let stageBFailed = false;
+    let stageBOmissions = 0;
+    let stageBFailedClosed = false;
 
     const allSigHashes = Array.from(signatureCandidates.keys());
     if (allSigHashes.length > 0 && stageBQueryKey) {
+      const stageBStart = performance.now();
+      const stageBWallStart = Date.now();
       const missingAfterLru: string[] = [];
 
       if (!params.refresh) {
@@ -1745,6 +1906,13 @@ export class LocalMenuIndex {
 
       if (uncachedCandidates.length === 0) {
         stageBUsed = true;
+        recordSpan(
+          'tier0.stage_b',
+          performance.now() - stageBStart,
+          'cache_hit',
+          { candidates: allSigHashes.length, cacheHits: stageBCacheHits },
+          stageBWallStart,
+        );
       } else if (!params.skipLlm && !params.signal?.aborted) {
         let stageBRes: StageBClassifyResult | null = null;
         try {
@@ -1770,6 +1938,7 @@ export class LocalMenuIndex {
           usedBedrock = true;
           stageBUsed = true;
           const nowMs = Date.now();
+          let appliedCount = 0;
           const toPersist: Array<{
             dishSignatureHash: string;
             verdict: StageBVerdict;
@@ -1778,6 +1947,7 @@ export class LocalMenuIndex {
           for (const [sigHash, verdict] of stageBRes.verdicts.entries()) {
             if (!signatureCandidates.has(sigHash)) continue;
             verdictBySig.set(sigHash, verdict);
+            appliedCount += 1;
             const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
             this.setStageBInLru(lruKey, { verdict, createdAt: nowMs });
             toPersist.push({
@@ -1786,6 +1956,12 @@ export class LocalMenuIndex {
               modelId: stageBRes.modelId,
             });
           }
+          if (appliedCount < uncachedCandidates.length) {
+            stageBOmissions = uncachedCandidates.length - appliedCount;
+            console.warn(
+              `[local-menu-index] Stage B omitted ${stageBOmissions}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+            );
+          }
           if (toPersist.length > 0) {
             await params.cache.setStageBVerdicts(
               stageBQueryKey,
@@ -1793,31 +1969,78 @@ export class LocalMenuIndex {
               toPersist,
             );
           }
+          recordSpan(
+            'tier0.stage_b',
+            performance.now() - stageBStart,
+            'ok',
+            {
+              candidates: allSigHashes.length,
+              uncached: uncachedCandidates.length,
+              omitted: stageBOmissions,
+              modelId: stageBRes.modelId,
+            },
+            stageBWallStart,
+          );
         } else {
-          stageBFailed = true;
           stageBUsed = false;
+          stageBFailedClosed = !params.signal?.aborted;
+          recordSpan(
+            'tier0.stage_b',
+            performance.now() - stageBStart,
+            params.signal?.aborted ? 'aborted' : 'error',
+            {
+              candidates: allSigHashes.length,
+              uncached: uncachedCandidates.length,
+              failedClosed: stageBFailedClosed,
+            },
+            stageBWallStart,
+          );
         }
       } else {
-        stageBFailed = true;
+        // skipLlm: true or aborted with uncached candidates -> fail closed
         stageBUsed = false;
+        stageBFailedClosed = !params.signal?.aborted;
       }
+
+      let exactVerdicts = 0;
+      let similarVerdicts = 0;
+      let rejectVerdicts = 0;
+      for (const v of verdictBySig.values()) {
+        if (v === 'exact') exactVerdicts += 1;
+        else if (v === 'similar') similarVerdicts += 1;
+        else rejectVerdicts += 1;
+      }
+      recordStageBMetrics({
+        candidates: allSigHashes.length,
+        cacheHits: stageBCacheHits,
+        exact: exactVerdicts,
+        similar: similarVerdicts,
+        reject: rejectVerdicts,
+        omitted: stageBOmissions,
+        failedClosed: stageBFailedClosed,
+      });
     }
 
-    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise)
+    recordTier0Signals({
+      hydeUsed: Boolean(hydeText),
+      hydeCacheHit: needsHyde && hydeCacheHit,
+      vectorUsed: usedVector,
+      localIndexMs: performance.now() - start,
+    });
+
+    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
+    // while rescuing unjudged Pass 1A/1B strict-AND matches on full or partial Stage B misses)
     type ClassifiedDishRow = (typeof stageARows)[number] & {
       verdict: 'exact' | 'similar';
     };
     const classifiedDishes: ClassifiedDishRow[] = [];
     for (const item of stageARows) {
-      let verdict: StageBVerdict;
       const known = verdictBySig.get(item.signatureHash);
-      if (known) {
-        verdict = known;
-      } else if (stageBFailed) {
-        verdict = !isVibe && item.isStrictAnd ? 'exact' : 'reject';
-      } else {
-        verdict = 'reject';
-      }
+      const verdict: StageBVerdict = known
+        ? known
+        : !isVibe && item.isStrictAnd
+          ? 'exact'
+          : 'reject';
       if (verdict === 'exact' || verdict === 'similar') {
         classifiedDishes.push({ ...item, verdict });
       }
@@ -1996,6 +2219,7 @@ export class LocalMenuIndex {
       similarRestaurantCount,
       stageBCacheHits,
       stageBUsed,
+      stageBOmissions,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     };
   }

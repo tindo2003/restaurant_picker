@@ -16,6 +16,8 @@ import { haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
 import { extractCityFromAddress, isOpenLateHours } from './places.js';
 import type { LocalMatchedRestaurant } from './localMenuIndex.js';
+import { recordApiUsage, recordSpan } from '../telemetry/context.js';
+import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
 
 interface LightGooglePlace {
   id?: string;
@@ -271,6 +273,7 @@ async function reconcileRestaurantToPlace(
     config.placesTimeoutMs,
     externalSignal,
   );
+  const startedAt = performance.now();
   try {
     const textQuery = `${r.name} ${r.address || r.city}`.trim();
     const res = await fetchImpl(
@@ -296,8 +299,28 @@ async function reconcileRestaurantToPlace(
       },
     );
     if (!res.ok) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'reconcile_search',
+        modelOrSku: 'places_search_enterprise',
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        httpStatus: res.status,
+      });
       return { place: null, transientError: true };
     }
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'reconcile_search',
+      modelOrSku: 'places_search_enterprise',
+      requestUnits: 1,
+      estCostUsd: estimatePlacesCostUsd('places_search_enterprise', 1),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      httpStatus: res.status,
+    });
     const data = (await res.json()) as { places?: LightGooglePlace[] };
     const candidates = data.places ?? [];
     const targetPhone = normalizePhoneDigits(r.phone);
@@ -332,7 +355,21 @@ async function reconcileRestaurantToPlace(
       place: best ? lightPlaceToCached(best) : null,
       transientError: false,
     };
-  } catch {
+  } catch (err) {
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'reconcile_search',
+      modelOrSku: 'places_search_enterprise',
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: externalSignal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
     return { place: null, transientError: true };
   } finally {
     cleanup();
@@ -349,6 +386,7 @@ async function fetchLightweightPlaceDetails(
     config.placesTimeoutMs,
     externalSignal,
   );
+  const startedAt = performance.now();
   try {
     const res = await fetchImpl(
       `https://places.googleapis.com/v1/places/${encodeURIComponent(googlePlaceId)}`,
@@ -361,10 +399,46 @@ async function fetchLightweightPlaceDetails(
         },
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'place_details',
+        modelOrSku: 'places_details_enterprise',
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        httpStatus: res.status,
+      });
+      return null;
+    }
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'place_details',
+      modelOrSku: 'places_details_enterprise',
+      requestUnits: 1,
+      estCostUsd: estimatePlacesCostUsd('places_details_enterprise', 1),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      httpStatus: res.status,
+    });
     const item = (await res.json()) as LightGooglePlace;
     return lightPlaceToCached(item);
-  } catch {
+  } catch (err) {
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'place_details',
+      modelOrSku: 'places_details_enterprise',
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: externalSignal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
     return null;
   } finally {
     cleanup();
@@ -468,6 +542,8 @@ export async function hydrateLocalRestaurants(
   cache: DishCacheStore,
   options: HydrateLocalOptions = {},
 ): Promise<HydrateLocalResult> {
+  const hydrateStartedAt = performance.now();
+  const hydrateWallStart = Date.now();
   const apiKey = (options.apiKey ?? config.googlePlacesApiKey).trim();
   const canCallPlaces = !options.skipNetwork && apiKey.length > 0;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -614,7 +690,7 @@ export async function hydrateLocalRestaurants(
   );
 
   // Deduplicate hydrated results by resolved Google placeId (keeping higher-tier / better-ranked entry)
-  // so cross-shard border duplicates never double-count in stats.confirmedCount or SSE output.
+  // and merging up to 3 unique same-tier matchedDishes so remapped C3 chips and cards stay consistent.
   const dedupedByPlaceId = new Map<string, VerifiedRestaurant>();
   for (const r of results) {
     if (!r) continue;
@@ -627,6 +703,27 @@ export async function hydrateLocalRestaurants(
     const candidateIsConfirmed = r.evidence.tier === 'confirmed_menu';
     if (!existingIsConfirmed && candidateIsConfirmed) {
       dedupedByPlaceId.set(r.placeId, r);
+    } else if (existing.evidence.tier === r.evidence.tier) {
+      const existingDishes = existing.matchedDishes ?? [];
+      const candidateDishes = r.matchedDishes ?? [];
+      const merged = [...existingDishes];
+      const seenNames = new Set(
+        merged.map((d) => normalizeText(d.canonicalName || d.name || '')),
+      );
+      for (const dish of candidateDishes) {
+        if (merged.length >= 3) break;
+        const norm = normalizeText(dish.canonicalName || dish.name || '');
+        if (norm && !seenNames.has(norm)) {
+          seenNames.add(norm);
+          merged.push(dish);
+        }
+      }
+      if (merged.length !== existingDishes.length) {
+        dedupedByPlaceId.set(r.placeId, {
+          ...existing,
+          matchedDishes: merged,
+        });
+      }
     }
   }
   const finalList = Array.from(dedupedByPlaceId.values());
@@ -648,6 +745,22 @@ export async function hydrateLocalRestaurants(
     if (options.signal?.aborted) break;
     options.onHydrated?.(r);
   }
+
+  recordSpan(
+    'tier0.hydrate',
+    performance.now() - hydrateStartedAt,
+    options.signal?.aborted
+      ? 'aborted'
+      : placesApiCalls === 0 && cacheHits > 0
+        ? 'cache_hit'
+        : 'ok',
+    {
+      restaurants: finalList.length,
+      placesApiCalls,
+      cacheHits,
+    },
+    hydrateWallStart,
+  );
 
   return {
     restaurants: finalList,
