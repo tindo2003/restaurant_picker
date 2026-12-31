@@ -23,6 +23,7 @@ const MAX_EVENT_PAYLOAD_BYTES = 1024; // 1 KB
 // Ephemeral in-memory rate limiter (never persisted to SQLite or logs)
 const RATE_LIMIT_WINDOW_MS = 60_000;
 const RATE_LIMIT_MAX_REQS = 120;
+const MAX_BUCKETS = 5_000;
 
 export interface RateLimiter {
   allow(key: string, nowMs?: number): boolean;
@@ -34,28 +35,50 @@ export function createMemoryRateLimiter(
   windowMs = RATE_LIMIT_WINDOW_MS,
 ): RateLimiter {
   const buckets = new Map<string, number[]>();
+  let lastSweepMs = -Infinity;
+
   return {
     allow(key: string, nowMs = Date.now()): boolean {
       const cutoff = nowMs - windowMs;
-      const list = buckets.get(key) ?? [];
-      const recent = list.filter((ts) => ts > cutoff);
-      if (recent.length >= maxReqs) {
+      const existing = buckets.get(key);
+      if (existing) {
+        const recent = existing.filter((ts) => ts > cutoff);
+        if (recent.length >= maxReqs) {
+          buckets.set(key, recent);
+          return false;
+        }
+        recent.push(nowMs);
         buckets.set(key, recent);
+        return true;
+      }
+
+      if (maxReqs <= 0) {
         return false;
       }
-      recent.push(nowMs);
-      buckets.set(key, recent);
-      if (buckets.size > 5_000) {
-        for (const [k, v] of buckets.entries()) {
-          if (v.length === 0 || v[v.length - 1] <= cutoff) {
-            buckets.delete(k);
+
+      if (buckets.size >= MAX_BUCKETS) {
+        if (nowMs - lastSweepMs >= windowMs) {
+          lastSweepMs = nowMs;
+          for (const [k, v] of buckets.entries()) {
+            if (v.length === 0 || v[v.length - 1] <= cutoff) {
+              buckets.delete(k);
+            }
+          }
+        }
+        if (buckets.size >= MAX_BUCKETS) {
+          const oldestKey = buckets.keys().next().value;
+          if (oldestKey !== undefined) {
+            buckets.delete(oldestKey);
           }
         }
       }
+
+      buckets.set(key, [nowMs]);
       return true;
     },
     reset(): void {
       buckets.clear();
+      lastSweepMs = -Infinity;
     },
   };
 }

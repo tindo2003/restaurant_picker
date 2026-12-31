@@ -699,6 +699,22 @@ export async function verifyBatchWithBedrockGrounding(params: {
     }
     const inputTokens = response.usage?.inputTokens ?? 0;
     const outputTokens = response.usage?.outputTokens ?? 0;
+    const blocks = (response.output?.message?.content ?? []) as unknown[];
+    const text = blocks
+      .map((block) =>
+        block && typeof block === 'object' && 'text' in block
+          ? String((block as { text?: string }).text ?? '')
+          : '',
+      )
+      .join('\n');
+
+    const citations = extractNovaCitations(blocks);
+    const verifiedUrlSet = new Set(citations.map((c) => c.url));
+    const parsed = extractJsonFromText<RawGroundingResponse>(text);
+    const hasValidResults = Boolean(
+      parsed?.results && Array.isArray(parsed.results),
+    );
+
     recordApiUsage({
       provider: 'bedrock',
       operation: 'nova_grounding',
@@ -713,24 +729,13 @@ export async function verifyBatchWithBedrockGrounding(params: {
         usedNovaGrounding: true,
       }),
       latencyMs: performance.now() - startedAt,
-      status: 'ok',
+      status: hasValidResults ? 'ok' : 'error',
       retries,
+      errorMessage: hasValidResults ? null : 'invalid_json_output',
       usedNovaGrounding: true,
     });
-    const blocks = (response.output?.message?.content ?? []) as unknown[];
-    const text = blocks
-      .map((block) =>
-        block && typeof block === 'object' && 'text' in block
-          ? String((block as { text?: string }).text ?? '')
-          : '',
-      )
-      .join('\n');
 
-    const citations = extractNovaCitations(blocks);
-    const verifiedUrlSet = new Set(citations.map((c) => c.url));
-    const parsed = extractJsonFromText<RawGroundingResponse>(text);
-
-    if (!parsed?.results || !Array.isArray(parsed.results)) {
+    if (!hasValidResults || !parsed) {
       return { matches, respondedPlaceIds, succeeded: false };
     }
 

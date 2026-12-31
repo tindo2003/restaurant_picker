@@ -1132,15 +1132,13 @@ export class SqliteTelemetrySink implements TelemetrySink {
     // 1) For days 31..90 (still in `search_runs`, but `client_events` already pruned at 30d),
     // backfill click counts from `daily_rollups` without double-counting searches or leaking short windows.
     if (cutoffDay < liveEventCutoffDay) {
-      const clickBackfillStartDay =
-        cutoffDay > liveSearchCutoffDay ? cutoffDay : liveSearchCutoffDay;
       const midRollups = this.db
         .prepare(
           `SELECT day_utc, outbound_clicks, refresh_live_clicks
            FROM daily_rollups
            WHERE day_utc >= ? AND day_utc < ?`,
         )
-        .all(clickBackfillStartDay, liveEventCutoffDay) as Array<{
+        .all(cutoffDay, liveEventCutoffDay) as Array<{
         day_utc: string;
         outbound_clicks: number;
         refresh_live_clicks: number;
@@ -1182,6 +1180,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
       }>;
 
       for (const rr of agedRollups) {
+        if (dailyMap.has(rr.day_utc)) continue;
         totalSearches += rr.total_searches;
         zeroResults += rr.zero_result_searches;
         totalBackfillCount += rr.backfill_searches;
@@ -1340,17 +1339,20 @@ export class SqliteTelemetrySink implements TelemetrySink {
             .all(cutoffDay, liveSearchCutoffDay) as Array<Record<string, unknown>>)
         : [];
 
+    const liveDays = new Set(liveDailySpend.map((r) => String(r.day)));
     const dailySpend = [
-      ...historicalRollups.map((r) => ({
-        day: r.day,
-        searches: r.searches,
-        total_cost_usd: r.total_cost_usd,
-        bedrock_calls: 0,
-        places_calls: 0,
-        cache_hits: 0,
-        cache_misses: 0,
-        from_rollup: true,
-      })),
+      ...historicalRollups
+        .filter((r) => !liveDays.has(String(r.day)))
+        .map((r) => ({
+          day: r.day,
+          searches: r.searches,
+          total_cost_usd: r.total_cost_usd,
+          bedrock_calls: 0,
+          places_calls: 0,
+          cache_hits: 0,
+          cache_misses: 0,
+          from_rollup: true,
+        })),
       ...liveDailySpend,
     ].sort((a, b) => String(a.day).localeCompare(String(b.day)));
 
@@ -1458,7 +1460,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
       )
       .all(cutoff) as Array<{ event_type: string; cnt: number }>;
 
-    const countsByType: Record<string, number> = {};
+    const countsByType: Record<string, number> = Object.create(null);
     let totalClientEvents = 0;
     for (const row of typeCounts) {
       countsByType[row.event_type] = row.cnt;
@@ -1475,21 +1477,35 @@ export class SqliteTelemetrySink implements TelemetrySink {
       )
       .all(cutoff) as Array<{ event_type: string; payload_json: string }>;
 
-    const outboundByTarget: Record<string, number> = { maps: 0, menu: 0 };
-    const outboundByRank: Record<string, number> = {};
-    const vibeActions: Record<string, number> = {};
-    const filterUsage: Record<string, number> = {};
-    const mobileTabs: Record<string, number> = { list: 0, map: 0 };
-    const locationMethods: Record<string, number> = {};
+    const outboundByTarget: Record<string, number> = Object.assign(
+      Object.create(null),
+      { maps: 0, menu: 0 },
+    );
+    const outboundByRank: Record<string, number> = Object.create(null);
+    const vibeActions: Record<string, number> = Object.create(null);
+    const filterUsage: Record<string, number> = Object.create(null);
+    const mobileTabs: Record<string, number> = Object.assign(
+      Object.create(null),
+      { list: 0, map: 0 },
+    );
+    const locationMethods: Record<string, number> = Object.create(null);
 
     for (const ev of detailRows) {
       const p = safeJsonParse<Record<string, unknown>>(ev.payload_json, {});
       if (ev.event_type === 'outbound_click') {
         const target = String(p.target ?? 'other');
         outboundByTarget[target] = (outboundByTarget[target] ?? 0) + 1;
-        const rank = Number(p.rank ?? 0);
+        const rank = p.rank == null ? Number.NaN : Number(p.rank);
         const bucket =
-          rank === 1 ? '#1' : rank <= 3 ? '#2-3' : rank <= 5 ? '#4-5' : '#6+';
+          !Number.isFinite(rank) || rank < 1
+            ? 'unknown'
+            : rank === 1
+              ? '#1'
+              : rank <= 3
+                ? '#2-3'
+                : rank <= 5
+                  ? '#4-5'
+                  : '#6+';
         outboundByRank[bucket] = (outboundByRank[bucket] ?? 0) + 1;
       } else if (ev.event_type === 'vibe_picker_action') {
         const act = String(p.action ?? 'unknown');
@@ -1812,6 +1828,10 @@ export class SqliteTelemetrySink implements TelemetrySink {
     }
     this.flush();
     this.closed = true;
-    this.db.close();
+    try {
+      this.db.close();
+    } catch {
+      // ignore close failure
+    }
   }
 }

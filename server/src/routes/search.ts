@@ -200,17 +200,16 @@ searchRouter.get('/expand', async (req, res) => {
   const radius = Number.parseFloat(String(req.query.radius ?? '5'));
   const incomingSearchId = sanitizeId(req.query.searchId);
   const sessionId = sanitizeId(req.query.sessionId);
+  const skipTelemetry =
+    req.get('x-dishmap-canary') === '1' ||
+    String(req.query.telemetry ?? '').trim() === '0';
 
   if (!query) {
     res.status(400).json({ error: 'Missing dish or craving query (`q`).' });
     return;
   }
 
-  const telemetryCtx = createTelemetryContext({
-    searchId: resolveNonCollidingSearchId(incomingSearchId),
-    sessionId,
-  });
-
+  const searchId = resolveNonCollidingSearchId(incomingSearchId);
   const abortController = new AbortController();
   res.on('close', () => {
     if (!res.writableEnded) {
@@ -218,7 +217,7 @@ searchRouter.get('/expand', async (req, res) => {
     }
   });
 
-  await runWithTelemetryContext(telemetryCtx, async () => {
+  const executeExpand = async () => {
     try {
       const { expansion, fromCache } = await expandDishQuery(query, getCacheDb(), {
         skipLlm: config.useMockData,
@@ -244,7 +243,7 @@ searchRouter.get('/expand', async (req, res) => {
         mockMode: config.useMockData,
         fromCache,
         inIndexedCoverage,
-        searchId: telemetryCtx.searchId,
+        searchId,
       };
       res.json(payload);
     } catch (error) {
@@ -256,6 +255,22 @@ searchRouter.get('/expand', async (req, res) => {
             ? error.message
             : 'Unexpected error while analyzing your dish query.',
       });
+    }
+  };
+
+  if (skipTelemetry) {
+    await executeExpand();
+    return;
+  }
+
+  const telemetryCtx = createTelemetryContext({
+    searchId,
+    sessionId,
+  });
+
+  await runWithTelemetryContext(telemetryCtx, async () => {
+    try {
+      await executeExpand();
     } finally {
       const sink = getTelemetrySink();
       for (const usage of telemetryCtx.apiUsage) {
@@ -358,7 +373,7 @@ searchRouter.get('/search', async (req, res) => {
     let errorMessage: string | null = null;
 
     const emit = (event: SearchSSEEvent) => {
-      if (aborted) return;
+      if (aborted || res.writableEnded || res.destroyed) return;
 
       let outbound: SearchSSEEvent = event;
       if (event.type === 'expansion') {
@@ -415,7 +430,12 @@ searchRouter.get('/search', async (req, res) => {
         errorMessage = event.message.slice(0, 240);
       }
 
-      res.write(`data: ${JSON.stringify(outbound)}\n\n`);
+      try {
+        res.write(`data: ${JSON.stringify(outbound)}\n\n`);
+      } catch {
+        aborted = true;
+        abortController.abort();
+      }
     };
 
     const queryRaw = query || dishes.join(', ');
@@ -494,7 +514,7 @@ searchRouter.get('/search', async (req, res) => {
         }
       } finally {
         decrementActiveSseStreams();
-        if (!aborted) {
+        if (!aborted && !res.writableEnded && !res.destroyed) {
           res.end();
         }
 

@@ -133,8 +133,15 @@ export async function triggerTelemetryS3Backup(): Promise<TelemetryBackupResult>
 
 async function runScheduledBackupIfDue(): Promise<void> {
   if (!sqliteSink || !config.telemetryS3BackupUri) return;
-  if (isBackupDue(sqliteSink)) {
-    await triggerTelemetryS3Backup();
+  try {
+    if (isBackupDue(sqliteSink)) {
+      await triggerTelemetryS3Backup();
+    }
+  } catch (err) {
+    console.warn(
+      '[telemetry] Scheduled S3 backup failed (fail-open):',
+      err instanceof Error ? err.message : String(err),
+    );
   }
 }
 
@@ -149,39 +156,48 @@ export function initTelemetry(): TelemetrySink {
     return sqliteSink;
   }
 
-  sqliteSink = new SqliteTelemetrySink();
-  activeSink = sqliteSink;
+  try {
+    sqliteSink = new SqliteTelemetrySink();
+    activeSink = sqliteSink;
 
-  // Record initial snapshot & schedule 15-minute runtime health snapshots
-  recordCurrentSystemSnapshot();
-  snapshotTimer = setInterval(() => {
+    // Record initial snapshot & schedule 15-minute runtime health snapshots
     recordCurrentSystemSnapshot();
-  }, SNAPSHOT_INTERVAL_MS);
-  snapshotTimer.unref();
+    snapshotTimer = setInterval(() => {
+      recordCurrentSystemSnapshot();
+    }, SNAPSHOT_INTERVAL_MS);
+    snapshotTimer.unref();
 
-  // Check hourly (plus shortly after startup) against persisted `last_backup_at` so
-  // frequent server restarts/deploys never starve scheduled S3 backups.
-  if (config.telemetryS3BackupUri) {
-    startupBackupTimer = setTimeout(() => {
-      void runScheduledBackupIfDue();
-    }, STARTUP_BACKUP_CHECK_DELAY_MS);
-    startupBackupTimer.unref();
+    // Check hourly (plus shortly after startup) against persisted `last_backup_at` so
+    // frequent server restarts/deploys never starve scheduled S3 backups.
+    if (config.telemetryS3BackupUri) {
+      startupBackupTimer = setTimeout(() => {
+        void runScheduledBackupIfDue();
+      }, STARTUP_BACKUP_CHECK_DELAY_MS);
+      startupBackupTimer.unref();
 
-    backupCheckTimer = setInterval(() => {
-      void runScheduledBackupIfDue();
-    }, BACKUP_CHECK_INTERVAL_MS);
-    backupCheckTimer.unref();
+      backupCheckTimer = setInterval(() => {
+        void runScheduledBackupIfDue();
+      }, BACKUP_CHECK_INTERVAL_MS);
+      backupCheckTimer.unref();
 
-    console.log(
-      `[telemetry] SQLite sink ready at ${sqliteSink.dbPath} | S3 backup enabled (${config.telemetryS3BackupUri}, every ${config.telemetryS3BackupIntervalHours}h)`,
+      console.log(
+        `[telemetry] SQLite sink ready at ${sqliteSink.dbPath} | S3 backup enabled (${config.telemetryS3BackupUri}, every ${config.telemetryS3BackupIntervalHours}h)`,
+      );
+    } else {
+      console.log(
+        `[telemetry] SQLite sink ready at ${sqliteSink.dbPath} | S3 backup disabled (set TELEMETRY_S3_BACKUP_URI to enable)`,
+      );
+    }
+
+    return activeSink;
+  } catch (err) {
+    console.warn(
+      '[telemetry] Failed to initialize SQLite telemetry sink (falling back to noopSink):',
+      err instanceof Error ? err.message : String(err),
     );
-  } else {
-    console.log(
-      `[telemetry] SQLite sink ready at ${sqliteSink.dbPath} | S3 backup disabled (set TELEMETRY_S3_BACKUP_URI to enable)`,
-    );
+    shutdownTelemetry();
+    return noopSink;
   }
-
-  return activeSink;
 }
 
 export function getTelemetrySink(): TelemetrySink {
@@ -199,10 +215,18 @@ export function setTelemetrySink(sink: TelemetrySink | null): void {
 
 export async function waitForInFlightBackup(timeoutMs = 3000): Promise<void> {
   if (!backupInFlight) return;
-  await Promise.race([
-    backupInFlight.then(() => undefined).catch(() => undefined),
-    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
-  ]);
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      backupInFlight.then(() => undefined).catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 export function shutdownTelemetry(): void {

@@ -36,7 +36,14 @@ import {
   parseS3BackupPrefix,
   type S3BackupAdapter,
 } from './telemetry/s3Backup.js';
-import { setTelemetrySink } from './telemetry/sink.js';
+import {
+  getSqliteTelemetrySink,
+  getTelemetrySink,
+  initTelemetry,
+  setTelemetrySink,
+  shutdownTelemetry,
+} from './telemetry/sink.js';
+import { renderTelemetryAdminHtml } from './telemetry/adminUi.js';
 import { SqliteTelemetrySink } from './telemetry/sqliteSink.js';
 import type { SearchRunEvent } from './telemetry/types.js';
 
@@ -1087,3 +1094,194 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     }
   });
 });
+
+describe('Telemetry Review Fix Regressions (H1, H3, H4, M1, M3)', () => {
+  it('[H1] initTelemetry() fails open to noopSink when SQLite open fails', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-tel-h1-'));
+    const blockingFile = path.join(tmpDir, 'not-a-dir');
+    fs.writeFileSync(blockingFile, 'x');
+    const prevEnabled = config.telemetryEnabled;
+    const prevPath = config.telemetryDbPath;
+    try {
+      shutdownTelemetry();
+      config.telemetryEnabled = true;
+      config.telemetryDbPath = path.join(blockingFile, 'telemetry.db');
+
+      const returned = initTelemetry();
+      expect(getSqliteTelemetrySink()).toBeNull();
+      expect(getTelemetrySink()).toBe(returned);
+      expect(() => returned.recordClientEvent({
+        createdAt: Date.now(),
+        sessionId: 's',
+        searchId: null,
+        eventType: 'mobile_tab_switch',
+        payload: { tab: 'list' },
+      })).not.toThrow();
+    } finally {
+      shutdownTelemetry();
+      config.telemetryEnabled = prevEnabled;
+      config.telemetryDbPath = prevPath;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('[H3] createMemoryRateLimiter() enforces 5,000-bucket hard cap with O(1) eviction and window sweep', () => {
+    const limiter = createMemoryRateLimiter(1, 60_000);
+    const t0 = 100_000;
+
+    // Fill all 5,000 buckets within the same window
+    for (let i = 0; i < 5_000; i++) {
+      expect(limiter.allow(`ip-${i}`, t0)).toBe(true);
+    }
+    // Oldest key is currently rate-limited (1/1 used)
+    expect(limiter.allow('ip-0', t0 + 1)).toBe(false);
+
+    // Inserting a 5,001st unique key evicts oldest ('ip-0') in O(1)
+    expect(limiter.allow('ip-5000', t0 + 2)).toBe(true);
+    // 'ip-0' was evicted, so it is allowed again (while 'ip-2' remains tracked)
+    expect(limiter.allow('ip-2', t0 + 3)).toBe(false);
+    expect(limiter.allow('ip-0', t0 + 3)).toBe(true);
+
+    // Advancing past window sweeps expired buckets cleanly
+    expect(limiter.allow('ip-2', t0 + 60_005)).toBe(true);
+  });
+
+  it('[H4] prevents UTC-midnight double-counting between live search_runs and daily_rollups in getOverview() and getCosts()', () => {
+    let clockMs = Date.UTC(2026, 0, 10, 12, 0, 0); // 2026-01-10
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      enableTimers: false,
+      now: () => clockMs,
+      searchRetentionDays: 90,
+      eventRetentionDays: 30,
+      rollupRetentionDays: 365,
+    });
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'boundary-day-s1',
+          createdAt: clockMs,
+          estCostUsd: 0.05,
+        }),
+      );
+      sink.recordClientEvent({
+        createdAt: clockMs + 500,
+        sessionId: 'sess-b',
+        searchId: 'boundary-day-s1',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 1 },
+      });
+      sink.recordClientEvent({
+        createdAt: clockMs + 600,
+        sessionId: 'sess-b',
+        searchId: 'boundary-day-s1',
+        eventType: 'refresh_live_click',
+        payload: {},
+      });
+
+      // Prune on day 1 -> materializes 2026-01-10 in daily_rollups with clicks
+      sink.pruneAndRollup();
+
+      // Advance 40 days -> prunes client_events for 2026-01-10, keeps search_runs + rollup
+      clockMs += 40 * 24 * 60 * 60 * 1000;
+      sink.pruneAndRollup();
+
+      // Cross the 90-day searchRetentionDays UTC midnight (now day +91) WITHOUT running pruneAndRollup yet:
+      // 2026-01-10 is < liveSearchCutoffDay, yet its search_runs row still exists alongside daily_rollups!
+      clockMs = Date.UTC(2026, 3, 11, 0, 5, 0); // 2026-04-11T00:05:00Z (91 days after Jan 10)
+
+      const ov365 = sink.getOverview(365);
+      expect(ov365.totalSearches).toBe(1);
+      expect(ov365.cost.totalCostUsd).toBe(0.05);
+      expect(ov365.quality.outboundClicks).toBe(1);
+      expect(ov365.quality.refreshLiveCount).toBe(1);
+      expect(ov365.dailySeries).toHaveLength(1);
+      expect(ov365.dailySeries[0]).toEqual(
+        expect.objectContaining({
+          day: '2026-01-10',
+          searches: 1,
+          costUsd: 0.05,
+          outboundClicks: 1,
+        }),
+      );
+
+      const costs365 = sink.getCosts(365);
+      expect(costs365.dailySpend).toHaveLength(1);
+      expect(costs365.dailySpend[0].day).toBe('2026-01-10');
+      expect(costs365.dailySpend[0].searches).toBe(1);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('[M1] getFunnel() avoids prototype collisions, buckets invalid/missing ranks as unknown, and adminUi escapes kvList values', () => {
+    const sink = new SqliteTelemetrySink({ dbPath: ':memory:', enableTimers: false });
+    try {
+      const now = Date.now();
+      sink.recordClientEvent({
+        createdAt: now,
+        sessionId: 'sess-m1',
+        searchId: 's-m1',
+        eventType: 'outbound_click',
+        payload: { target: 'toString', rank: null },
+      });
+      sink.recordClientEvent({
+        createdAt: now,
+        sessionId: 'sess-m1',
+        searchId: 's-m1',
+        eventType: 'outbound_click',
+        payload: { target: 'constructor', rank: 0 },
+      });
+      sink.recordClientEvent({
+        createdAt: now,
+        sessionId: 'sess-m1',
+        searchId: 's-m1',
+        eventType: 'outbound_click',
+        payload: { target: '__proto__', rank: 'bad' },
+      });
+      sink.recordClientEvent({
+        createdAt: now,
+        sessionId: 'sess-m1',
+        searchId: 's-m1',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 2 },
+      });
+      sink.recordClientEvent({
+        createdAt: now,
+        sessionId: 'sess-m1',
+        searchId: 's-m1',
+        eventType: 'filter_change',
+        payload: { filter: 'valueOf' },
+      });
+
+      const funnel = sink.getFunnel(7);
+      expect(funnel.outboundByTarget.toString).toBe(1);
+      expect(funnel.outboundByTarget.constructor).toBe(1);
+      expect(funnel.outboundByTarget['__proto__']).toBe(1);
+      expect(funnel.outboundByTarget.maps).toBe(1);
+      expect(funnel.outboundByTarget.menu).toBe(0);
+      expect(funnel.outboundByRank.unknown).toBe(3);
+      expect(funnel.outboundByRank['#2-3']).toBe(1);
+      expect(funnel.filterUsage.valueOf).toBe(1);
+
+      const html = renderTelemetryAdminHtml();
+      expect(html).toContain("<strong>' + esc(v) + '</strong>");
+      expect(html).toContain('if (res.status === 401)');
+      expect(html).toContain('clearToken();');
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('[M3] backupTelemetryDbToS3() catches invalid S3 URI / adapter init errors fail-open', async () => {
+    const res = await backupTelemetryDbToS3({
+      s3Uri: 'https://not-an-s3-uri/bucket',
+      createSnapshot: () => {
+        throw new Error('should not be called');
+      },
+    });
+    expect(res.status).toBe('failed');
+    expect(res.error).toContain('Invalid TELEMETRY_S3_BACKUP_URI');
+  });
+});
+

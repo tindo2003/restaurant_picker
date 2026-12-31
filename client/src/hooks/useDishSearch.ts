@@ -218,10 +218,12 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           const event = JSON.parse(msg.data) as SearchSSEEvent;
           switch (event.type) {
             case 'expansion':
-              if (event.searchId) activeSearchIdRef.current = event.searchId;
+              if (!append && event.searchId) {
+                activeSearchIdRef.current = event.searchId;
+              }
               setState((prev) => ({
                 ...prev,
-                searchId: event.searchId ?? prev.searchId,
+                searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
                 expansion: event.expansion,
                 mockMode: event.mockMode,
                 searchSource: event.searchSource ?? prev.searchSource,
@@ -272,10 +274,12 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             case 'done':
               es.close();
               eventSourceRef.current = null;
-              if (event.searchId) activeSearchIdRef.current = event.searchId;
+              if (!append && event.searchId) {
+                activeSearchIdRef.current = event.searchId;
+              }
               setState((prev) => ({
                 ...prev,
-                searchId: event.searchId ?? prev.searchId,
+                searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
                 loading: false,
                 loadingMore: false,
                 effectiveRadiusMiles: event.effectiveRadiusMiles,

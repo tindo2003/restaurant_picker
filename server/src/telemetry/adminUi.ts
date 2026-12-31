@@ -325,8 +325,12 @@ export function renderTelemetryAdminHtml(): string {
       },
     });
     const body = await res.json().catch(() => ({}));
-    if (res.status === 401 || res.status === 503) {
-      throw new Error(body.error || ('Auth error (' + res.status + ')'));
+    if (res.status === 401) {
+      clearToken();
+      throw new Error(body.error || 'Auth error (401)');
+    }
+    if (res.status === 503) {
+      throw new Error(body.error || 'Auth error (503)');
     }
     if (!res.ok) {
       throw new Error(body.error || ('HTTP ' + res.status));
@@ -477,7 +481,7 @@ export function renderTelemetryAdminHtml(): string {
 
   function renderFunnel(f) {
     const kvList = (obj) => Object.entries(obj || {}).map(([k, v]) =>
-      '<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span class="mono">' + esc(k) + '</span><span class="mono"><strong>' + v + '</strong></span></div>'
+      '<div style="display:flex;justify-content:space-between;padding:4px 0;border-bottom:1px solid var(--border)"><span class="mono">' + esc(k) + '</span><span class="mono"><strong>' + esc(v) + '</strong></span></div>'
     ).join('') || '<div class="muted">No events yet.</div>';
 
     $('funnel-outbound').innerHTML =

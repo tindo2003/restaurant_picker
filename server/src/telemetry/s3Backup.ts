@@ -155,8 +155,7 @@ export async function backupTelemetryDbToS3(
   }
 
   const ownsAdapter = !options.adapter;
-  const adapter =
-    options.adapter ?? createAwsS3BackupAdapter(options.region ?? config.awsS3Region);
+  let adapter: S3BackupAdapter | null = options.adapter ?? null;
   const timeoutMs = options.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS;
 
   let tmpDir: string | null = null;
@@ -168,6 +167,9 @@ export async function backupTelemetryDbToS3(
 
   try {
     const { bucket, prefix } = parseS3BackupPrefix(s3Uri);
+    if (!adapter) {
+      adapter = createAwsS3BackupAdapter(options.region ?? config.awsS3Region);
+    }
     tmpDir = await fs.promises.mkdtemp(
       path.join(os.tmpdir(), 'dishmap-telemetry-backup-'),
     );
@@ -253,7 +255,7 @@ export async function backupTelemetryDbToS3(
     };
   } finally {
     clearTimeout(timer);
-    if (ownsAdapter) {
+    if (ownsAdapter && adapter) {
       adapter.destroy?.();
     }
     if (tmpDir) {
