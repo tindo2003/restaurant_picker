@@ -1,7 +1,7 @@
 {
   "schemaVersion": 1,
   "rubricVersion": "v1",
-  "updatedAt": "2026-12-31T04:19:22.723Z",
+  "updatedAt": "2026-12-31T04:53:19.506Z",
   "entries": {
     "banh beo::1d6ab7dfc968aa05aef4e815895e6a3a9fdb53342cf808c39c5f7a2160612afb": {
       "grade": 3,
@@ -211,6 +211,14 @@
       "dishName": "Spicy beef noodle soup HUE style",
       "judgedAt": "2026-12-31T04:18:49.953Z"
     },
+    "bun bo hue open late::c1c209fab1114671ff74f97d2dd731237f6ccfd991edf0f376e6b38571db5057": {
+      "grade": 3,
+      "reason": "Exact requested dish match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bun Bo Hue Soup",
+      "judgedAt": "2026-12-31T04:53:06.562Z"
+    },
     "bun bo hue::0a808048d518b9b47a8217c05003dd939a95d64c9e622b0fd4e0260568ef92ee": {
       "grade": 2,
       "reason": "Close variant with correct core dish but missing 'Huế' specificity",
@@ -363,6 +371,30 @@
       "dishName": "NORTH BEACH ROLL",
       "judgedAt": "2026-12-31T04:19:22.722Z"
     },
+    "crispy savory street food::099c6afb70a7fbb677d637dc24db562e22f6eb48134c0d164fe362b35d584224": {
+      "grade": 2,
+      "reason": "Pan-fried potstickers are a strong crispy savory street food vibe match.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "POTSTICKERS",
+      "judgedAt": "2026-12-31T04:53:13.676Z"
+    },
+    "crispy savory street food::0e4b8abc3ebbd3f28fab9cbf3f408d3a92429aafad67072dab9033f2eeb890ae": {
+      "grade": 3,
+      "reason": "Crispy coated chicken with sweet/spicy sauce is a bullseye crispy savory street food.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "또봉이매콤강정",
+      "judgedAt": "2026-12-31T04:53:13.676Z"
+    },
+    "crispy savory street food::1889609459bec579c709331479709ecd5df57ec46da8513265f73832db66cb86": {
+      "grade": 3,
+      "reason": "Crispy fried chicken glazed in sauce is a bullseye crispy savory street food match.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Korean Sweet & Spicy Chicken Bites [닭강정]",
+      "judgedAt": "2026-12-31T04:53:13.676Z"
+    },
     "crispy savory street food::303e65000ebfda21ef2de16704471f0945821ea1edeefea9ee9a66fdfc9a20ba": {
       "grade": 1,
       "reason": "Culinary cousin, not street food",
@@ -378,6 +410,22 @@
       "rubricVersion": "v1",
       "dishName": "CRISPY PORK BELLY",
       "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::5061fcf92f1e76b4e0716dba0e408faeea88d79875ff59691bd2eb021e11cec0": {
+      "grade": 3,
+      "reason": "Fried chicken wings with crispy onions are a bullseye crispy savory street food match.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Vietnamese Chicken Wings (6 pcs jumbo)",
+      "judgedAt": "2026-12-31T04:53:13.676Z"
+    },
+    "crispy savory street food::67e9fd83cde759361e16139bf7876e9789f05881ef9e7652003f121327535b27": {
+      "grade": 2,
+      "reason": "Street food fried rice is a strong vibe match for crispy savory street food.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Street Food Fried Rice",
+      "judgedAt": "2026-12-31T04:53:13.676Z"
     },
     "crispy savory street food::86cd0a933de7e8dc7e16ac34cb85ef3da571cce2460d3fdb1ddd14a8e088d3ba": {
       "grade": 0,
@@ -427,6 +475,14 @@
       "dishName": "General Tsos Chicken",
       "judgedAt": "2026-12-31T04:19:05.313Z"
     },
+    "general tsos chicken::5c437bf44f561c316e5dcca48a79d4e308384e1edc39bc8eb6ec89839d8d5a2d": {
+      "grade": 3,
+      "reason": "Exact dish match, canonical translation provided.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "左宗棠雞",
+      "judgedAt": "2026-12-31T04:53:19.506Z"
+    },
     "general tsos chicken::685654e3ee6974f4e36718fabd686d835a348b06d090c538dfc16827d9b4aee4": {
       "grade": 3,
       "reason": "Exact dish match via Chinese name for General Tso's Chicken.",
@@ -474,6 +530,14 @@
       "rubricVersion": "v1",
       "dishName": "Malaysian Hainan Chicken ข้าวมันไก่",
       "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::1541aafdaff24bb967a801b5596be697b2402b2d37e202492b086eff500a9d21": {
+      "grade": 2,
+      "reason": "Close variant, lacks explicit rice mention.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Hai Nam Style Rice",
+      "judgedAt": "2026-12-31T04:53:04.676Z"
     },
     "hainanese chicken rice::52a48cb3e935373a66b26beb7ac4456705fac81f734118747be31e46a1d1b470": {
       "grade": 1,
@@ -523,6 +587,14 @@
       "dishName": "Hainanase chicken and rice",
       "judgedAt": "2026-12-31T04:18:35.099Z"
     },
+    "hainanese chicken rice::f8a1eae22a6da2ad0ef61e2246bb75c1f590136fbff77dc16b32404c4698152d": {
+      "grade": 3,
+      "reason": "Exact dish match with all components.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Hainan Chicken",
+      "judgedAt": "2026-12-31T04:53:04.676Z"
+    },
     "i want something stinky::1223cf2489c33f96c0d96acd8b53d761eb9a983c80ec846c8ab5b4455626b843": {
       "grade": 3,
       "reason": "Exact match for stinky tofu in dish name and description",
@@ -538,6 +610,14 @@
       "rubricVersion": "v1",
       "dishName": "金酸双臭",
       "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "i want something stinky::9488bd149d69babc2c162becd076b68904c8ce156288debda7774b54e718f349": {
+      "grade": 3,
+      "reason": "Exact match for 'stinky' craving with stinky tofu.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "香炸南京臭豆腐(10片)",
+      "judgedAt": "2026-12-31T04:53:07.704Z"
     },
     "i want something stinky::d8a0620b6bb055f9f70ebced94e54d5d71b9a746f237cf53e6cfa074469625e9": {
       "grade": 3,
@@ -739,6 +819,14 @@
       "dishName": "Phở gà thịt đùi",
       "judgedAt": "2026-12-31T04:18:39.634Z"
     },
+    "pho::8311342fac9ea14f497eafc5b3eafc46a914f4682aa2fc1c7727a2031b1d994c": {
+      "grade": 0,
+      "reason": "Canonical name is Sate Noodle, not Pho.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "40. Pho",
+      "judgedAt": "2026-12-31T04:53:05.855Z"
+    },
     "pho::87050f75e5cbb0775a4fd0435f28d9db39549e3610d65153ee96daffd73cae32": {
       "grade": 3,
       "reason": "Exact pho with multiple protein options",
@@ -778,6 +866,78 @@
       "rubricVersion": "v1",
       "dishName": "Pho Tai",
       "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "something sweet icy and tropical for dessert::067e3dea4c99b688bbaa2bfa80b59721aa813a58e2bb33682cc3d90766c66294": {
+      "grade": 1,
+      "reason": "Related tropical dessert, lacks icy component.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "MANGO PANDAN STICKY RICE",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::2dc5510bb66edf52517cb1a1f90a42705062003e9a23620878bed4cef2695f9e": {
+      "grade": 2,
+      "reason": "Strong vibe match: icy, sweet, tropical Filipino dessert.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Ube Halo Halo",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::48f2746a4b216b7907f953df6a82aeb06f8b803ee4863d7db312da6e77c032bc": {
+      "grade": 3,
+      "reason": "Exact vibe match: icy, sweet, tropical shaved ice dessert.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Halo-Halo",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::4baddc98fb65f58495b7b714a394adad71a8bb8f160fe40b9fd79f71a42d8aad": {
+      "grade": 1,
+      "reason": "Related tropical dessert, lacks icy component.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Sweet Sticky Rice With Mango",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::55749df92e1dd68f628dd81cf8bb67d870d74e90b8219df82e3f130d39d334c9": {
+      "grade": 3,
+      "reason": "Bullseye vibe match: icy, sweet, tropical shave ice.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mango Tango",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::746f597b716fd7c507325f6c7aec92404b19ca03d0bd11ef3ace79d704b66449": {
+      "grade": 3,
+      "reason": "Exact vibe match: icy, tropical, sweet dessert.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mango coconut bliss",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::8396c1b4817680248123861241a03f77fc9fde9e1e4dfaf8364a785da4106f0e": {
+      "grade": 1,
+      "reason": "Related tropical dessert, lacks icy component.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mango Sticky Rice",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::8b6261630af3ab3c3222ae80070b817d79220c02c5ab10867c975bb7265d3de5": {
+      "grade": 2,
+      "reason": "Strong vibe match: sweet, tropical, includes ice cream.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "MANGO STICKY RICE WITH ICE CREAM",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
+    },
+    "something sweet icy and tropical for dessert::c85c6889d9ff972941ee766842c9213e28774c3486ceedff6fa97a6d8deef04f": {
+      "grade": 1,
+      "reason": "Related tropical dessert, lacks icy component.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mango & Jasmine Sticky Rice in Coconut Cream",
+      "judgedAt": "2026-12-31T04:53:18.521Z"
     },
     "sup cua with quail egg::1b44a1e0d5c0ad03102cab7d3cac9d71a2db79efe4b76292e7dc8c73ba62842c": {
       "grade": 1,
@@ -1035,6 +1195,14 @@
       "dishName": "Winter Warmth",
       "judgedAt": "2026-12-31T04:18:56.908Z"
     },
+    "warm rainy day comforting broth::200f529147d60918c08a423da694cfc558ef6bb5fa50b665f2228db2c1ce38d2": {
+      "grade": 1,
+      "reason": "Shrimp soup is a related spicy and sour broth, but less directly comforting than creamy options.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Shrimp",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
+    },
     "warm rainy day comforting broth::2905b9d0a1d74829577b9e546fc2c4a53e8ed9e7481f543bf29d7c16e02e6c95": {
       "grade": 3,
       "reason": "Exact vibe match: sizzling hot stew with ramen",
@@ -1059,6 +1227,22 @@
       "dishName": "Soondooboo Soup",
       "judgedAt": "2026-12-31T04:18:56.908Z"
     },
+    "warm rainy day comforting broth::86bde005855ccdcb94b66d64dc2dfd90c3d57c75ce4ffa102f72a29c25a8d55b": {
+      "grade": 2,
+      "reason": "Tom Yum is a hot and sour soup that provides warmth and comfort, fitting the rainy day vibe.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
+    },
+    "warm rainy day comforting broth::8ecbf981ae08ded954540644884081133a88f06337ea3a6a9c523fa9757fda03": {
+      "grade": 2,
+      "reason": "Coconut milk broth with seafood is a warm, comforting dish suitable for a rainy day.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "TOM KA TALAY",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
+    },
     "warm rainy day comforting broth::a8b481411bfb0971b12e68194f9adc83313483ecc5ee16216a6ae72afd052640": {
       "grade": 2,
       "reason": "Strong vibe match: comforting soup for rainy day",
@@ -1074,6 +1258,14 @@
       "rubricVersion": "v1",
       "dishName": "Steamed Soup with Bone-in Chicken",
       "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::b50190d2510e3ceed1ff3b8842063f4ee738053df3353e856c14b2bd9996dec6": {
+      "grade": 2,
+      "reason": "Tom Yum soup offers warmth and aromatic comfort, matching the rainy day craving.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum (Bowl)",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
     },
     "warm rainy day comforting broth::ca217387d8f5fa949c057aaf59d4e35ffa8b91a5f4163b59a79fb9328c8f0611": {
       "grade": 2,
@@ -1091,6 +1283,14 @@
       "dishName": "VEGAN MUSHROOM",
       "judgedAt": "2026-12-31T04:18:56.908Z"
     },
+    "warm rainy day comforting broth::e04ceb1f16b39f67bd56d2f92144bd17d42fcb62ea286d471519aaca395229dd": {
+      "grade": 3,
+      "reason": "Rich, creamy beef bone broth is a bullseye match for warm, comforting broth on a rainy day.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "傣家雪濃牛杂菌菇锅",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
+    },
     "warm rainy day comforting broth::fb86a1d68b601b1bf757002f4d3899503b2a032907b2ea5b82e96761b74b74f2": {
       "grade": 2,
       "reason": "Strong vibe match: rich, slow-cooked comforting broth",
@@ -1099,6 +1299,14 @@
       "dishName": "Menudo",
       "judgedAt": "2026-12-31T04:18:56.908Z"
     },
+    "warm rainy day comforting broth::fe306f113ce3b6a63bc18acc344f8c105699c5484e2c7240e2dc5be4764a043b": {
+      "grade": 2,
+      "reason": "Spicy miso soup is a warm, savory broth that matches the comforting vibe of a rainy day.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "SPICY MISO SOUP",
+      "judgedAt": "2026-12-31T04:53:10.428Z"
+    },
     "xiao long bao::5952d590d72dd7672566300318bc47d7bbae175984ed03bec7638bbdaaced12c": {
       "grade": 3,
       "reason": "Exact requested dish match with canonical name and correct description.",
@@ -1106,6 +1314,14 @@
       "rubricVersion": "v1",
       "dishName": "XIAO LONG BAO",
       "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::6477ca86c39f9775d59342552dfdb0bb6b6eaefd6672384d2b690a95ffd73ef8": {
+      "grade": 3,
+      "reason": "Exact requested dish match.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Soup Dumplings Xiao Long Bao (Soup Dumplings)",
+      "judgedAt": "2026-12-31T04:53:01.282Z"
     },
     "xiao long bao::83768dcc5a813ec3dd41bfb19e2a18887d282e723e3cdb18b6cc3c6490bacc7b": {
       "grade": 2,
