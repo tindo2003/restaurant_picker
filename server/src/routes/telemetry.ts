@@ -427,8 +427,15 @@ export function createTelemetryRouter(
     requireAdminAuth,
     requireSqliteSink,
     async (_req, res) => {
-      const result = await triggerTelemetryS3Backup();
-      res.status(result.status === 'failed' ? 500 : 200).json(result);
+      try {
+        const result = await triggerTelemetryS3Backup();
+        res.status(result.status === 'failed' ? 500 : 200).json(result);
+      } catch (err) {
+        res.status(500).json({
+          status: 'failed',
+          error: err instanceof Error ? err.message : String(err),
+        });
+      }
     },
   );
 

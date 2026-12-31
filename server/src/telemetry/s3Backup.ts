@@ -41,11 +41,28 @@ export interface BackupTelemetryOptions {
   region?: string;
   timeoutMs?: number;
   now?: Date;
-  createSnapshot: (targetPath: string) => void | Promise<void>;
+  createSnapshot: (
+    targetPath: string,
+    signal?: AbortSignal,
+  ) => void | Promise<void>;
   adapter?: S3BackupAdapter;
 }
 
 const DEFAULT_BACKUP_TIMEOUT_MS = 120_000;
+
+function isAccessDeniedError(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as {
+    name?: string;
+    Code?: string;
+    code?: string;
+    message?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  if (e.$metadata?.httpStatusCode === 403) return true;
+  const tag = `${e.name ?? ''} ${e.Code ?? ''} ${e.code ?? ''} ${e.message ?? ''}`;
+  return /AccessDenied|Forbidden|403/i.test(tag);
+}
 
 export function parseS3BackupPrefix(uri: string): ParsedS3Prefix {
   const trimmed = uri.trim();
@@ -112,8 +129,9 @@ function formatUtcDate(d: Date): string {
 /**
  * Creates a transactionally consistent SQLite snapshot via `VACUUM INTO`,
  * gzip-compresses it to a temporary file, streams the `.db.gz` directly from disk
- * (zero full-file RAM buffer) to S3 (`telemetry-YYYY-MM-DD.db.gz`), and copies it
- * server-side to `telemetry-latest.db.gz` via `CopyObjectCommand`.
+ * (zero full-file RAM buffer) to S3 (`telemetry-YYYY-MM-DD.db.gz`), and updates
+ * `telemetry-latest.db.gz` via server-side `CopyObjectCommand` (falling back to a
+ * second streamed `PutObjectCommand` if the IAM role is write-only `s3:PutObject`).
  */
 export async function backupTelemetryDbToS3(
   options: BackupTelemetryOptions,
@@ -141,12 +159,7 @@ export async function backupTelemetryDbToS3(
     options.adapter ?? createAwsS3BackupAdapter(options.region ?? config.awsS3Region);
   const timeoutMs = options.timeoutMs ?? DEFAULT_BACKUP_TIMEOUT_MS;
 
-  const tmpDir = await fs.promises.mkdtemp(
-    path.join(os.tmpdir(), 'dishmap-telemetry-backup-'),
-  );
-  const rawSnapshotPath = path.join(tmpDir, 'telemetry.db');
-  const gzSnapshotPath = path.join(tmpDir, 'telemetry.db.gz');
-
+  let tmpDir: string | null = null;
   const controller = new AbortController();
   const timer = setTimeout(
     () => controller.abort(new Error(`S3 backup timed out after ${timeoutMs}ms`)),
@@ -155,7 +168,13 @@ export async function backupTelemetryDbToS3(
 
   try {
     const { bucket, prefix } = parseS3BackupPrefix(s3Uri);
-    await options.createSnapshot(rawSnapshotPath);
+    tmpDir = await fs.promises.mkdtemp(
+      path.join(os.tmpdir(), 'dishmap-telemetry-backup-'),
+    );
+    const rawSnapshotPath = path.join(tmpDir, 'telemetry.db');
+    const gzSnapshotPath = path.join(tmpDir, 'telemetry.db.gz');
+
+    await options.createSnapshot(rawSnapshotPath, controller.signal);
 
     await pipeline(
       fs.createReadStream(rawSnapshotPath),
@@ -168,27 +187,45 @@ export async function backupTelemetryDbToS3(
     const datedKey = `${prefix}telemetry-${formatUtcDate(now)}.db.gz`;
     const latestKey = `${prefix}telemetry-latest.db.gz`;
 
-    const readStream = fs.createReadStream(gzSnapshotPath);
     await adapter.putObject({
       bucket,
       key: datedKey,
-      body: readStream,
+      body: fs.createReadStream(gzSnapshotPath),
       contentLength: gzStat.size,
       contentType: 'application/gzip',
       signal: controller.signal,
     });
 
-    await adapter.copyObject({
-      bucket,
-      sourceKey: datedKey,
-      destinationKey: latestKey,
-      contentType: 'application/gzip',
-      signal: controller.signal,
-    });
+    try {
+      await adapter.copyObject({
+        bucket,
+        sourceKey: datedKey,
+        destinationKey: latestKey,
+        contentType: 'application/gzip',
+        signal: controller.signal,
+      });
+    } catch (copyErr) {
+      if (!isAccessDeniedError(copyErr) || controller.signal.aborted) {
+        throw copyErr;
+      }
+      // Write-only IAM roles (s3:PutObject without s3:GetObject) cannot CopyObject;
+      // fall back cleanly to a second streamed PutObject for telemetry-latest.db.gz.
+      console.warn(
+        `[telemetry-backup] CopyObject denied for ${latestKey} (add s3:GetObject to avoid second upload) — falling back to streamed PutObject`,
+      );
+      await adapter.putObject({
+        bucket,
+        key: latestKey,
+        body: fs.createReadStream(gzSnapshotPath),
+        contentLength: gzStat.size,
+        contentType: 'application/gzip',
+        signal: controller.signal,
+      });
+    }
 
     const elapsedMs = Date.now() - startedAt;
     console.log(
-      `[telemetry-backup] Streamed ${(gzStat.size / 1024).toFixed(1)} KB snapshot to s3://${bucket}/${datedKey} + copied latest (${elapsedMs} ms)`,
+      `[telemetry-backup] Streamed ${(gzStat.size / 1024).toFixed(1)} KB snapshot to s3://${bucket}/${datedKey} + updated latest (${elapsedMs} ms)`,
     );
 
     return {
@@ -219,6 +256,8 @@ export async function backupTelemetryDbToS3(
     if (ownsAdapter) {
       adapter.destroy?.();
     }
-    await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    if (tmpDir) {
+      await fs.promises.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 }

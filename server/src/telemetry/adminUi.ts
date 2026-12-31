@@ -504,8 +504,8 @@ export function renderTelemetryAdminHtml(): string {
     ).join('') || '<tr><td colspan="6" class="muted">No snapshots yet.</td></tr>';
   }
 
-  async function refreshAll() {
-    showError('');
+  async function refreshAll(opts = {}) {
+    if (!opts.preserveBanner) showError('');
     const days = $('days-select').value;
     const includeMock = $('include-mock').checked ? 'true' : 'false';
     const [ov, costs, lat, funnel, health] = await Promise.all([
@@ -590,6 +590,7 @@ export function renderTelemetryAdminHtml(): string {
     btn.disabled = true;
     btn.textContent = 'Backing up...';
     showError('');
+    let backupErr = '';
     try {
       const res = await fetch('/api/admin/telemetry/backup', {
         method: 'POST',
@@ -597,11 +598,12 @@ export function renderTelemetryAdminHtml(): string {
       });
       const body = await res.json().catch(() => ({}));
       if (!res.ok || body.status === 'failed') {
-        showError('S3 backup failed: ' + (body.error || ('HTTP ' + res.status)));
+        backupErr = 'S3 backup failed: ' + (body.error || ('HTTP ' + res.status));
       }
-      await refreshAll();
+      await refreshAll({ preserveBanner: Boolean(backupErr) });
+      if (backupErr) showError(backupErr);
     } catch (err) {
-      showError('S3 backup failed: ' + (err.message || err));
+      showError(backupErr || ('S3 backup failed: ' + (err.message || err)));
     } finally {
       btn.disabled = false;
       btn.textContent = 'Run S3 Backup Now';

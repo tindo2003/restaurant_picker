@@ -117,13 +117,24 @@ function applyExpandCarryOver(ctx: TelemetryRequestContext): void {
   }
 }
 
-function resolveNonCollidingSearchId(incoming: string | null): string {
-  if (!incoming) return generateSearchId();
+const inFlightSearchIds = new Set<string>();
+
+function resolveNonCollidingSearchId(
+  incoming: string | null,
+  reserveForSearch = false,
+): string {
   const sqlite = getSqliteTelemetrySink();
-  if (sqlite && sqlite.hasSearchRun(incoming)) {
-    return generateSearchId();
+  let resolved = incoming || generateSearchId();
+  while (
+    inFlightSearchIds.has(resolved) ||
+    (sqlite ? sqlite.hasSearchRun(resolved) : false)
+  ) {
+    resolved = generateSearchId();
   }
-  return incoming;
+  if (reserveForSearch) {
+    inFlightSearchIds.add(resolved);
+  }
+  return resolved;
 }
 
 function parseDishesParam(raw: unknown): string[] {
@@ -259,19 +270,21 @@ searchRouter.get('/search', async (req, res) => {
 
   const normalizedRadius = Number.isNaN(radiusMiles) ? 5 : radiusMiles;
   const telemetryCtx = createTelemetryContext({
-    searchId: resolveNonCollidingSearchId(incomingSearchId),
+    searchId: resolveNonCollidingSearchId(incomingSearchId, true),
     sessionId,
   });
-  // Fold in any Bedrock/cache costs incurred during the preceding /api/expand step for this searchId
-  applyExpandCarryOver(telemetryCtx);
 
-  // Configure Server-Sent Events headers
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
+  try {
+    // Fold in any Bedrock/cache costs incurred during the preceding /api/expand step for this searchId
+    applyExpandCarryOver(telemetryCtx);
 
-  incrementActiveSseStreams();
+    // Configure Server-Sent Events headers
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    incrementActiveSseStreams();
   const abortController = new AbortController();
   let aborted = false;
   res.on('close', () => {
@@ -447,4 +460,7 @@ searchRouter.get('/search', async (req, res) => {
       });
     }
   });
+  } finally {
+    inFlightSearchIds.delete(telemetryCtx.searchId);
+  }
 });

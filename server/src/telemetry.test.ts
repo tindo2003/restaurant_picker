@@ -215,6 +215,35 @@ describe('Telemetry AsyncLocalStorage Context', () => {
     expect(roundCoarseCoord(-121.88631)).toBe(-121.89);
     expect(roundCoarseCoord(Number.NaN)).toBeNull();
   });
+
+  it('only increments groundingCalls for successful Gemini grounding requests with requestUnits > 0', async () => {
+    const ctx = createTelemetryContext({ searchId: 'req-gemini', sessionId: 's-g' });
+    await runWithTelemetryContext(ctx, async () => {
+      recordApiUsage({
+        provider: 'gemini',
+        operation: 'google_search_grounding',
+        modelOrSku: 'gemini-2.5-flash',
+        requestUnits: 0,
+        estCostUsd: 0,
+        latencyMs: 120,
+        status: 'error',
+        errorMessage: '503 unavailable',
+      });
+      recordApiUsage({
+        provider: 'gemini',
+        operation: 'google_search_grounding',
+        modelOrSku: 'gemini-2.5-flash',
+        requestUnits: 1,
+        estCostUsd: 0.035,
+        latencyMs: 250,
+        status: 'ok',
+      });
+    });
+
+    expect(ctx.geminiCalls).toBe(2);
+    expect(ctx.groundingCalls).toBe(1);
+    expect(ctx.estCostUsd).toBe(0.035);
+  });
 });
 
 describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
@@ -548,6 +577,181 @@ describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('falls back to a second PutObject when CopyObject returns AccessDenied (write-only IAM policy)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-tel-s3-fb-'));
+    const dbPath = path.join(tmpDir, 'telemetry.db');
+    const sink = new SqliteTelemetrySink({ dbPath, enableTimers: false });
+    const uploaded = new Map<string, Buffer>();
+    let putCalls = 0;
+
+    const writeOnlyAdapter: S3BackupAdapter = {
+      async putObject(params) {
+        putCalls += 1;
+        const chunks: Buffer[] = [];
+        for await (const chunk of params.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        uploaded.set(`${params.bucket}/${params.key}`, Buffer.concat(chunks));
+      },
+      async copyObject() {
+        const err = new Error('Access Denied') as Error & {
+          name: string;
+          $metadata?: { httpStatusCode: number };
+        };
+        err.name = 'AccessDenied';
+        err.$metadata = { httpStatusCode: 403 };
+        throw err;
+      },
+    };
+
+    try {
+      sink.recordSearchRun(makeSearchRun({ searchId: 'fb-run-1', queryRaw: 'phở gà' }));
+
+      const res = await backupTelemetryDbToS3({
+        s3Uri: 's3://your-bucket/telemetry/backups',
+        now: new Date('2026-12-30T09:00:00Z'),
+        createSnapshot: (targetPath, signal) =>
+          sink.createConsistentSnapshot(targetPath, signal),
+        adapter: writeOnlyAdapter,
+      });
+
+      expect(res.status).toBe('uploaded');
+      expect(putCalls).toBe(2);
+      const dated = uploaded.get('your-bucket/telemetry/backups/telemetry-2026-12-30.db.gz');
+      const latest = uploaded.get('your-bucket/telemetry/backups/telemetry-latest.db.gz');
+      expect(dated).toBeDefined();
+      expect(latest).toBeDefined();
+      expect(latest!.equals(dated!)).toBe(true);
+    } finally {
+      sink.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not leak out-of-window boundary-day daily_rollups into 24h overview or costs', () => {
+    let clockMs = Date.UTC(2026, 5, 14, 10, 0, 0); // 2026-06-14T10:00:00Z
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      enableTimers: false,
+      now: () => clockMs,
+      searchRetentionDays: 90,
+      eventRetentionDays: 30,
+    });
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'yesterday-morning',
+          createdAt: clockMs,
+          estCostUsd: 0.04,
+        }),
+      );
+      sink.pruneAndRollup(); // writes 2026-06-14 into daily_rollups
+
+      // Advance 37 hours to 2026-06-15T23:00:00Z -> 24h cutoff is 2026-06-14T23:00:00Z
+      // cutoffDay is still '2026-06-14', but 10:00Z is outside the 24h window.
+      clockMs = Date.UTC(2026, 5, 15, 23, 0, 0);
+
+      const ov1 = sink.getOverview(1);
+      expect(ov1.totalSearches).toBe(0);
+      expect(ov1.cost.totalCostUsd).toBe(0);
+      expect(ov1.dailySeries).toHaveLength(0);
+
+      const costs1 = sink.getCosts(1);
+      expect(costs1.dailySpend).toHaveLength(0);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('attributes cross-midnight clicks to search day, excludes mock clicks from rollups, and keeps days 31-90 CTR/MRR accurate', () => {
+    let clockMs = Date.UTC(2026, 0, 11, 0, 5, 0); // 2026-01-11T00:05:00Z
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      enableTimers: false,
+      now: () => clockMs,
+      searchRetentionDays: 90,
+      eventRetentionDays: 30,
+    });
+    try {
+      const day1SearchTs = Date.UTC(2026, 0, 10, 23, 59, 0);
+      const day2ClickTs = Date.UTC(2026, 0, 11, 0, 1, 0);
+
+      // Real search at 23:59Z on Jan 10 + cross-midnight rank #1 click at 00:01Z on Jan 11
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'cross-midnight-real',
+          createdAt: day1SearchTs,
+        }),
+      );
+      sink.recordClientEvent({
+        createdAt: day2ClickTs,
+        sessionId: 'sess-cm',
+        searchId: 'cross-midnight-real',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 1 },
+      });
+
+      // Mock search on Jan 10 + outbound click (must be excluded from rollups and live default overview)
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'day1-mock',
+          createdAt: day1SearchTs,
+          mockMode: true,
+          searchSource: 'mock',
+        }),
+      );
+      sink.recordClientEvent({
+        createdAt: day1SearchTs + 1000,
+        sessionId: 'sess-mock',
+        searchId: 'day1-mock',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 1 },
+      });
+
+      // Live view attributes cross-midnight click to Jan 10 and ignores mock click
+      const liveOv = sink.getOverview(7);
+      expect(liveOv.totalSearches).toBe(1);
+      expect(liveOv.quality.outboundClicks).toBe(1);
+      expect(liveOv.dailySeries).toEqual([
+        expect.objectContaining({ day: '2026-01-10', searches: 1, outboundClicks: 1 }),
+      ]);
+
+      // Materialize Day 1 rollup while client_events are still live
+      sink.pruneAndRollup();
+
+      // Advance +45 days (past 30d eventRetentionDays, inside 90d searchRetentionDays)
+      clockMs = Date.UTC(2026, 1, 25, 12, 0, 0);
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'day46-real',
+          createdAt: clockMs - 5_000,
+        }),
+      );
+      sink.recordClientEvent({
+        createdAt: clockMs - 1_000,
+        sessionId: 'sess-day46',
+        searchId: 'day46-real',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 1 },
+      });
+      sink.pruneAndRollup(); // deletes Day 1 client_events, keeps Day 1 search_runs & daily_rollups
+
+      const ov90 = sink.getOverview(90);
+      expect(ov90.totalSearches).toBe(2);
+      // Both clicks counted (1 backfilled from Jan 10 rollup + 1 live Feb 25); mock click excluded
+      expect(ov90.quality.outboundClicks).toBe(2);
+      // Click-rank rates computed over click-eligible searches (1), not collapsed to 0.5
+      expect(ov90.quality.outboundCtr).toBe(1);
+      expect(ov90.quality.clickAt1Rate).toBe(1);
+      expect(ov90.quality.mrr).toBe(1);
+      expect(
+        ov90.dailySeries.find((d) => d.day === '2026-01-10')?.outboundClicks,
+      ).toBe(1);
+    } finally {
+      sink.close();
+    }
+  });
 });
 
 describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () => {
@@ -834,6 +1038,50 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
       expect(detail.spans.some((s) => s.stage === 'live.expand')).toBe(true);
       expect(detail.clientEvents.length).toBe(1);
       expect(detail.clientEvents[0].event_type).toBe('outbound_click');
+    } finally {
+      config.useMockData = prevMock;
+    }
+  });
+
+  it('prevents concurrent /api/search requests with the same searchId from colliding via inFlightSearchIds', async () => {
+    const prevMock = config.useMockData;
+    config.useMockData = true;
+    try {
+      const base = await startTestApp('test-admin-token');
+      const sharedId = 'dup-race-search-id';
+
+      const [resA, resB] = await Promise.all([
+        fetch(
+          `${base}/api/search?q=${encodeURIComponent('bún bò huế')}&lat=37.3382&lng=-121.8863&radius=5&searchId=${sharedId}&sessionId=s-race-1`,
+        ),
+        fetch(
+          `${base}/api/search?q=${encodeURIComponent('cơm tấm')}&lat=37.3382&lng=-121.8863&radius=5&searchId=${sharedId}&sessionId=s-race-2`,
+        ),
+      ]);
+
+      expect(resA.status).toBe(200);
+      expect(resB.status).toBe(200);
+
+      const parseDoneId = async (res: Response) => {
+        const text = await res.text();
+        const done = text
+          .split('\n\n')
+          .map((c) => c.replace(/^data:\s*/, '').trim())
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as { type: string; searchId?: string })
+          .find((e) => e.type === 'done');
+        return done?.searchId ?? null;
+      };
+
+      const [idA, idB] = await Promise.all([parseDoneId(resA), parseDoneId(resB)]);
+      expect(idA).toBeTruthy();
+      expect(idB).toBeTruthy();
+      expect(idA).not.toBe(idB);
+      expect([idA, idB]).toContain(sharedId);
+
+      // Both search runs must persist in SQLite without either being dropped
+      expect(sink!.getSearchDetail(idA!)).not.toBeNull();
+      expect(sink!.getSearchDetail(idB!)).not.toBeNull();
     } finally {
       config.useMockData = prevMock;
     }

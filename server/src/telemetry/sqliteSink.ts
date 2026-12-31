@@ -753,9 +753,13 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
         const clickDayAggStmt = this.db.prepare(
           `SELECT
-            SUM(CASE WHEN event_type = 'outbound_click' THEN 1 ELSE 0 END) AS outbound_clicks,
-            SUM(CASE WHEN event_type = 'refresh_live_click' THEN 1 ELSE 0 END) AS refresh_clicks
-          FROM client_events WHERE created_at >= ? AND created_at < ?`,
+            SUM(CASE WHEN c.event_type = 'outbound_click' THEN 1 ELSE 0 END) AS outbound_clicks,
+            SUM(CASE WHEN c.event_type = 'refresh_live_click' THEN 1 ELSE 0 END) AS refresh_clicks
+          FROM client_events c
+          INNER JOIN search_runs s ON s.search_id = c.search_id
+          WHERE s.day_utc = ?
+            AND s.mock_mode = 0
+            AND c.event_type IN ('outbound_click', 'refresh_live_click')`,
         );
 
         for (const { day_utc } of days) {
@@ -776,9 +780,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           let refreshClicks = 0;
 
           if (hasLiveClientEvents) {
-            const dayStart = Date.parse(`${day_utc}T00:00:00.000Z`);
-            const dayEnd = dayStart + DAY_MS;
-            const clickAgg = clickDayAggStmt.get(dayStart, dayEnd) as {
+            const clickAgg = clickDayAggStmt.get(day_utc) as {
               outbound_clicks: number | null;
               refresh_clicks: number | null;
             };
@@ -853,12 +855,20 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
   /**
    * Flushes pending writes and creates a standalone compacted SQLite snapshot at `targetPath`.
-   * For file-backed DBs, runs `VACUUM INTO` on a short-lived worker thread so active SSE streams
-   * on the main event loop are never stalled while snapshotting.
+   * For file-backed DBs, runs `VACUUM INTO` on a short-lived worker thread (with `busy_timeout`
+   * and `AbortSignal` termination) so active SSE streams are never stalled.
    */
-  async createConsistentSnapshot(targetPath: string): Promise<void> {
+  async createConsistentSnapshot(
+    targetPath: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
     if (this.closed) {
       throw new Error('Telemetry database is closed');
+    }
+    if (signal?.aborted) {
+      throw signal.reason instanceof Error
+        ? signal.reason
+        : new Error('Telemetry snapshot aborted');
     }
     this.flush();
 
@@ -870,11 +880,13 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
     const dbPath = this.dbPath;
     await new Promise<void>((resolve, reject) => {
+      let settled = false;
       const workerCode = `
         const { workerData } = require('node:worker_threads');
         const { DatabaseSync } = require('node:sqlite');
         const db = new DatabaseSync(workerData.dbPath, { readOnly: true });
         try {
+          db.exec('PRAGMA busy_timeout = 5000;');
           const escaped = workerData.targetPath.replace(/'/g, "''");
           db.exec("VACUUM INTO '" + escaped + "'");
         } finally {
@@ -885,10 +897,38 @@ export class SqliteTelemetrySink implements TelemetrySink {
         eval: true,
         workerData: { dbPath, targetPath },
       });
-      worker.once('error', reject);
+
+      const cleanup = () => {
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const finish = (err?: Error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        if (err) reject(err);
+        else resolve();
+      };
+      const onAbort = () => {
+        void worker.terminate();
+        finish(
+          signal?.reason instanceof Error
+            ? signal.reason
+            : new Error('Telemetry snapshot timed out or aborted'),
+        );
+      };
+
+      if (signal) {
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      worker.once('error', (err) => finish(err));
       worker.once('exit', (code) => {
-        if (code === 0) resolve();
-        else reject(new Error(`Snapshot worker exited with code ${code}`));
+        if (code === 0) finish();
+        else finish(new Error(`Snapshot worker exited with code ${code}`));
       });
     });
   }
@@ -903,6 +943,10 @@ export class SqliteTelemetrySink implements TelemetrySink {
     const nowMs = this.now();
     const cutoff = nowMs - clampedDays * DAY_MS;
     const cutoffDay = dayKeyUtc(cutoff);
+    const liveSearchCutoffMs = utcDayBoundaryCutoffMs(nowMs, this.searchRetentionDays);
+    const liveSearchCutoffDay = dayKeyUtc(liveSearchCutoffMs);
+    const liveEventCutoffMs = utcDayBoundaryCutoffMs(nowMs, this.eventRetentionDays);
+    const liveEventCutoffDay = dayKeyUtc(liveEventCutoffMs);
     const mockFilter = includeMock ? '' : 'AND mock_mode = 0';
 
     // Aggregate scalar metrics directly in SQL rather than materializing full rows in JS
@@ -922,8 +966,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           SUM(CASE WHEN widened = 1 THEN 1 ELSE 0 END) AS widened_cnt,
           COALESCE(SUM(est_cost_usd), 0) AS cost_sum,
           COALESCE(SUM(cache_hits), 0) AS cache_hits,
-          COALESCE(SUM(cache_misses), 0) AS cache_misses,
-          MIN(day_utc) AS min_live_day
+          COALESCE(SUM(cache_misses), 0) AS cache_misses
         FROM search_runs
         WHERE created_at >= ? ${mockFilter}`,
       )
@@ -935,14 +978,17 @@ export class SqliteTelemetrySink implements TelemetrySink {
       )
       .get(cutoff) as { cnt: number };
 
-    let totalSearches = Number(agg.total_searches ?? 0);
-    let zeroResults = Number(agg.zero_res ?? 0);
-    let backfillCount = Number(agg.backfill_cnt ?? 0);
-    const localIndexCount = Number(agg.local_cnt ?? 0);
+    const liveSearchTotal = Number(agg.total_searches ?? 0);
+    const liveLocalIndexCount = Number(agg.local_cnt ?? 0);
     const livePipelineCount = Number(agg.live_cnt ?? 0);
+    const liveBackfillCount = Number(agg.backfill_cnt ?? 0);
     const mockCount = includeMock
       ? Number(agg.mock_cnt ?? 0)
       : Number(mockCountRow.cnt ?? 0);
+
+    let totalSearches = liveSearchTotal;
+    let zeroResults = Number(agg.zero_res ?? 0);
+    let totalBackfillCount = liveBackfillCount;
     let stageBFailClosed = Number(agg.sb_fail ?? 0);
     const stageBOmittedRuns = Number(agg.sb_omit ?? 0);
     let abortedCount = Number(agg.aborted_cnt ?? 0);
@@ -951,6 +997,17 @@ export class SqliteTelemetrySink implements TelemetrySink {
     let totalCostUsd = Number(agg.cost_sum ?? 0);
     const totalCacheHits = Number(agg.cache_hits ?? 0);
     const totalCacheMisses = Number(agg.cache_misses ?? 0);
+
+    // Denominator for click-rank metrics (CTR, Click@1/3, MRR, refreshLiveRate): only searches
+    // within client_events retention so days 31-90 (whose raw client_events were pruned) don't collapse rates.
+    const clickWindowStartMs = Math.max(cutoff, liveEventCutoffMs);
+    const clickEligibleSearches = (
+      this.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM search_runs WHERE created_at >= ? ${mockFilter}`,
+        )
+        .get(clickWindowStartMs) as { cnt: number }
+    ).cnt;
 
     // Percentiles via lightweight single-column ordered scans
     const totalMsArr = (
@@ -1029,18 +1086,18 @@ export class SqliteTelemetrySink implements TelemetrySink {
       });
     }
 
-    // Outbound clicks & refresh_live clicks joined directly against in-window search_runs
-    // (guarantees refreshLiveRate <= 100% and outboundCtr <= 100%)
+    // Outbound clicks & refresh_live clicks joined directly against in-event-retention search_runs,
+    // bucketed by `s.day_utc` so cross-midnight clicks (00:01Z for a 23:59Z search) never drop.
     const clickRows = this.db
       .prepare(
-        `SELECT c.created_at, c.search_id, c.event_type, c.payload_json
+        `SELECT s.day_utc AS search_day_utc, c.search_id, c.event_type, c.payload_json
          FROM client_events c
          INNER JOIN search_runs s ON s.search_id = c.search_id
          WHERE s.created_at >= ? ${mockFilter}
            AND c.event_type IN ('outbound_click', 'refresh_live_click')`,
       )
-      .all(cutoff) as Array<{
-      created_at: number;
+      .all(clickWindowStartMs) as Array<{
+      search_day_utc: string;
       search_id: string;
       event_type: string;
       payload_json: string;
@@ -1053,7 +1110,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
     for (const ev of clickRows) {
       if (ev.event_type === 'outbound_click') {
         totalOutboundClicks += 1;
-        const dEntry = dailyMap.get(dayKeyUtc(ev.created_at));
+        const dEntry = dailyMap.get(ev.search_day_utc);
         if (dEntry) dEntry.outboundClicks += 1;
         const payload = safeJsonParse<Record<string, unknown>>(ev.payload_json, {});
         const rank = Number(payload.rank ?? 0);
@@ -1070,50 +1127,78 @@ export class SqliteTelemetrySink implements TelemetrySink {
       }
     }
 
-    // Merge historical `daily_rollups` for any days within the requested window that have already
-    // aged out of `search_runs` (e.g. 90d–365d views) so long-term rollups are surfaced in Overview.
-    const liveDaysSet = new Set(dailyMap.keys());
-    const rollupRows = this.db
-      .prepare(
-        `SELECT day_utc, total_searches, zero_result_searches, backfill_searches,
-                stage_b_fail_closed, aborted_searches, error_searches,
-                total_cost_usd, outbound_clicks, refresh_live_clicks
-         FROM daily_rollups
-         WHERE day_utc >= ?
-         ORDER BY day_utc ASC`,
-      )
-      .all(cutoffDay) as Array<{
-      day_utc: string;
-      total_searches: number;
-      zero_result_searches: number;
-      backfill_searches: number;
-      stage_b_fail_closed: number;
-      aborted_searches: number;
-      error_searches: number;
-      total_cost_usd: number;
-      outbound_clicks: number;
-      refresh_live_clicks: number;
-    }>;
-
     let rollupRefreshClicks = 0;
-    for (const rr of rollupRows) {
-      if (liveDaysSet.has(rr.day_utc)) continue;
-      totalSearches += rr.total_searches;
-      zeroResults += rr.zero_result_searches;
-      backfillCount += rr.backfill_searches;
-      stageBFailClosed += rr.stage_b_fail_closed;
-      abortedCount += rr.aborted_searches;
-      errorCount += rr.error_searches;
-      totalCostUsd += rr.total_cost_usd;
-      totalOutboundClicks += rr.outbound_clicks;
-      rollupRefreshClicks += rr.refresh_live_clicks;
-      dailyMap.set(rr.day_utc, {
-        day: rr.day_utc,
-        searches: rr.total_searches,
-        zeroResults: rr.zero_result_searches,
-        costUsd: rr.total_cost_usd,
-        outboundClicks: rr.outbound_clicks,
-      });
+
+    // 1) For days 31..90 (still in `search_runs`, but `client_events` already pruned at 30d),
+    // backfill click counts from `daily_rollups` without double-counting searches or leaking short windows.
+    if (cutoffDay < liveEventCutoffDay) {
+      const clickBackfillStartDay =
+        cutoffDay > liveSearchCutoffDay ? cutoffDay : liveSearchCutoffDay;
+      const midRollups = this.db
+        .prepare(
+          `SELECT day_utc, outbound_clicks, refresh_live_clicks
+           FROM daily_rollups
+           WHERE day_utc >= ? AND day_utc < ?`,
+        )
+        .all(clickBackfillStartDay, liveEventCutoffDay) as Array<{
+        day_utc: string;
+        outbound_clicks: number;
+        refresh_live_clicks: number;
+      }>;
+
+      for (const mr of midRollups) {
+        const dEntry = dailyMap.get(mr.day_utc);
+        if (dEntry) {
+          dEntry.outboundClicks += mr.outbound_clicks;
+          totalOutboundClicks += mr.outbound_clicks;
+          rollupRefreshClicks += mr.refresh_live_clicks;
+        }
+      }
+    }
+
+    // 2) Only merge full historical `daily_rollups` strictly older than `liveSearchCutoffDay`
+    // (never leaks out-of-window boundary days on 24h/7d/30d views where `search_runs` is authoritative).
+    if (cutoffDay < liveSearchCutoffDay) {
+      const agedRollups = this.db
+        .prepare(
+          `SELECT day_utc, total_searches, zero_result_searches, backfill_searches,
+                  stage_b_fail_closed, aborted_searches, error_searches,
+                  total_cost_usd, outbound_clicks, refresh_live_clicks
+           FROM daily_rollups
+           WHERE day_utc >= ? AND day_utc < ?
+           ORDER BY day_utc ASC`,
+        )
+        .all(cutoffDay, liveSearchCutoffDay) as Array<{
+        day_utc: string;
+        total_searches: number;
+        zero_result_searches: number;
+        backfill_searches: number;
+        stage_b_fail_closed: number;
+        aborted_searches: number;
+        error_searches: number;
+        total_cost_usd: number;
+        outbound_clicks: number;
+        refresh_live_clicks: number;
+      }>;
+
+      for (const rr of agedRollups) {
+        totalSearches += rr.total_searches;
+        zeroResults += rr.zero_result_searches;
+        totalBackfillCount += rr.backfill_searches;
+        stageBFailClosed += rr.stage_b_fail_closed;
+        abortedCount += rr.aborted_searches;
+        errorCount += rr.error_searches;
+        totalCostUsd += rr.total_cost_usd;
+        totalOutboundClicks += rr.outbound_clicks;
+        rollupRefreshClicks += rr.refresh_live_clicks;
+        dailyMap.set(rr.day_utc, {
+          day: rr.day_utc,
+          searches: rr.total_searches,
+          zeroResults: rr.zero_result_searches,
+          costUsd: rr.total_cost_usd,
+          outboundClicks: rr.outbound_clicks,
+        });
+      }
     }
 
     let clickAt1 = 0;
@@ -1125,7 +1210,6 @@ export class SqliteTelemetrySink implements TelemetrySink {
       if (rank >= 1 && rank < 999) mrrSum += 1 / rank;
     }
 
-    const liveSearchTotal = Number(agg.total_searches ?? 0);
     const rate = (n: number, denom: number) =>
       denom > 0 ? Math.round((n / denom) * 10000) / 10000 : 0;
 
@@ -1134,28 +1218,29 @@ export class SqliteTelemetrySink implements TelemetrySink {
       includeMock,
       totalSearches,
       mockSearchesExcluded: includeMock ? 0 : mockCount,
+      // Live sourceBreakdown reflects surviving search_runs consistently across all four categories
       sourceBreakdown: {
-        local_index: localIndexCount,
+        local_index: liveLocalIndexCount,
         live_pipeline: livePipelineCount,
-        hybrid_backfill: backfillCount,
+        hybrid_backfill: liveBackfillCount,
         mock: mockCount,
       },
       quality: {
         zeroResultCount: zeroResults,
         zeroResultRate: rate(zeroResults, totalSearches),
-        backfillCount,
-        backfillRate: rate(backfillCount, totalSearches),
+        backfillCount: totalBackfillCount,
+        backfillRate: rate(totalBackfillCount, totalSearches),
         stageBFailClosedCount: stageBFailClosed,
         stageBOmittedRuns,
         widenedRate: rate(widenedCount, liveSearchTotal),
         outboundClicks: totalOutboundClicks,
         searchesWithOutboundClick: bestRankBySearch.size,
-        outboundCtr: rate(bestRankBySearch.size, liveSearchTotal),
-        clickAt1Rate: rate(clickAt1, liveSearchTotal),
-        clickAt3Rate: rate(clickAt3, liveSearchTotal),
-        mrr: rate(mrrSum, liveSearchTotal),
+        outboundCtr: rate(bestRankBySearch.size, clickEligibleSearches),
+        clickAt1Rate: rate(clickAt1, clickEligibleSearches),
+        clickAt3Rate: rate(clickAt3, clickEligibleSearches),
+        mrr: rate(mrrSum, clickEligibleSearches),
         refreshLiveCount: refreshLiveSearches.size + rollupRefreshClicks,
-        refreshLiveRate: rate(refreshLiveSearches.size, liveSearchTotal),
+        refreshLiveRate: rate(refreshLiveSearches.size, clickEligibleSearches),
       },
       latency: {
         totalP50Ms: percentile(totalMsArr, 0.5),
@@ -1187,8 +1272,12 @@ export class SqliteTelemetrySink implements TelemetrySink {
   getCosts(days = 7) {
     this.flush();
     const clampedDays = Math.max(1, Math.min(365, Math.round(days)));
-    const cutoff = this.now() - clampedDays * DAY_MS;
+    const nowMs = this.now();
+    const cutoff = nowMs - clampedDays * DAY_MS;
     const cutoffDay = dayKeyUtc(cutoff);
+    const liveSearchCutoffDay = dayKeyUtc(
+      utcDayBoundaryCutoffMs(nowMs, this.searchRetentionDays),
+    );
 
     const byModel = this.db
       .prepare(
@@ -1238,29 +1327,30 @@ export class SqliteTelemetrySink implements TelemetrySink {
       )
       .all(cutoff) as Array<Record<string, unknown>>;
 
-    const liveDaySet = new Set(liveDailySpend.map((d) => String(d.day)));
-    const historicalRollups = this.db
-      .prepare(
-        `SELECT day_utc AS day, total_searches AS searches, ROUND(total_cost_usd, 6) AS total_cost_usd
-         FROM daily_rollups
-         WHERE day_utc >= ?
-         ORDER BY day_utc ASC`,
-      )
-      .all(cutoffDay) as Array<Record<string, unknown>>;
+    // Only pull historical rollups strictly older than live search_runs retention
+    const historicalRollups =
+      cutoffDay < liveSearchCutoffDay
+        ? (this.db
+            .prepare(
+              `SELECT day_utc AS day, total_searches AS searches, ROUND(total_cost_usd, 6) AS total_cost_usd
+               FROM daily_rollups
+               WHERE day_utc >= ? AND day_utc < ?
+               ORDER BY day_utc ASC`,
+            )
+            .all(cutoffDay, liveSearchCutoffDay) as Array<Record<string, unknown>>)
+        : [];
 
     const dailySpend = [
-      ...historicalRollups
-        .filter((r) => !liveDaySet.has(String(r.day)))
-        .map((r) => ({
-          day: r.day,
-          searches: r.searches,
-          total_cost_usd: r.total_cost_usd,
-          bedrock_calls: 0,
-          places_calls: 0,
-          cache_hits: 0,
-          cache_misses: 0,
-          from_rollup: true,
-        })),
+      ...historicalRollups.map((r) => ({
+        day: r.day,
+        searches: r.searches,
+        total_cost_usd: r.total_cost_usd,
+        bedrock_calls: 0,
+        places_calls: 0,
+        cache_hits: 0,
+        cache_misses: 0,
+        from_rollup: true,
+      })),
       ...liveDailySpend,
     ].sort((a, b) => String(a.day).localeCompare(String(b.day)));
 

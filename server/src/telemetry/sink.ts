@@ -114,7 +114,8 @@ export async function triggerTelemetryS3Backup(): Promise<TelemetryBackupResult>
 
   const sinkRef = sqliteSink;
   backupInFlight = backupTelemetryDbToS3({
-    createSnapshot: (targetPath) => sinkRef.createConsistentSnapshot(targetPath),
+    createSnapshot: (targetPath, signal) =>
+      sinkRef.createConsistentSnapshot(targetPath, signal),
   })
     .then((result) => {
       lastBackupResult = result;

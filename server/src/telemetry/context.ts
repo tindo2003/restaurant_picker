@@ -274,7 +274,11 @@ export function recordApiUsage(params: RecordApiUsageParams): void {
     }
   } else if (params.provider === 'gemini') {
     ctx.geminiCalls += 1;
-    if (params.operation.includes('grounding')) {
+    if (
+      params.operation.includes('grounding') &&
+      requestUnits > 0 &&
+      params.status === 'ok'
+    ) {
       ctx.groundingCalls += 1;
     }
   }
