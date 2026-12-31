@@ -64,6 +64,56 @@ function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean 
   );
 }
 
+const LONG_PRICE_CHAR_THRESHOLD = 16;
+
+function splitPriceTiers(price: string): string[] | null {
+  if (!price.includes('/')) return null;
+  const tiers = price
+    .split(/\s*\/\s*/)
+    .map((tier) => tier.trim())
+    .filter(Boolean);
+  return tiers.length >= 2 ? tiers : null;
+}
+
+function isLongPrice(price: string | null | undefined): boolean {
+  if (!price) return false;
+  const trimmed = price.trim();
+  if (!trimmed) return false;
+  if (trimmed.length > LONG_PRICE_CHAR_THRESHOLD) return true;
+  const tiers = splitPriceTiers(trimmed);
+  return tiers !== null && tiers.length >= 3;
+}
+
+function DishPrice({
+  price,
+  stacked,
+  className,
+}: {
+  price: string;
+  stacked: boolean;
+  className: string;
+}) {
+  const trimmed = price.trim();
+  const tiers = stacked ? splitPriceTiers(trimmed) : null;
+  if (tiers) {
+    return (
+      <span className={`${className} price-tiers`}>
+        {tiers.map((tier, idx) => (
+          <span key={`${tier}-${idx}`} className="price-tier">
+            <span>{tier}</span>
+            {idx < tiers.length - 1 && (
+              <span className="price-tier-sep" aria-hidden="true">
+                /
+              </span>
+            )}
+          </span>
+        ))}
+      </span>
+    );
+  }
+  return <span className={className}>{trimmed}</span>;
+}
+
 export function RestaurantCard({
   restaurant,
   rank,
@@ -115,7 +165,8 @@ export function RestaurantCard({
       ? restaurant.cuisineLabel
       : primaryDish?.name || evidence.matchedItemName || restaurant.cuisineLabel;
 
-  const bandPrice = primaryDish?.price ?? evidence.price;
+  const bandPrice = (primaryDish?.price ?? evidence.price)?.trim() || null;
+  const stackBandPrice = isLongPrice(bandPrice);
 
   const displayAddress = formatDisplayAddress(restaurant.address);
 
@@ -160,9 +211,17 @@ export function RestaurantCard({
       className={`clipping ${selected ? 'selected' : ''}`}
       onClick={() => onSelect(restaurant.placeId)}
     >
-      <div className={`dish-band ${evidence.tier}`}>
+      <div
+        className={`dish-band ${evidence.tier}${stackBandPrice ? ' dish-band--stacked' : ''}`}
+      >
         <h3 className="dish-band-title">{bandTitle}</h3>
-        {bandPrice && <span className="dish-band-price">{bandPrice}</span>}
+        {bandPrice && (
+          <DishPrice
+            price={bandPrice}
+            stacked={stackBandPrice}
+            className="dish-band-price"
+          />
+        )}
       </div>
 
       <div className="clipping-body">
@@ -228,14 +287,25 @@ export function RestaurantCard({
 
             {showExtraDishes && (
               <ul className="matched-dishes-list" aria-label="More matching dishes">
-                {extraDishes.map((dish) => (
-                  <li key={dish.dishId} className="matched-dish-item">
-                    <span className="matched-dish-name">{dish.name}</span>
-                    {dish.price && (
-                      <span className="matched-dish-price">{dish.price}</span>
-                    )}
-                  </li>
-                ))}
+                {extraDishes.map((dish) => {
+                  const extraPrice = dish.price?.trim() || null;
+                  const stackExtraPrice = isLongPrice(extraPrice);
+                  return (
+                    <li
+                      key={dish.dishId}
+                      className={`matched-dish-item${stackExtraPrice ? ' matched-dish-item--stacked' : ''}`}
+                    >
+                      <span className="matched-dish-name">{dish.name}</span>
+                      {extraPrice && (
+                        <DishPrice
+                          price={extraPrice}
+                          stacked={stackExtraPrice}
+                          className="matched-dish-price"
+                        />
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
