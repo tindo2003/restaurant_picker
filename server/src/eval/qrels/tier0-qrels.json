@@ -1,6 +1,1175 @@
 {
   "schemaVersion": 1,
   "rubricVersion": "v1",
-  "updatedAt": "2026-12-30T00:00:00.000Z",
-  "entries": {}
+  "updatedAt": "2026-12-31T04:19:22.723Z",
+  "entries": {
+    "banh beo::1d6ab7dfc968aa05aef4e815895e6a3a9fdb53342cf808c39c5f7a2160612afb": {
+      "grade": 3,
+      "reason": "Exact requested dish match, description confirms traditional preparation.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Banh Beo",
+      "judgedAt": "2026-12-31T04:18:02.529Z"
+    },
+    "banh beo::cfb7b085a1f09dc465ffc7ec60962a5cc71879904e2e8b896b9d87a6e3c45b69": {
+      "grade": 3,
+      "reason": "Exact requested dish match, canonical name confirms.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bánh Bèo (TO GO)",
+      "judgedAt": "2026-12-31T04:18:02.529Z"
+    },
+    "banh beo::d2aab6b6f355bf55ad0c670e19ee30c5779352e71f5e24d7966444e1ec54f2e5": {
+      "grade": 2,
+      "reason": "Acceptable close variant (dry preparation) of exact dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bánh Bèo Khô (5 pcs)",
+      "judgedAt": "2026-12-31T04:18:02.529Z"
+    },
+    "banh canh cua::82cf04f4563595f6a9f0fc60a6a44d7efabc0e712623fa3121c69d99449b40fa": {
+      "grade": 3,
+      "reason": "Exact requested dish match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bánh Canh Cua",
+      "judgedAt": "2026-12-31T04:17:54.386Z"
+    },
+    "banh canh cua::8ed0a206afc5f26ff3e516e1dae50b5923ce1039839ab31a5d8856d0b26abeb8": {
+      "grade": 1,
+      "reason": "Related culinary cousin with vegetarian variation",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crab Vermicelli Soup: Bánh Canh Cua Chay",
+      "judgedAt": "2026-12-31T04:17:54.386Z"
+    },
+    "banh canh cua::db43f1b8368222217781ca09ba5a0125b236dd37c4556a41d580570ce107a64f": {
+      "grade": 2,
+      "reason": "Acceptable close variant with combination ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bánh Canh (Tôm, Cua, Heo)",
+      "judgedAt": "2026-12-31T04:17:54.386Z"
+    },
+    "banh canh cua::dc1aa3c3615b9e7ef7aa516c22d556ca378d93510700ffdc9e2f89d546099e9f": {
+      "grade": 3,
+      "reason": "Exact dish match with canonical description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#38. Bánh Canh Cua",
+      "judgedAt": "2026-12-31T04:17:54.386Z"
+    },
+    "banh mi::0288a82a6c8b9fca61be0e3f884dda4e4f79b7283a2742c3f95173da4386d378": {
+      "grade": 3,
+      "reason": "Exact canonical match with dipping broth variation",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Banh Mi",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::116e9bed7560747891a5bc0dfb9077e10e9aa110c42f78ddbe5c76170089a21d": {
+      "grade": 3,
+      "reason": "Exact canonical match with specific Dac Biet description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Banh Mi Sandwich",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::15771a31ebdbf2078ccd5e87b1036b47286bc0c57f01f3540cf0651748045174": {
+      "grade": 3,
+      "reason": "Exact canonical match for vegetarian tofu banh mi",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Vegetarian Tofu",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::27b5ad3c5aacc7c5c5de646d8aa70ede42236a68449ebdee6725ba297eef7445": {
+      "grade": 3,
+      "reason": "Exact canonical match with protein choice option",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Banh Mi",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::3548a4cc809b98ffc8d9f61bf2524c3a734db47f542c26c3cf893346fd99f487": {
+      "grade": 3,
+      "reason": "Exact canonical match for Saigon style banh mi",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Saigon Classic n Skinny Banh Mi",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::569208f7cd9bef9bc1424ee02f7da880deae2f5f07212cf8ba41e23f59c35eee": {
+      "grade": 3,
+      "reason": "Exact canonical match for vegan version",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Vegan \"Banh Mi\"",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::576b993853c9d71c700236b98ba59bdfbcef54c0bf17ed9b1cce085299f967dd": {
+      "grade": 3,
+      "reason": "Exact match with vegan variant, canonical name matches",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#10 Banh Mi Vegan",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::69d7007e05b4e853f04de5e70168d34a1c1e275aa1b02e68e93f6422278e0d5e": {
+      "grade": 3,
+      "reason": "Exact canonical match for open face variation",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "OPEN FACE BANH MI",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::86a559d18a2653c7ebf74ca060d1bf29ca158ca351cc8f17c340ba847e9291a5": {
+      "grade": 3,
+      "reason": "Exact canonical match, straightforward banh mi",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "BANH MI",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "banh mi::a01e43aadd8cef944e3374abe0771fcbf4d98b10da74d86aa3c76da806471492": {
+      "grade": 3,
+      "reason": "Exact canonical match with detailed traditional description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Banh Mi Sandwich",
+      "judgedAt": "2026-12-31T04:19:14.713Z"
+    },
+    "bun bo hue open late::0a808048d518b9b47a8217c05003dd939a95d64c9e622b0fd4e0260568ef92ee": {
+      "grade": 3,
+      "reason": "Exact dish with alternate naming",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò (TO GO)",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::12112021bebb07f439706b0900bde4270f2082243c3c48c3a38e1aa8429f9cc3": {
+      "grade": 3,
+      "reason": "Exact dish name match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Huế - $10.00",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::3f3bf4b86177e239c57ff83f0adf09aacce611bb8e4779f235a154dfb50bec01": {
+      "grade": 3,
+      "reason": "Exact dish name match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bun Bo Hue",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::4ae644aafd7f73a8bd950c70771fbca5c6b788aa3531b9c2cd26311921a66935": {
+      "grade": 3,
+      "reason": "Exact dish with special designation",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Hưẹ Đặc Biệt - Spicy Beef Noodle Soup",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::5059510b8b2115973e2dcb4036c3bf804c4a13e4a47039c363f6d8bdeb86e858": {
+      "grade": 3,
+      "reason": "Exact dish with menu number",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#40. Bún Bò Huế / Hue-Style Beef Noodle Soup",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::6a2246c40e49426ccad870297e24a2343cacf687e279484d8ea3d8cea291902c": {
+      "grade": 3,
+      "reason": "Exact dish with minor spelling variation",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Huề",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::6cd95bf74bad99c6afb2304005fe224521dacaedb91e3c3ef91b727ac4f5d569": {
+      "grade": 0,
+      "reason": "Wrong dish - shrimp noodle soup",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#32 Hũ Tiêu Tôm | Hue-style Spicy Beef Noodle Soup | 18",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::7682a979710a9e54e6b4f3ecbb63b08e63c99602fb9db85b1d8d40528a558ccd": {
+      "grade": 3,
+      "reason": "Exact dish with specific style",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Huế Sông Hương",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue open late::b9853d5c6fa9fea46b6f9f5c14c308dabf9a939e6a07e95988f535332454f22c": {
+      "grade": 3,
+      "reason": "Exact dish description match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Spicy beef noodle soup HUE style",
+      "judgedAt": "2026-12-31T04:18:49.953Z"
+    },
+    "bun bo hue::0a808048d518b9b47a8217c05003dd939a95d64c9e622b0fd4e0260568ef92ee": {
+      "grade": 2,
+      "reason": "Close variant with correct core dish but missing 'Huế' specificity",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò (TO GO)",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::12112021bebb07f439706b0900bde4270f2082243c3c48c3a38e1aa8429f9cc3": {
+      "grade": 3,
+      "reason": "Exact match with correct name and Hue reference",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Huế - $10.00",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::270e7d938d2600ccbf3e3952b37e78441ba37aa079777504b377e2812d3d4714": {
+      "grade": 1,
+      "reason": "Related cousin but customizable build-your-own version",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "BÚN BÒ TỰ CHỌN - Make Your Own Beef Soup",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::3f3bf4b86177e239c57ff83f0adf09aacce611bb8e4779f235a154dfb50bec01": {
+      "grade": 3,
+      "reason": "Exact match with correct Vietnamese dish name",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bun Bo Hue",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::4ae644aafd7f73a8bd950c70771fbca5c6b788aa3531b9c2cd26311921a66935": {
+      "grade": 3,
+      "reason": "Exact match with authentic Vietnamese name and ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Hưẹ Đặc Biệt - Spicy Beef Noodle Soup",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::5c691926c3bc636a7b7a14222393cceca60d2be7b267dee492bcb804f8df6078": {
+      "grade": 3,
+      "reason": "Exact match with correct Vietnamese dish name",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bun Bo hue",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::7682a979710a9e54e6b4f3ecbb63b08e63c99602fb9db85b1d8d40528a558ccd": {
+      "grade": 3,
+      "reason": "Exact match with Hue-style name and traditional ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Bò Huế Sông Hương",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::9ce68e1c974651ec4ac6d8a667f05743e44573013877e51cad6e39cfa293c575": {
+      "grade": 1,
+      "reason": "Related cousin but missing 'Huế' specificity and key ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Spicy Beef Soup \"Bun Bo\"",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::9f2ece13e1bba03e86109c35e6d801c9188e94e85efa35826c009711e226fcb8": {
+      "grade": 3,
+      "reason": "Exact match with full Vietnamese name and description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Hot n’ Spicy Beef & Pork Noodle Soup: Bún Bò Huế",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "bun bo hue::b9853d5c6fa9fea46b6f9f5c14c308dabf9a939e6a07e95988f535332454f22c": {
+      "grade": 3,
+      "reason": "Exact dish match with Hue style description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Spicy beef noodle soup HUE style",
+      "judgedAt": "2026-12-31T04:17:59.857Z"
+    },
+    "crab&asparagus::3e0a4920725ce9f2c75264bf3df9f9774b488cebfdd8c6150d48a4d7c44f2c98": {
+      "grade": 3,
+      "reason": "Exact match for crab meat with asparagus soup",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Soup Măng Cua – Crab Meat w/ Asparagus Soup",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::589ba5d2ab08e1a1833f02219b24b5eafc134d255684450f12acf836e824b36e": {
+      "grade": 1,
+      "reason": "Related culinary cousin - crab dish served with grilled asparagus",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Branzino Crab Imperial",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::7ac23e5daf55a3586d64139d49b80d6967b1bf5a7a7f512bfa85a50fee7ae5c1": {
+      "grade": 2,
+      "reason": "Strong vibe match - crab benedict with asparagus topping",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "BENEDICT OSCAR",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::7eed315d3aee3220403964be64929fa6ed7873ac2de512f11845c88532ebd78c": {
+      "grade": 3,
+      "reason": "Exact match for asparagus soup with crab meat",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Asparagus soup • súp m‰ng tây",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::950ef6aa704d53ee893dee714658572eefa62324b3baef342ffeea53490077ca": {
+      "grade": 1,
+      "reason": "Related culinary cousin - contains crab and asparagus among other ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Lobster Monster",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::ad45b4b44d204667b8e6c50b6719d9c2dbdab8fcab8bc13fee20573526264e49": {
+      "grade": 3,
+      "reason": "Exact match for crab and asparagus dish in soup form",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Asparagus and Veggie Crab Soup (Soup măng cua, súp vi cá)",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::c2c1de97cd52870897726c8841bb2a0cea3ab7caa30eb96bc44fed2353f784f8": {
+      "grade": 2,
+      "reason": "Strong vibe match - crab roll with asparagus as key ingredient",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crabtopia Roll",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::ebfc340b62bf6735ca4d47699db4702272c8ced31ef4daa337ddd381b19f5b55": {
+      "grade": 2,
+      "reason": "Strong vibe match - crab benedict with sautéed asparagus",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crab Meat Benedict",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crab&asparagus::f3cdc47385e4f0aad34e361512e32856dd4ac911e25a8c0cecdedac19676be66": {
+      "grade": 2,
+      "reason": "Strong vibe match - contains crab meat and asparagus as key ingredients",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "NORTH BEACH ROLL",
+      "judgedAt": "2026-12-31T04:19:22.722Z"
+    },
+    "crispy savory street food::303e65000ebfda21ef2de16704471f0945821ea1edeefea9ee9a66fdfc9a20ba": {
+      "grade": 1,
+      "reason": "Culinary cousin, not street food",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crispy Pork Belly",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::3a72b60caf6a0dacfac53a73512e6943af4bed795ecb9c2cc7010c8b7390af64": {
+      "grade": 1,
+      "reason": "Culinary cousin, not street food",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "CRISPY PORK BELLY",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::86cd0a933de7e8dc7e16ac34cb85ef3da571cce2460d3fdb1ddd14a8e088d3ba": {
+      "grade": 0,
+      "reason": "Platter, not street food vibe",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Gà Nướng, Tàu Hủ Ky, Bì, Chá, Chạo Tôm",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::94c82e929671333d4cf20c667a9873620d9802994d6cb2f732bc7e635076b84b": {
+      "grade": 3,
+      "reason": "Bullseye street-style spicy bites",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "昆明街头炸洋芋 🌶️ Yunnan street-style spicy potato bites",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::9e39ac824d27aa2ed207752f8cf9f92c056096977bb41561ee4b5a2503b18122": {
+      "grade": 3,
+      "reason": "Exact crispy savory street food",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Vietnamese Crispy Egg Roll [Chá Gió 3pcs]",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::ae828c0649ba1372bf1997cf9810f8cbe1f7aa8469aecf47bd1bed304041760c": {
+      "grade": 3,
+      "reason": "Bullseye Korean street food",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "떡볶이 + 만두",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "crispy savory street food::afa38f51569b59ec1e4627d7fe832b3d783d5805d6e3f47f91059356fca27394": {
+      "grade": 3,
+      "reason": "Exact crispy savory street food",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crispy Tacos/ Flautas",
+      "judgedAt": "2026-12-31T04:19:00.624Z"
+    },
+    "general tsos chicken::3e7ee8d4689ce57285bd9b18f29d6213b144de128d768ab710c57ece0ca76d26": {
+      "grade": 3,
+      "reason": "Exact dish match despite minor punctuation variation.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "General Tsos Chicken",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "general tsos chicken::685654e3ee6974f4e36718fabd686d835a348b06d090c538dfc16827d9b4aee4": {
+      "grade": 3,
+      "reason": "Exact dish match via Chinese name for General Tso's Chicken.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "左宗棠雞",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "general tsos chicken::7df2c3fb7f1b3208a941a27c0251a486286c60af8197b89c890913253f08fd9d": {
+      "grade": 3,
+      "reason": "Exact requested dish match.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "General Tso's Chicken",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "general tsos chicken::8acb5ad937064bb49abb56d3ea99a1075d9087586ceab9b5efe0eda6d74757a5": {
+      "grade": 3,
+      "reason": "Exact dish match with detailed description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "General Tso's Chicken",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "general tsos chicken::b326616db42e2c0aefe2185f5ef7a9592f59f70fb31a9859a3772d47a870b5f1": {
+      "grade": 3,
+      "reason": "Exact dish match with Chinese name clarification.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "花椰雞 (General Tso's Chicken)",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "general tsos chicken::c5e74110990de7cd6a85bad930f418319357334db2430d33074a669858bad999": {
+      "grade": 3,
+      "reason": "Exact requested dish match with description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "S7. General Tso's Chicken — Tender chunks of chicken prepared with special brown sauce.",
+      "judgedAt": "2026-12-31T04:19:05.313Z"
+    },
+    "hainanese chicken rice::0eb55d4acd72b454ae30f1d900edf5b140de1332f4ed8233930be2c15d75e22d": {
+      "grade": 2,
+      "reason": "Strong vibe match; Malaysian Hainan chicken is a recognized regional variant of the exact dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Malaysian Hainan Chicken ข้าวมันไก่",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::52a48cb3e935373a66b26beb7ac4456705fac81f734118747be31e46a1d1b470": {
+      "grade": 1,
+      "reason": "Related culinary cousin; mentions Hainan style but is a specific chicken breast rice dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#16. Cơm Ức Gà (Hải Nam Cũ) / Chicken Breast Rice",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::7f6fd4c1be71a5805372c80059893ec220524072ef3f20375310797aebd689ce": {
+      "grade": 3,
+      "reason": "Exact dish match with Southeast Asian regional specification, matching the requested dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Southeast Asia Hainanese Chicken Rice (Spicy available)",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::c67cfe1260ec31c006be70674708a26440661fbc92e5d57827c73cd4948e0851": {
+      "grade": 2,
+      "reason": "Acceptable close variant; canonical name is Hainan Chicken, a direct variant of the requested dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Hainan Chicken*rice order separate",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::c6a24c6c1d69a354d154132b3e2ee408d484ed3c2831013f1c50990a60ac3068": {
+      "grade": 3,
+      "reason": "Exact dish match with Vietnamese name and canonical confirmation.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Cơm Gà Hải Nam - Hainan Chicken Rice",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::d3ebb03f406e7c664c9fc567fd80323f0ac577548f651be38912c831c2d347c6": {
+      "grade": 3,
+      "reason": "Exact dish match confirmed by description of steamed chicken with rice cooked in chicken broth.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Com Ga Hai Nam",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "hainanese chicken rice::d8ebcf8690f7862e711424b06cb46311978671421dd8e0aadcda7ef7d16f295a": {
+      "grade": 3,
+      "reason": "Exact dish match despite minor spelling variation in display name.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Hainanase chicken and rice",
+      "judgedAt": "2026-12-31T04:18:35.099Z"
+    },
+    "i want something stinky::1223cf2489c33f96c0d96acd8b53d761eb9a983c80ec846c8ab5b4455626b843": {
+      "grade": 3,
+      "reason": "Exact match for stinky tofu in dish name and description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "老長沙臭豆腐",
+      "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "i want something stinky::32c9d81a97b57ac2b4155b8b97f5d203048e4d13ee12bdc2ef7dcc1064506864": {
+      "grade": 3,
+      "reason": "Exact bullseye vibe match for 'stinky' with two fermented items",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "金酸双臭",
+      "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "i want something stinky::d8a0620b6bb055f9f70ebced94e54d5d71b9a746f237cf53e6cfa074469625e9": {
+      "grade": 3,
+      "reason": "Exact match for stinky tofu in dish name and description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "剁椒蒸多汁臭豆腐 🌶Steamed Stinky Tofu",
+      "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "i want something stinky::f3c624cce385b663ee59584306ee96c7b4b3e35aac86b8b0f41af6d1843171e0": {
+      "grade": 3,
+      "reason": "Exact match for stinky tofu in dish name and description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Braised Beef Bone With Hunan Stinky Tofu",
+      "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "i want something stinky::fba5ee4c3018857a53b2b1037104455673f8c1c984da283bd0baefd7ba6e4434": {
+      "grade": 3,
+      "reason": "Exact match for stinky tofu in dish name and description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#5.Stinky Tofu HotSoup(contains nuts)",
+      "judgedAt": "2026-12-31T04:18:53.617Z"
+    },
+    "khao soi::0a7ab921ca5cb7abca1dd785a70265cb5ba6b185a6bb56b7af2a5fac05bd8542": {
+      "grade": 3,
+      "reason": "Minor spelling variation, exact dish match with correct description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Kao Soi Noodle",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "khao soi::3e575f51b35954615d1a369af89f922209e81dce70599ec3bbc4a98538b63d5a": {
+      "grade": 3,
+      "reason": "Exact dish match with correct name and description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Khao Soi",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "khao soi::a2c01e28b49c96e3ee56bea2a441131592269dc0b6a02f749555970505031359": {
+      "grade": 3,
+      "reason": "Minor spelling variation, exact dish match with correct description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Khao Soy",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "khao soi::a9cb3e83383b32029cc0ef5563e8f628e2e4fea96780e08cb71a995aadfa51e5": {
+      "grade": 3,
+      "reason": "Exact dish match with canonical name and correct description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "KHAO SOI ข้าวซอย",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "khao soi::bb5955ca125c28d08717ffa332b22475a11229b098cd4f20871cb4522b6b141e": {
+      "grade": 3,
+      "reason": "Minor spelling variation, exact dish match with correct description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "KHAW SOI",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "khao soi::e3d8a31a215dceb215a4c8afb6f16bd7d9f61e75c49fa4fa12b3d33c771770bc": {
+      "grade": 3,
+      "reason": "Exact dish match with correct description, named variation.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "DUSITA’S KAO SOY",
+      "judgedAt": "2026-12-31T04:18:24.190Z"
+    },
+    "luosifen::564c4a1bd18855ce5e22a01c30c16b6f921d6cbaf9e0af7d28fe7afa1ab77c1e": {
+      "grade": 3,
+      "reason": "Exact match for 'luosifen' (螺蛳粉) as a core component of the dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "螺蛳粉烤鱼 （清江鱼 大虾6只 炸蛋2个 螺蛳粉 腐竹 花生米 藕片 小竹笋 大白菜 ）",
+      "judgedAt": "2026-12-31T04:18:25.604Z"
+    },
+    "mapo tofu::287bf9c41ce5af0327461d6280f434a9bf3eecd0b673765fb2049cb1852b8871": {
+      "grade": 3,
+      "reason": "Exact dish with descriptive details.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mapo Tofu (Braised Tofu & Ground Pork in Chef's Spicy Sauce, Spicy)",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mapo tofu::512de0c28601356ea5d9b856123b091b62726c4fa772989833ea3a079403a928": {
+      "grade": 3,
+      "reason": "Exact dish with regional descriptor.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Szechuan Spicy Mapo Tofu (Pork)",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mapo tofu::5fcc1aecb28dee1352a2862ec250ee1af1650a0c1d004a8c4e385615bdc9fdb3": {
+      "grade": 3,
+      "reason": "Exact canonical match for requested dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mapo Tofu",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mapo tofu::90b5fd06eec11d4a40d8d49d519f96f130a2acea1f9199393122cb662e663975": {
+      "grade": 3,
+      "reason": "Exact bilingual match for dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "麻婆豆腐 Mapo Tofu",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mapo tofu::a0ac3ca0ec388d777bdd06cc881f2d3e0ab79a6fcf48f3185ce4bf97e40160f1": {
+      "grade": 3,
+      "reason": "Exact match in Chinese characters.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "麻婆豆腐",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mapo tofu::a30e3372a6f5f19b32cdc39f0c2484b6b4a024f8827adcaa03f158c0132b8f40": {
+      "grade": 2,
+      "reason": "Vegan variant of exact dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Vegan Szechuan Spicy Mapo Tofu",
+      "judgedAt": "2026-12-31T04:18:18.406Z"
+    },
+    "mi quang::23823ce614c64ddfa75be42d40059e0e25f730f268477260d8ee1c4c5679ef7b": {
+      "grade": 3,
+      "reason": "Exact requested dish match with detailed ingredients.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "MÌ QUẢNG - Yellow Noodle",
+      "judgedAt": "2026-12-31T04:18:29.054Z"
+    },
+    "mi quang::30a76fd24fb65390ce6601512dadce9f0e515b8bd3830cac7673f46c15d27129": {
+      "grade": 3,
+      "reason": "Exact requested dish match, Quang Nam's noodle soup.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mì Quảng",
+      "judgedAt": "2026-12-31T04:18:29.054Z"
+    },
+    "mi quang::586f5b19bd31d090479092f7720abdf107041a312a9b4f082a008f2321810a2a": {
+      "grade": 2,
+      "reason": "Acceptable close variant, vegetarian adaptation of dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "28. Mi Quang (Peanut)",
+      "judgedAt": "2026-12-31T04:18:29.054Z"
+    },
+    "mi quang::769736141cc11978817aff29c994848205ecc4b5d25bf99e2536a15adc51cff9": {
+      "grade": 3,
+      "reason": "Exact requested dish match with standard ingredients.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mi Quang",
+      "judgedAt": "2026-12-31T04:18:29.054Z"
+    },
+    "mi quang::ef77a0f47460df988f034661def29318f2a2e3bb3efb5b07b2def034b96c32d9": {
+      "grade": 3,
+      "reason": "Exact requested dish match with canonical description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Mì Quảng (TO GO)",
+      "judgedAt": "2026-12-31T04:18:29.054Z"
+    },
+    "pho::0ad0a88e71d49a8438d7ffe7f4eb4273ed4f6e3eb3bd74378404bc3a86384ce7": {
+      "grade": 3,
+      "reason": "Exact oxtail pho with description",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Oxtail Pho",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::39edc6fdd1782de5abca4aceae6aa78e3c031ad8fed975626b8ba86f9e7db8a8": {
+      "grade": 3,
+      "reason": "Exact generic pho dish match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Pho",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::6af57f867b29b5603c438876479d1804b9868f9e30c9dc26431392e37e74f441": {
+      "grade": 3,
+      "reason": "Exact pho with multiple meat variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Pho (striple. tendon.meatball)",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::6efd7f958efe54889788d882dd7310f0aa6ac135c573460a369b4af9ddd03990": {
+      "grade": 3,
+      "reason": "Exact pho with chicken variant match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Phở gà thịt đùi",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::87050f75e5cbb0775a4fd0435f28d9db39549e3610d65153ee96daffd73cae32": {
+      "grade": 3,
+      "reason": "Exact pho with multiple protein options",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "PHO",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::97b8cd115b2a2e36a01b0557c9a1ec826bb5bb4630007a18217bf5a633763c38": {
+      "grade": 3,
+      "reason": "Exact oxtail pho variant match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Phở Đuôi Bò Oxtail Pho Only",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::be9930e3f5d5fd7362375279d7a9d847db162430ba30e836efb351ff1bef0a6c": {
+      "grade": 3,
+      "reason": "Exact pho beef dish match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Pho Beef \"Bo\"",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::d89441e0525aec85f64bc77d168a45bd35bf19c8225ea25638eeafb6c60c6fb4": {
+      "grade": 3,
+      "reason": "Exact canonical beef pho match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "BEEF PHO - REG",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "pho::ed6a2bb8e16111605ff3b3546d5ee404019f15231f0839f952392f060a529bfb": {
+      "grade": 3,
+      "reason": "Exact pho tai (rare beef) variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Pho Tai",
+      "judgedAt": "2026-12-31T04:18:39.634Z"
+    },
+    "sup cua with quail egg::1b44a1e0d5c0ad03102cab7d3cac9d71a2db79efe4b76292e7dc8c73ba62842c": {
+      "grade": 1,
+      "reason": "Contains crab cake option in noodle soup, but tomato-pineapple base differs, no quail egg.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "BÚN CHÁ CÁ / CHÁ CUA",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::3e0a4920725ce9f2c75264bf3df9f9774b488cebfdd8c6150d48a4d7c44f2c98": {
+      "grade": 2,
+      "reason": "Close variant: crab meat with asparagus soup matches crab and asparagus components, but no quail egg mentioned.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Soup Măng Cua – Crab Meat w/ Asparagus Soup",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::6bc49c600dec5e2d6e4278481db43ea64552a9165b745e1c62d75cee54384876": {
+      "grade": 1,
+      "reason": "Related crab noodle soup, but tomato-based with different proteins, no quail egg.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bún Riêu Cua Đồng",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::6d4581ba4df6559f41ba06114ee3e8c58b5a9448f23998260556f239a95c350d": {
+      "grade": 0,
+      "reason": "Irrelevant: salted radish soup with fish and squid, no crab or quail egg.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Cá Cua Mực Sôi Ngọt (Salted Radish)",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::7eed315d3aee3220403964be64929fa6ed7873ac2de512f11845c88532ebd78c": {
+      "grade": 1,
+      "reason": "Asparagus soup with imitation crab and egg, but not quail egg and uses imitation crab.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Asparagus soup • súp m‰ng tây",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::82cf04f4563595f6a9f0fc60a6a44d7efabc0e712623fa3121c69d99449b40fa": {
+      "grade": 1,
+      "reason": "Crab noodle soup cousin, but thick noodles and unspecified ingredients, no quail egg.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Bánh Canh Cua",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::89aa0ad0bd68a7bced74326587942f370aa6743393943d1d9e9039480e047f25": {
+      "grade": 1,
+      "reason": "Contains crab and soup elements, but lacks quail egg and uses bamboo shoots instead of asparagus.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crab & Bamboo Shoots Soup: Súp Măng Cua Chay",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::dc1aa3c3615b9e7ef7aa516c22d556ca378d93510700ffdc9e2f89d546099e9f": {
+      "grade": 1,
+      "reason": "Crab noodle soup with shrimp/pork, but thick noodles and no quail egg.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "#38. Bánh Canh Cua",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua with quail egg::f74f1eaff7d72b56cc6d41033b891a8eea473d54f6dd0a8bc8c7e49777d05a2b": {
+      "grade": 0,
+      "reason": "Irrelevant: crab broth soup without crab meat or quail egg components.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "NOI SOUP LAU CUA DONG",
+      "judgedAt": "2026-12-31T04:18:43.171Z"
+    },
+    "sup cua::3e0a4920725ce9f2c75264bf3df9f9774b488cebfdd8c6150d48a4d7c44f2c98": {
+      "grade": 2,
+      "reason": "Close variant of crab soup with asparagus instead of bamboo shoots",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Soup Măng Cua – Crab Meat w/ Asparagus Soup",
+      "judgedAt": "2026-12-31T04:17:51.256Z"
+    },
+    "sup cua::89aa0ad0bd68a7bced74326587942f370aa6743393943d1d9e9039480e047f25": {
+      "grade": 3,
+      "reason": "Exact match for 'súp cua' (crab soup) with canonical Vietnamese name 'Súp Măng Cua'",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Crab & Bamboo Shoots Soup: Súp Măng Cua Chay",
+      "judgedAt": "2026-12-31T04:17:51.256Z"
+    },
+    "sup cua::f74f1eaff7d72b56cc6d41033b891a8eea473d54f6dd0a8bc8c7e49777d05a2b": {
+      "grade": 1,
+      "reason": "Related crab broth soup, but not the specific crab meat soup requested",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "NOI SOUP LAU CUA DONG",
+      "judgedAt": "2026-12-31T04:17:51.256Z"
+    },
+    "tacos al pastor::22d37cc983a8c515c2cf5019f9d284697e64274113b74ec6bdfd4c8afd71ad6d": {
+      "grade": 3,
+      "reason": "Exact dish match with traditional al pastor pork and pineapple.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Al Pastor Taco",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::2fc00f458c609d3bfe032f3feccecb63d93c57c2e3d3c49378b41a61f4d6cd1a": {
+      "grade": 2,
+      "reason": "Close variant with pork belly twist, but core al pastor concept.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tacos de Al Pastor",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::37598d3a721aa4020724dba4f8fadcc0f9e617660eebc9919bba1de6b7cdb8bc": {
+      "grade": 3,
+      "reason": "Exact dish match, canonical name confirms al pastor tacos.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tacos al pastor",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::7527cbe7c3131a0b44230682d3c9ce62018a6952d7d9b9879a72e06d86311a03": {
+      "grade": 1,
+      "reason": "Chicken version is culinary cousin, not traditional pork al pastor.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tacos pastor de pollo",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::b4bb87e38d1106bd5851cbae80794896830982b0e77c59ca88edfed64c9a75c3": {
+      "grade": 0,
+      "reason": "Irrelevant, just 'Al Pastor' without taco context.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Al Pastor",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::cf102e9c49ca7c27b3b12d97272933f77f7c839e237f605554fd9dc6944be718": {
+      "grade": 3,
+      "reason": "Exact dish match, taco de pastor is al pastor taco.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Taco de Pastor / Marinated Pork",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::e25198da7f97b1adde0d4f3fe370310cd4677714ae924e49b025909993821430": {
+      "grade": 2,
+      "reason": "Al pastor is a choice, acceptable as close variant option.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Rookies Street Tacos (3)",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::ef9dabca68573bebc458bd7ab0581484a235aca416b4f9db33789d0ae884b982": {
+      "grade": 3,
+      "reason": "Exact dish match with canonical name and traditional toppings.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "3 Tacos Al Pastor",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tacos al pastor::f23c42a638306778a49e64b6446c5adbc3b14641f71474d66812b55bc1bf8280": {
+      "grade": 2,
+      "reason": "Al pastor is an option, strong vibe match for exact dish.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Taco Plate (Asada, Chicken or Al Pastor)",
+      "judgedAt": "2026-12-31T04:18:14.714Z"
+    },
+    "tom yum::40a1c9f885fb5e96509c9e8b999925042f44867d52a2d624f1a0b8450dd98184": {
+      "grade": 3,
+      "reason": "Exact dish match, vegetable variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "TOM YUM PAK",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::4124f27acd2c66b205196f37e7d7654334123959687afaadcc796151a05a80ed": {
+      "grade": 3,
+      "reason": "Exact dish match, seafood combo variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "海鮮餐冬陰功湯米綫",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::4689c01254106c09290d68e6fa6a13cebd069c5cb051b143f9a3e8d94b7d2a89": {
+      "grade": 3,
+      "reason": "Exact dish match with soup specification",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum Soup",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::46f4c0051da5364a7338cc026b1d17f5ac3a3984e3a86d8d528733442e49fc8d": {
+      "grade": 3,
+      "reason": "Exact canonical dish name match",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::86bde005855ccdcb94b66d64dc2dfd90c3d57c75ce4ffa102f72a29c25a8d55b": {
+      "grade": 3,
+      "reason": "Exact dish match with chicken variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::a128e4b9f3c2a1977813291a7046110432545726070e357e45c02bc1afb9d892": {
+      "grade": 3,
+      "reason": "Exact dish match, vegetarian variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "VEGETARIAN TOM-YUM",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::be4e71f16340b1a502f23c7596ea69079ef74a1a45148f3d90a51839712d0e6f": {
+      "grade": 3,
+      "reason": "Exact dish match with prawn protein",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom YUM",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::cdf9475e74acf81af54d4267094480ddc03b31eed84ff66003797524c04165ea": {
+      "grade": 3,
+      "reason": "Exact dish with prawn protein variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "TOM YUM PRAWNS",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::d6af356319f47144ff50d9028a6168cd32994dfaf16400a5437480e788f85d94": {
+      "grade": 3,
+      "reason": "Exact dish match, vegetarian variant",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "TOM YUM PAK (Vegetarian)",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "tom yum::e388be8cf156c63767853c74dfd8285f6defd70ecc274a9ab74222704d6ccc7d": {
+      "grade": 3,
+      "reason": "Exact dish match with soup specification",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Tom Yum Soup",
+      "judgedAt": "2026-12-31T04:19:11.667Z"
+    },
+    "warm rainy day comforting broth::0bccd352d7c5820937376f7f3407bc578058a818c5ca1d2bd239b43418b4c8d9": {
+      "grade": 1,
+      "reason": "Related creamy soup, but not core broth craving",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Winter Warmth",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::2905b9d0a1d74829577b9e546fc2c4a53e8ed9e7481f543bf29d7c16e02e6c95": {
+      "grade": 3,
+      "reason": "Exact vibe match: sizzling hot stew with ramen",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "라면 순두부 (Ramen-Soon-Du-Bu)",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::3776445d3396f1303ce00bb07906fb4cd38f3bcab8b1fc63bcc6520fac5d3553": {
+      "grade": 2,
+      "reason": "Strong vibe match: warm, comforting Thai noodle soup",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Veggie Chicken Noodle",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::53d3a2e793a241fde89911d0621e52273bd1c2a8096ca469004ba529230064ab": {
+      "grade": 3,
+      "reason": "Exact vibe match: warm, spicy, comforting broth",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Soondooboo Soup",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::a8b481411bfb0971b12e68194f9adc83313483ecc5ee16216a6ae72afd052640": {
+      "grade": 2,
+      "reason": "Strong vibe match: comforting soup for rainy day",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Chicken & Corn Soup",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::ac6d352f5bee5ffbae82e31f84f9f2056e4bcf4ff175d2433bee77da76360989": {
+      "grade": 1,
+      "reason": "Related clear broth soup, lighter than requested comfort",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Steamed Soup with Bone-in Chicken",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::ca217387d8f5fa949c057aaf59d4e35ffa8b91a5f4163b59a79fb9328c8f0611": {
+      "grade": 2,
+      "reason": "Strong vibe match: rich, silky, simmered bone broth",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Venus",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::d76fc6abfec7301c6c8e2fdd25fb613c9007f6cb762e48780ef3799a1ce87576": {
+      "grade": 2,
+      "reason": "Strong vibe match: umami, smooth, comforting mushroom broth",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "VEGAN MUSHROOM",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "warm rainy day comforting broth::fb86a1d68b601b1bf757002f4d3899503b2a032907b2ea5b82e96761b74b74f2": {
+      "grade": 2,
+      "reason": "Strong vibe match: rich, slow-cooked comforting broth",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Menudo",
+      "judgedAt": "2026-12-31T04:18:56.908Z"
+    },
+    "xiao long bao::5952d590d72dd7672566300318bc47d7bbae175984ed03bec7638bbdaaced12c": {
+      "grade": 3,
+      "reason": "Exact requested dish match with canonical name and correct description.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "XIAO LONG BAO",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::83768dcc5a813ec3dd41bfb19e2a18887d282e723e3cdb18b6cc3c6490bacc7b": {
+      "grade": 2,
+      "reason": "Acceptable close variant, though canonical name suggests pork belly focus.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "猪肉小笼包",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::8f5d4acfa3ffd2971a02663139c826f841f8f7b33da64d696f4a7c3d575637c8": {
+      "grade": 3,
+      "reason": "Exact dish match using Chinese characters for xiaolongbao.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "小籠包",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::bb2501601d0d09e0d05faebb3c6720b070609433c04467cd27d7371121ceed32": {
+      "grade": 3,
+      "reason": "Exact requested dish match with standard pork filling.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Xiao Long Bao",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::bdf7ad953ab62f687a235b030dea3ede4b77bbb7fd14fcd6d12487c005582dc2": {
+      "grade": 3,
+      "reason": "Exact dish match using Chinese name for pork soup dumpling.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "M1 高汤小笼包",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::c02133b3279d9395268b984017c98b4601b28c347d5e1ff7d1f56ef66ee3a923": {
+      "grade": 3,
+      "reason": "Exact dish match despite minor typographical variation in display name.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Xiao Long B a o",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::c98d53ec656e5ef78c6e04d6055c8190a0dcf62223ba30bb029f1c85464239bf": {
+      "grade": 3,
+      "reason": "Exact dish match specifying pork filling variant.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Pork Xiao Long Bao",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::f87f8a69bc2b7e0bd953416678c651a0d8f8275021d98d298c52e2997f03cf42": {
+      "grade": 3,
+      "reason": "Exact dish match with premium ingredient variation (truffle/pork).",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "Truffle & Kurobuta Pork Xiao Long Bao",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    },
+    "xiao long bao::fa48a03b3bdc3f856b831afd1dd013699677f933c68075bc3682183adca835b8": {
+      "grade": 3,
+      "reason": "Exact dish match using Chinese name for soup dumpling.",
+      "judgeModel": "deepseek.v3.2",
+      "rubricVersion": "v1",
+      "dishName": "灌汤小笼包",
+      "judgedAt": "2026-12-31T04:18:08.795Z"
+    }
+  }
 }
