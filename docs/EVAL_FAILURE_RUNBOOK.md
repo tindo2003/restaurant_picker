@@ -249,10 +249,11 @@ gh run view <RUN_ID> -R tuenghile/restaurant_picker --log-failed | tail -200
    - **Allowed:** When adding/editing test cases in `tier0Dataset.ts` or legitimately improving metrics (e.g., raising recall/MRR). Always note the reason in the PR description.
    - **Forbidden:** Updating a baseline to silence a regression without understanding and fixing the root cause.
 2. **Reviewing `eval/qrels-update` Auto-PRs (`server/src/eval/qrels/tier0-qrels.json`):**
+   - **Why these PRs are opened:** `live-eval.yml` (`github-actions[bot]`) automatically commits newly graded `(query, dish)` relevance pairs (`0–3`) to `tier0-qrels.json` so future weekly and local `indexer gate` runs reuse them at `$0` judge cost, keep `Precision@5` / `NDCG@10` deterministic across runs, and keep grades human-auditable.
    - Spot-check any new `grade: 0` entries (potential real false positives!) and `grade: 3` entries before merging.
    - If a `grade: 0` entry is a genuine false positive in production, open/link a bug fix PR and add the dish to `falsePositiveTraps` in `tier0Dataset.ts`.
    - If you bump the grading rubric criteria in `qrelsJudge.ts`, increment `QRELS_RUBRIC_VERSION` (`v1` → `v2`).
 3. **Closing `eval-regression` Issues:**
-   - Keep the issue open until the root-cause PR is merged **and** a manual `gh workflow run live-eval.yml --ref main` run passes all hard gates.
+   - Keep the issue open until the root-cause PR is merged **and** a manual `gh workflow run live-eval.yml --ref main` run passes all hard gates — `live-eval.yml` will automatically close the open `eval-regression` issue on recovery.
 4. **Closing `canary-outage` Issues:**
    - Let `canary.yml` auto-close the issue on a green verification run rather than closing manually before verifying production recovery.
