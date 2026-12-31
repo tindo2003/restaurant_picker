@@ -222,6 +222,96 @@ function createTimedSignal(
   };
 }
 
+export function isBedrockThrottlingError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  if (error instanceof BedrockBudgetExceededError) return false;
+  const err = error as {
+    name?: string;
+    message?: string;
+    $metadata?: { httpStatusCode?: number };
+  };
+  const status = err.$metadata?.httpStatusCode;
+  if (status === 429 || status === 503) return true;
+  const name = err.name ?? '';
+  if (
+    name === 'ThrottlingException' ||
+    name === 'TooManyRequestsException' ||
+    name === 'ServiceUnavailableException' ||
+    name === 'ModelNotReadyException'
+  ) {
+    return true;
+  }
+  const msg = err.message ?? '';
+  return /too many requests|throttl|rate exceeded|service unavailable/i.test(msg);
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new Error('Aborted'));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new Error('Aborted'));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+export interface BedrockRetryOptions {
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  signal?: AbortSignal;
+  sleepFn?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  onRetry?: (attempt: number, delayMs: number, error: Error) => void;
+}
+
+/**
+ * Retries transient AWS Bedrock throttling/503 responses with bounded exponential
+ * backoff + jitter while respecting AbortSignal and budget caps.
+ */
+export async function withBedrockThrottleRetry<T>(
+  fn: (attempt: number) => Promise<T>,
+  options: BedrockRetryOptions = {},
+): Promise<T> {
+  const maxAttempts = Math.max(1, options.maxAttempts ?? 4);
+  const baseDelayMs = Math.max(0, options.baseDelayMs ?? 600);
+  const maxDelayMs = Math.max(baseDelayMs, options.maxDelayMs ?? 4_000);
+  const sleep = options.sleepFn ?? sleepWithAbort;
+
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (options.signal?.aborted) {
+      throw options.signal.reason ?? new Error('Aborted');
+    }
+    try {
+      return await fn(attempt);
+    } catch (error) {
+      lastError = error;
+      if (
+        attempt >= maxAttempts ||
+        options.signal?.aborted ||
+        !isBedrockThrottlingError(error)
+      ) {
+        throw error;
+      }
+      const expDelay = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
+      const jitter = Math.floor(Math.random() * Math.min(250, Math.max(1, expDelay * 0.25)));
+      const delayMs = expDelay + jitter;
+      options.onRetry?.(attempt, delayMs, error as Error);
+      await sleep(delayMs, options.signal);
+    }
+  }
+
+  throw lastError;
+}
+
 export interface InvokeBedrockJsonOptions {
   modelOrder?: string[];
   signal?: AbortSignal;
@@ -262,26 +352,42 @@ export async function invokeBedrockJsonWithMeta<T>(
 
   for (const modelId of modelOrder) {
     if (options.signal?.aborted) return null;
-    assertWithinBudget();
-    const { signal, cleanup } = createTimedSignal(timeoutMs, options.signal);
     const t0 = performance.now();
     try {
-      const command = new ConverseCommand({
-        modelId,
-        system: [{ text: systemPrompt }],
-        messages: [
-          {
-            role: 'user',
-            content: [{ text: userPrompt }],
-          },
-        ],
-        inferenceConfig: {
-          maxTokens,
-          temperature,
+      const response = await withBedrockThrottleRetry(
+        async () => {
+          assertWithinBudget();
+          const { signal, cleanup } = createTimedSignal(timeoutMs, options.signal);
+          try {
+            const command = new ConverseCommand({
+              modelId,
+              system: [{ text: systemPrompt }],
+              messages: [
+                {
+                  role: 'user',
+                  content: [{ text: userPrompt }],
+                },
+              ],
+              inferenceConfig: {
+                maxTokens,
+                temperature,
+              },
+            });
+            return await getClient().send(command, { abortSignal: signal });
+          } finally {
+            cleanup();
+          }
         },
-      });
+        {
+          signal: options.signal,
+          onRetry: (attempt, delayMs) => {
+            console.warn(
+              `[bedrock] Throttled (${modelId}), retrying (${attempt}/3) in ${delayMs}ms...`,
+            );
+          },
+        },
+      );
 
-      const response = await getClient().send(command, { abortSignal: signal });
       const inputTokens = response.usage?.inputTokens ?? 0;
       const outputTokens = response.usage?.outputTokens ?? 0;
       const estimatedCostUsd = recordBedrockUsage(modelId, inputTokens, outputTokens);
@@ -308,8 +414,6 @@ export async function invokeBedrockJsonWithMeta<T>(
         `[bedrock] Text invocation failed (${modelId}):`,
         (error as Error).message,
       );
-    } finally {
-      cleanup();
     }
   }
 
@@ -733,13 +837,9 @@ export async function embedQueryCohereInt8(
   }
 
   const modelId = options.modelId ?? config.cohereEmbedModelId;
-  const { signal, cleanup } = createTimedSignal(
-    options.timeoutMs ?? 8_000,
-    options.signal,
-  );
+  const timeoutMs = options.timeoutMs ?? 8_000;
 
   try {
-    assertWithinBudget();
     const truncatedText = cleaned.slice(0, 1800);
     const body = JSON.stringify({
       texts: [truncatedText],
@@ -748,14 +848,31 @@ export async function embedQueryCohereInt8(
       truncate: 'END',
     });
 
-    const command = new InvokeModelCommand({
-      modelId,
-      contentType: 'application/json',
-      accept: 'application/json',
-      body: new TextEncoder().encode(body),
-    });
-
-    const response = await getClient().send(command, { abortSignal: signal });
+    const response = await withBedrockThrottleRetry(
+      async () => {
+        assertWithinBudget();
+        const { signal, cleanup } = createTimedSignal(timeoutMs, options.signal);
+        try {
+          const command = new InvokeModelCommand({
+            modelId,
+            contentType: 'application/json',
+            accept: 'application/json',
+            body: new TextEncoder().encode(body),
+          });
+          return await getClient().send(command, { abortSignal: signal });
+        } finally {
+          cleanup();
+        }
+      },
+      {
+        signal: options.signal,
+        onRetry: (attempt, delayMs) => {
+          console.warn(
+            `[bedrock] Cohere throttled (${modelId}), retrying (${attempt}/3) in ${delayMs}ms...`,
+          );
+        },
+      },
+    );
     recordBedrockUsage(modelId, Math.max(1, Math.ceil(truncatedText.length / 4)), 0);
     const rawJson = new TextDecoder().decode(response.body);
     const parsed = JSON.parse(rawJson) as {
@@ -792,8 +909,6 @@ export async function embedQueryCohereInt8(
       );
     }
     return null;
-  } finally {
-    cleanup();
   }
 }
 
