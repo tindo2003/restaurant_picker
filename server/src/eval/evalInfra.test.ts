@@ -3,8 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
+  assertWithinBedrockBudget,
   BedrockBudgetExceededError,
   estimateBedrockCostUsd,
+  getActiveBedrockUsage,
   recordBedrockUsage,
   runWithBedrockUsageScope,
 } from '../services/bedrock.js';
@@ -117,22 +119,37 @@ describe('Continuous Eval Infrastructure (Phase 1)', () => {
     }
   });
 
-  it('Bedrock usage scope tracks real tokens/cost and enforces budget ceiling', async () => {
+  it('Bedrock usage scope tracks real tokens/cost, deep-copies active usage, and enforces budget ceiling', async () => {
     const singleCost = estimateBedrockCostUsd('us.anthropic.claude-haiku-4-5-20251001-v1:0', 1000, 500);
     expect(singleCost).toBeCloseTo(0.0035, 6);
 
     const { usage } = await runWithBedrockUsageScope(
       async () => {
         recordBedrockUsage('us.anthropic.claude-haiku-4-5-20251001-v1:0', 1000, 500);
+        const snapshot = getActiveBedrockUsage();
+        expect(snapshot).not.toBeNull();
+        // Mutating snapshot must not corrupt live scope counters
+        snapshot!.byModel['us.anthropic.claude-haiku-4-5-20251001-v1:0'].calls = 999;
         recordBedrockUsage('deepseek.v3.2', 2000, 400);
+        assertWithinBedrockBudget();
         return true;
       },
       { maxBudgetUsd: 0.5 },
     );
     expect(usage.calls).toBe(2);
+    expect(usage.byModel['us.anthropic.claude-haiku-4-5-20251001-v1:0'].calls).toBe(1);
     expect(usage.inputTokens).toBe(3000);
     expect(usage.outputTokens).toBe(900);
     expect(usage.estimatedCostUsd).toBeGreaterThan(0.005);
-    expect(new BedrockBudgetExceededError(0.55, 0.5).name).toBe('BedrockBudgetExceededError');
+
+    await expect(
+      runWithBedrockUsageScope(
+        async () => {
+          recordBedrockUsage('us.anthropic.claude-sonnet-4-6', 100_000, 20_000); // $0.60
+          assertWithinBedrockBudget();
+        },
+        { maxBudgetUsd: 0.5 },
+      ),
+    ).rejects.toThrow(BedrockBudgetExceededError);
   });
 });

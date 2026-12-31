@@ -1675,6 +1675,7 @@ export interface Tier0CliOptions {
   save: boolean;
   jsonOnly: boolean;
   recordJson: boolean;
+  recordOutPath: string | null;
   dbPath: string | null;
   onlyFilter: string | null;
   label: string;
@@ -1706,6 +1707,7 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
   let appendHistoryPath: string | null = null;
   let maxBudgetUsd: number | undefined;
   let qrelsPath: string | null = null;
+  let recordOutPath: string | null = null;
 
   const readOpt = (idx: number, flag: string): { value: string | null; nextIdx: number } => {
     const arg = argv[idx];
@@ -1733,6 +1735,8 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
     if (r.value !== null) { appendHistoryPath = r.value; i = r.nextIdx; continue; }
     r = readOpt(i, '--qrels');
     if (r.value !== null) { qrelsPath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--record-out');
+    if (r.value !== null) { recordOutPath = r.value; i = r.nextIdx; continue; }
     r = readOpt(i, '--max-budget-usd');
     if (r.value !== null) {
       const parsed = Number(r.value);
@@ -1746,9 +1750,10 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
     fixture,
     skipLlm,
     strict,
-    save: saveExplicit || (!noSave && !recordJson),
+    save: saveExplicit || (!noSave && !recordJson && !recordOutPath),
     jsonOnly,
     recordJson,
+    recordOutPath,
     dbPath: dbPath ?? process.env.LOCAL_MENU_DB_PATH ?? config.localMenuDbPath ?? null,
     onlyFilter,
     label,
@@ -1870,6 +1875,14 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
     const extraMetrics: Record<string, number> = {};
     if (opts.qrelsPath) {
       const { scoreTier0WithQrels } = await import('./qrelsJudge.js');
+      const remainingBudgetUsd =
+        opts.maxBudgetUsd !== undefined
+          ? Math.max(
+              0,
+              Math.round((opts.maxBudgetUsd - usage.estimatedCostUsd) * 1_000_000) /
+                1_000_000,
+            )
+          : undefined;
       const qrelsScore = await scoreTier0WithQrels({
         qrelsPath: opts.qrelsPath,
         cases: results.map((r) => ({
@@ -1879,7 +1892,7 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
           topDishes: r.topConfirmedDishes,
         })),
         judgeMissing: opts.judgeQrels,
-        maxBudgetUsd: opts.maxBudgetUsd,
+        maxBudgetUsd: remainingBudgetUsd,
       });
       extraMetrics.qrelsPrecisionAt5 = qrelsScore.precisionAt5;
       extraMetrics.qrelsNdcgAt10 = qrelsScore.ndcgAt10;
@@ -1947,6 +1960,11 @@ async function main(): Promise<void> {
   const opts = parseCliArgs(process.argv.slice(2));
   const { summary, results, record, markdown } = await runTier0Evaluation(opts);
 
+  if (opts.recordOutPath) {
+    fs.mkdirSync(path.dirname(opts.recordOutPath), { recursive: true });
+    fs.writeFileSync(opts.recordOutPath, JSON.stringify(record, null, 2) + '\n', 'utf8');
+  }
+
   if (opts.recordJson) {
     console.log(JSON.stringify(record, null, 2));
   } else if (opts.jsonOnly) {
@@ -1957,7 +1975,7 @@ async function main(): Promise<void> {
         2,
       ),
     );
-  } else {
+  } else if (!opts.recordOutPath) {
     console.log('\n' + '='.repeat(80));
     console.log(markdown);
     console.log('='.repeat(80));

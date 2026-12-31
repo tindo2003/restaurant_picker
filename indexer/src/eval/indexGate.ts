@@ -1,7 +1,10 @@
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { assessUrlGeoFit } from '../discover/geoValidator.js';
 import { GOLDEN_SEED_RESTAURANTS } from '../seed/golden.js';
 import { normalizeText } from '../utils/text.js';
 
@@ -88,23 +91,10 @@ const SCC_BOUNDS = {
   maxLng: -121.15,
 };
 
-const NON_CA_STATE_URL_HINTS = [
-  /boston/i,
-  /kansas-?city/i,
-  /new-?york/i,
-  /nyc/i,
-  /chicago/i,
-  /houston/i,
-  /dallas/i,
-  /austin/i,
-  /seattle/i,
-  /miami/i,
-  /atlanta/i,
-  /brooklyn/i,
-  /philadelphia/i,
-  /denver/i,
-  /phoenix/i,
-];
+function resolveDefaultRepoRoot(): string {
+  // Works from both indexer/src/eval/indexGate.ts and indexer/dist/eval/indexGate.js
+  return path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../..');
+}
 
 function getTableColumns(db: DatabaseSync, table: string): Set<string> {
   try {
@@ -227,16 +217,23 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
       dishCount > 0 ? Math.round((duplicateDishCount / dishCount) * 10000) / 100 : 0;
 
     // Wrong-city / out-of-bounds geo hygiene check on restaurants that have dishes
+    const restCols = getTableColumns(db, 'restaurants');
+    const addressExpr = restCols.has('address') ? 'r.address' : `'' AS address`;
+    const postalExpr = restCols.has('postal_code') ? 'r.postal_code' : `'' AS postal_code`;
+    const phoneExpr = restCols.has('phone') ? 'r.phone' : `NULL AS phone`;
     const restRows = db
       .prepare(
-        `SELECT r.id, r.name, r.city, r.lat, r.lng, r.website_url,
+        `SELECT r.id, r.name, ${addressExpr}, r.city, ${postalExpr}, ${phoneExpr}, r.lat, r.lng, r.website_url,
                 (SELECT COUNT(*) FROM dishes d WHERE d.restaurant_id = r.id) AS dish_count
          FROM restaurants r`,
       )
       .all() as Array<{
       id: number;
       name: string;
+      address: string | null;
       city: string;
+      postal_code: string | null;
+      phone: string | null;
       lat: number | null;
       lng: number | null;
       website_url: string | null;
@@ -260,8 +257,15 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
         continue;
       }
       if (r.website_url) {
-        const lowerUrl = r.website_url.toLowerCase();
-        if (NON_CA_STATE_URL_HINTS.some((rx) => rx.test(lowerUrl))) {
+        const assessment = assessUrlGeoFit(r.website_url, {
+          name: r.name,
+          address: r.address,
+          city: r.city,
+          postal_code: r.postal_code,
+          phone: r.phone,
+          state: 'CA',
+        });
+        if (assessment.verdict === 'reject') {
           unquarantinedWrongCity += 1;
         }
       }
@@ -289,7 +293,10 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
       let matchedDishes: number | undefined = restDishByNormName.get(normGolden);
       if (matchedDishes === undefined) {
         for (const [normName, count] of restDishByNormName.entries()) {
-          if (normName.includes(normGolden) || normGolden.includes(normName)) {
+          if (
+            normName.includes(normGolden) ||
+            (normName.length >= 4 && normGolden.includes(normName))
+          ) {
             matchedDishes = Math.max(matchedDishes ?? 0, count);
           }
         }
@@ -339,37 +346,47 @@ export function runServerTier0Subprocess(
   maxBudgetUsd?: number,
   repoRoot?: string,
 ): Tier0EvalSubprocessRecord {
-  const root = repoRoot ?? path.resolve(process.cwd(), '..');
+  const root = repoRoot ?? resolveDefaultRepoRoot();
   const scriptPath = path.join(root, 'server', 'src', 'eval', 'runTier0Eval.ts');
   if (!fs.existsSync(scriptPath)) {
     throw new Error(`Server Tier 0 eval script not found at ${scriptPath}`);
   }
 
-  const tsxBin = path.join(root, 'node_modules', '.bin', 'tsx');
-  const cmd = fs.existsSync(tsxBin) ? tsxBin : 'npx';
-  const args = [
-    ...(fs.existsSync(tsxBin) ? [] : ['tsx']),
-    scriptPath,
-    '--db',
-    path.resolve(dbPath),
-    '--record-json',
-    '--no-save',
-    ...(offline ? ['--skip-llm'] : []),
-    ...(maxBudgetUsd !== undefined ? ['--max-budget-usd', String(maxBudgetUsd)] : []),
-  ];
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-index-gate-record-'));
+  const recordOutPath = path.join(tmpDir, 'record.json');
+  try {
+    const tsxBin = path.join(root, 'node_modules', '.bin', 'tsx');
+    const cmd = fs.existsSync(tsxBin) ? tsxBin : 'npx';
+    const args = [
+      ...(fs.existsSync(tsxBin) ? [] : ['tsx']),
+      scriptPath,
+      '--db',
+      path.resolve(dbPath),
+      '--record-out',
+      recordOutPath,
+      '--no-save',
+      ...(offline ? ['--skip-llm'] : []),
+      ...(maxBudgetUsd !== undefined ? ['--max-budget-usd', String(maxBudgetUsd)] : []),
+    ];
 
-  const stdout = execFileSync(cmd, args, {
-    cwd: path.join(root, 'server'),
-    encoding: 'utf8',
-    maxBuffer: 10 * 1024 * 1024,
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
+    execFileSync(cmd, args, {
+      cwd: path.join(root, 'server'),
+      encoding: 'utf8',
+      maxBuffer: 10 * 1024 * 1024,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
 
-  const parsed = JSON.parse(stdout.trim()) as Tier0EvalSubprocessRecord;
-  if (!parsed || typeof parsed.metrics !== 'object') {
-    throw new Error('Server Tier 0 eval subprocess returned invalid EvalRunRecord JSON');
+    if (!fs.existsSync(recordOutPath)) {
+      throw new Error('Server Tier 0 eval subprocess did not write record JSON output');
+    }
+    const parsed = JSON.parse(fs.readFileSync(recordOutPath, 'utf8')) as Tier0EvalSubprocessRecord;
+    if (!parsed || typeof parsed.metrics !== 'object') {
+      throw new Error('Server Tier 0 eval subprocess returned invalid EvalRunRecord JSON');
+    }
+    return parsed;
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   }
-  return parsed;
 }
 
 export function runIndexGate(options: RunIndexGateOptions): IndexGateReport {
@@ -437,8 +454,16 @@ export function runIndexGate(options: RunIndexGateOptions): IndexGateReport {
         runServerTier0Subprocess(dbPath, isOff, budget, options.repoRoot));
 
     const candidateRec = runner(options.candidatePath, offline, options.maxBudgetUsd);
+    const remainingBudgetUsd =
+      options.maxBudgetUsd !== undefined
+        ? Math.max(
+            0,
+            Math.round((options.maxBudgetUsd - (candidateRec.estimatedCostUsd ?? 0)) * 1_000_000) /
+              1_000_000,
+          )
+        : undefined;
     const prodRec = options.prodPath
-      ? runner(options.prodPath, offline, options.maxBudgetUsd)
+      ? runner(options.prodPath, offline, remainingBudgetUsd)
       : null;
 
     const cfFailures: string[] = [];

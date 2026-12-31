@@ -58,16 +58,28 @@ jobs:
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Pull production SQLite menu index and eval history from S3
+        id: pull_s3
         run: |
           mkdir -p "$PWD/eval-results" "$PWD/tmp-index"
           aws s3 cp "s3://${INDEX_BUCKET}/${INDEX_KEY}" "$PWD/tmp-index/scc-menus-compact.db"
-          aws s3 cp "s3://${INDEX_BUCKET}/${HISTORY_KEY}" "$PWD/eval-results/eval-history.jsonl" || touch "$PWD/eval-results/eval-history.jsonl"
+          if aws s3api head-object --bucket "${INDEX_BUCKET}" --key "${HISTORY_KEY}" >/dev/null 2>&1; then
+            aws s3 cp "s3://${INDEX_BUCKET}/${HISTORY_KEY}" "$PWD/eval-results/eval-history.jsonl"
+          else
+            HEAD_ERR=$(aws s3api head-object --bucket "${INDEX_BUCKET}" --key "${HISTORY_KEY}" 2>&1 || true)
+            if echo "$HEAD_ERR" | grep -qE '404|Not Found|NoSuchKey'; then
+              touch "$PWD/eval-results/eval-history.jsonl"
+            else
+              echo "Unexpected error checking s3://${INDEX_BUCKET}/${HISTORY_KEY}: $HEAD_ERR" >&2
+              exit 1
+            fi
+          fi
 
       - name: 1. Stage B 30-pair Bedrock Drift Monitor
         id: drift
         continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
         run: |
-          BUDGET="${{ inputs.max_budget_usd || '0.50' }}"
           npm run eval:drift -- \
             --strict \
             --max-budget-usd "$BUDGET" \
@@ -77,8 +89,9 @@ jobs:
       - name: 2. Layer 1 Query & Vibe Expansion Eval (current-pipeline only, zero Places API)
         id: layer1
         continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
         run: |
-          BUDGET="${{ inputs.max_budget_usd || '0.50' }}"
           npm run eval -- \
             --current-only \
             --strict \
@@ -89,10 +102,12 @@ jobs:
       - name: 3. Tier 0 Real-DB Precision/Recall + Pooled qrels (2B)
         id: tier0
         continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
+          JUDGE_QRELS: ${{ inputs.judge_qrels != false }}
         run: |
-          BUDGET="${{ inputs.max_budget_usd || '0.50' }}"
           JUDGE_FLAG=""
-          if [ "${{ inputs.judge_qrels || 'true' }}" = "true" ]; then
+          if [ "$JUDGE_QRELS" = "true" ]; then
             JUDGE_FLAG="--judge-qrels"
           fi
           npm run eval:tier0 -- \
@@ -107,8 +122,9 @@ jobs:
       - name: 4. Sampled Online LLM-as-Judge Auditor on S3 Telemetry (4C)
         id: online_judge
         continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
         run: |
-          BUDGET="${{ inputs.max_budget_usd || '0.50' }}"
           npm run eval:online-judge -- \
             --s3-bucket "${INDEX_BUCKET}" \
             --s3-prefix "telemetry/" \
@@ -119,7 +135,7 @@ jobs:
             --step-summary
 
       - name: Regenerate static SVG dashboard & sync history to S3 (6B)
-        if: always()
+        if: always() && steps.pull_s3.outcome == 'success'
         run: |
           npm run eval:dashboard -- \
             --history "$PWD/eval-results/eval-history.jsonl" \

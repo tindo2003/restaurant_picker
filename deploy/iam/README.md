@@ -41,7 +41,7 @@ Copy the resulting Role ARN (`arn:aws:iam::236553837104:role/DishMapGitHubEvalRo
 - Name: `AWS_EVAL_ROLE_ARN`
 - Value: `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole`
 
-> Note: Weekly `live-eval.yml` is **Bedrock-only** and does NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets.
+> Note: Weekly `live-eval.yml` is **Bedrock-only** and does NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets. The OIDC trust policy is scoped strictly to `refs/heads/main`.
 
 ## 3. Grant the Existing EC2 Instance Profile `s3:PutObject` on `telemetry/*`
 
@@ -54,4 +54,4 @@ aws iam put-role-policy \
   --policy-document file://deploy/iam/ec2-telemetry-s3-policy.json
 ```
 
-On the EC2 host (`.env` or systemd `Environment=`), ensure telemetry export is enabled (enabled automatically when `LOCAL_MENU_DB_S3_BUCKET` is set, or override via `TELEMETRY_S3_BUCKET` / `TELEMETRY_S3_PREFIX=telemetry/`).
+On the EC2 host (`.env` or systemd `Environment=`), ensure `USE_AWS_IAM_ROLE=true` is set (required so the server uses the EC2 Instance Profile without static AWS keys). Telemetry export is then enabled automatically when `LOCAL_MENU_DB_S3_URI` is configured, or you can override the destination via `TELEMETRY_S3_BUCKET` / `TELEMETRY_S3_PREFIX=telemetry/`.

@@ -14,6 +14,8 @@ import { startInProcessTelemetryExporter } from './services/telemetryExporter.js
 
 async function startServer(): Promise<void> {
   const app = express();
+  // Trust the immediate reverse proxy (nginx/Caddy/ALB on EC2) so req.ip is per-client
+  app.set('trust proxy', 1);
 
   app.use(cors());
   app.use(express.json());

@@ -136,7 +136,10 @@ async function runSseProbe(
     url.searchParams.set('radius', String(probe.radiusMiles));
 
     const res = await fetch(url.toString(), {
-      headers: { Accept: 'text/event-stream' },
+      headers: {
+        Accept: 'text/event-stream',
+        'X-DishMap-Canary': '1',
+      },
       signal: controller.signal,
     });
     if (!res.ok) {

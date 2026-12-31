@@ -26,7 +26,7 @@ export interface OnlineJudgeSampleResult {
   widened: boolean;
   isReformulation: boolean;
   clickCount: number;
-  grade: QrelGrade;
+  grade: QrelGrade | null;
   reason: string;
   judgeModel: string;
   topDishes: SearchTelemetryRecord['topDishes'];
@@ -37,24 +37,35 @@ export async function loadTelemetryFromS3(params: {
   prefix: string;
   days: number;
   region?: string;
+  s3Client?: S3Client;
 }): Promise<SearchTelemetryRecord[]> {
-  const client = new S3Client({ region: params.region ?? config.awsS3Region });
+  const client = params.s3Client ?? new S3Client({ region: params.region ?? config.awsS3Region });
   const prefix = params.prefix.endsWith('/') ? params.prefix : `${params.prefix}/`;
   const cutoffIso = new Date(Date.now() - params.days * 24 * 60 * 60 * 1000)
     .toISOString()
     .slice(0, 10);
 
-  const listRes = await client.send(
-    new ListObjectsV2Command({ Bucket: params.bucket, Prefix: prefix }),
-  );
-  const keys = (listRes.Contents ?? [])
-    .map((o) => o.Key)
-    .filter((k): k is string => Boolean(k && k.endsWith('.jsonl')))
-    .filter((k) => {
+  const keys: string[] = [];
+  let continuationToken: string | undefined;
+  do {
+    const listRes = await client.send(
+      new ListObjectsV2Command({
+        Bucket: params.bucket,
+        Prefix: prefix,
+        StartAfter: `${prefix}${cutoffIso}`,
+        ContinuationToken: continuationToken,
+      }),
+    );
+    for (const obj of listRes.Contents ?? []) {
+      const k = obj.Key;
+      if (!k || !k.endsWith('.jsonl')) continue;
       const base = path.basename(k, '.jsonl');
-      return base >= cutoffIso;
-    })
-    .sort();
+      if (base >= cutoffIso) keys.push(k);
+    }
+    continuationToken = listRes.IsTruncated ? listRes.NextContinuationToken : undefined;
+  } while (continuationToken);
+
+  keys.sort();
 
   const byId = new Map<string, SearchTelemetryRecord>();
   for (const key of keys) {
@@ -144,7 +155,7 @@ export function selectPriorityTelemetrySample(
 }
 
 export type OnlineSearchJudgeFn = (row: SearchTelemetryRecord) => Promise<{
-  grade: QrelGrade;
+  grade: QrelGrade | null;
   reason: string;
   modelId: string;
 }>;
@@ -156,9 +167,9 @@ interface RawOnlineJudgeJson {
 
 export async function defaultOnlineSearchJudge(
   row: SearchTelemetryRecord,
-): Promise<{ grade: QrelGrade; reason: string; modelId: string }> {
+): Promise<{ grade: QrelGrade | null; reason: string; modelId: string }> {
   if (!isBedrockConfigured()) {
-    return { grade: 2, reason: 'Bedrock unconfigured', modelId: 'unconfigured' };
+    return { grade: null, reason: 'Bedrock unconfigured', modelId: 'unconfigured' };
   }
 
   const dishesText = row.topDishes
@@ -194,7 +205,9 @@ export async function defaultOnlineSearchJudge(
     },
   );
   const rawGrade = Number(res?.data?.grade);
-  const grade: QrelGrade = [0, 1, 2, 3].includes(rawGrade) ? (rawGrade as QrelGrade) : 0;
+  const grade: QrelGrade | null = [0, 1, 2, 3].includes(rawGrade)
+    ? (rawGrade as QrelGrade)
+    : null;
   return {
     grade,
     reason: String(res?.data?.reason ?? 'Judge unavailable').slice(0, 140),
@@ -245,20 +258,30 @@ export async function runOnlineJudgeAudit(options: {
   );
 
   const count = samples.length;
+  const judgedSamples = samples.filter(
+    (s): s is OnlineJudgeSampleResult & { grade: QrelGrade } => s.grade !== null,
+  );
+  const judgedCount = judgedSamples.length;
+  const unjudgedCount = count - judgedCount;
   const avgRelevanceGrade =
-    count > 0
-      ? Math.round((samples.reduce((s, x) => s + x.grade, 0) / count) * 100) / 100
+    judgedCount > 0
+      ? Math.round(
+          (judgedSamples.reduce((s, x) => s + x.grade, 0) / judgedCount) * 100,
+        ) / 100
       : 3;
-  const irrelevantCount = samples.filter((s) => s.grade === 0).length;
+  const irrelevantCount = judgedSamples.filter((s) => s.grade === 0).length;
   const irrelevantRatePct =
-    count > 0 ? Math.round((irrelevantCount / count) * 1000) / 10 : 0;
+    judgedCount > 0 ? Math.round((irrelevantCount / judgedCount) * 1000) / 10 : 0;
 
   const warnings: string[] = [];
-  if (count > 0 && avgRelevanceGrade < 2.0) {
+  if (judgedCount > 0 && avgRelevanceGrade < 2.0) {
     warnings.push(`Online judge avg grade ${avgRelevanceGrade}/3 < 2.0`);
   }
-  if (count > 0 && irrelevantRatePct > 15) {
+  if (judgedCount > 0 && irrelevantRatePct > 15) {
     warnings.push(`Online judge irrelevant rate ${irrelevantRatePct}% > 15%`);
+  }
+  if (unjudgedCount > 0) {
+    warnings.push(`${unjudgedCount}/${count} sampled search(es) could not be graded by judge`);
   }
 
   const { gitSha, gitBranch } = resolveGitInfo(config.repoRoot);
@@ -266,13 +289,16 @@ export async function runOnlineJudgeAudit(options: {
     id: `online-${s.searchId.slice(0, 8)}`,
     query: s.query,
     category: s.searchSource,
-    passed: s.grade >= 2,
+    passed: s.grade === null ? true : s.grade >= 2,
     metrics: {
-      grade: s.grade,
+      ...(s.grade !== null ? { grade: s.grade } : {}),
+      judged: s.grade !== null ? 1 : 0,
       confirmedCount: s.confirmedCount,
       clickCount: s.clickCount,
     },
-    failures: s.grade < 2 ? [`Grade ${s.grade}/3: ${s.reason}`] : undefined,
+    failures:
+      s.grade !== null && s.grade < 2 ? [`Grade ${s.grade}/3: ${s.reason}`] : undefined,
+    warnings: s.grade === null ? [`Unjudged: ${s.reason}`] : undefined,
   }));
 
   const record: EvalRunRecord = {
@@ -286,6 +312,8 @@ export async function runOnlineJudgeAudit(options: {
     metrics: {
       totalTelemetryRows: options.rows.length,
       sampledCount: count,
+      judgedCount,
+      unjudgedCount,
       avgRelevanceGrade,
       irrelevantCount,
       irrelevantRatePct,
@@ -297,15 +325,15 @@ export async function runOnlineJudgeAudit(options: {
     cases,
   };
 
-  if (options.appendHistoryPath && count > 0) {
+  if (options.appendHistoryPath && judgedCount > 0) {
     appendHistoryJsonl(options.appendHistoryPath, record);
   }
 
-  const lowest = [...samples].sort((a, b) => a.grade - b.grade).slice(0, 10);
+  const lowest = [...judgedSamples].sort((a, b) => a.grade - b.grade).slice(0, 10);
   const lines: string[] = [];
   lines.push('### Online LLM-as-Judge Audit (4C)');
   lines.push(
-    `- **Telemetry Pool:** ${options.rows.length} rows | **Sampled:** ${count} | **Avg Grade:** **${count > 0 ? `${avgRelevanceGrade}/3` : 'n/a'}** | **Irrelevant (0/3):** ${irrelevantCount} (${irrelevantRatePct}%) | **Cost:** \`$${usage.estimatedCostUsd.toFixed(4)}\``,
+    `- **Telemetry Pool:** ${options.rows.length} rows | **Sampled:** ${count} (${judgedCount} judged${unjudgedCount > 0 ? `, ${unjudgedCount} unjudged` : ''}) | **Avg Grade:** **${judgedCount > 0 ? `${avgRelevanceGrade}/3` : 'n/a'}** | **Irrelevant (0/3):** ${irrelevantCount} (${irrelevantRatePct}%) | **Cost:** \`$${usage.estimatedCostUsd.toFixed(4)}\``,
   );
   lines.push('');
 

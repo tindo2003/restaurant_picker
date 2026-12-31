@@ -8,12 +8,14 @@ import {
   evaluateIndexStructuralInvariants,
   formatIndexGateReport,
   runIndexGate,
+  runServerTier0Subprocess,
   type Tier0EvalSubprocessRecord,
 } from './eval/indexGate.js';
 
 function createTempIndexDb(options: {
   withDuplicates?: boolean;
   withWrongCity?: boolean;
+  withLegitCityNameBrand?: boolean;
   missingEmbeddings?: boolean;
   missingVibeCues?: boolean;
 } = {}): { dbPath: string; cleanup: () => void } {
@@ -72,10 +74,14 @@ function createTempIndexDb(options: {
        VALUES (?, 'SAN JOSE', ?, ?, ?) RETURNING id`,
     )
     .get(
-      'Bui Vien',
+      options.withLegitCityNameBrand ? 'NEW YORK STYLE PIZZA' : 'Bui Vien',
       37.3316,
       -121.8568,
-      options.withWrongCity ? 'https://boston-pho-example.com/menu' : 'https://eatbuivien.com/menu',
+      options.withWrongCity
+        ? 'https://www.phopasteurboston.net/menu-boston.html'
+        : options.withLegitCityNameBrand
+          ? 'https://www.newyorkstylepizza.com/menu'
+          : 'https://eatbuivien.com/menu',
     ) as { id: number };
 
   const dishes = [
@@ -182,26 +188,58 @@ describe('Indexer Counterfactual Release Gate (3B)', () => {
     }
   });
 
-  it('blocks counterfactual promotion when candidate introduces FP traps or drops recall > 1 query vs prod', () => {
+  it('does not false-positive on legitimate Bay Area brands whose name contains a US city (e.g. New York Style Pizza)', () => {
+    const legit = createTempIndexDb({ withLegitCityNameBrand: true });
+    try {
+      const s = evaluateIndexStructuralInvariants(legit.dbPath);
+      assert.equal(s.unquarantinedWrongCity, 0);
+      const report = runIndexGate({
+        candidatePath: legit.dbPath,
+        structuralOnly: true,
+      });
+      assert.equal(report.passed, true);
+    } finally {
+      legit.cleanup();
+    }
+  });
+
+  it('blocks counterfactual promotion when candidate introduces FP traps, drops recall > 1 query, and deducts candidate spend from prod budget', () => {
     const cand = createTempIndexDb();
     const prod = createTempIndexDb();
+    const budgetsSeen: Array<number | undefined> = [];
     try {
       const report = runIndexGate({
         candidatePath: cand.dbPath,
         prodPath: prod.dbPath,
         offline: false,
-        runTier0Fn: (dbPath) =>
-          dbPath === cand.dbPath
+        maxBudgetUsd: 0.5,
+        runTier0Fn: (dbPath, _offline, budget) => {
+          budgetsSeen.push(budget);
+          return dbPath === cand.dbPath
             ? mockTier0({ totalConfirmedTrapHits: 2, expectedSignalRecallPct: 80, mrrAt5: 0.85 })
-            : mockTier0({ totalConfirmedTrapHits: 0, expectedSignalRecallPct: 95, mrrAt5: 0.92 }),
+            : mockTier0({ totalConfirmedTrapHits: 0, expectedSignalRecallPct: 95, mrrAt5: 0.92 });
+        },
       });
       assert.equal(report.passed, false);
       assert.ok(report.failures.some((f) => f.includes('false-positive trap')));
       assert.ok(report.failures.some((f) => f.includes('recall dropped')));
       assert.ok(report.warnings.some((w) => w.includes('MRR@5 dropped')));
+      assert.deepEqual(budgetsSeen, [0.5, 0.46]);
     } finally {
       cand.cleanup();
       prod.cleanup();
+    }
+  });
+
+  it('runServerTier0Subprocess parses EvalRunRecord JSON cleanly via --record-out despite stdout logs', () => {
+    const clean = createTempIndexDb();
+    try {
+      const rec = runServerTier0Subprocess(clean.dbPath, true);
+      assert.equal(rec.suite, 'tier0-real-db');
+      assert.equal(typeof rec.metrics.totalCases, 'number');
+      assert.ok(rec.metrics.totalCases > 0);
+    } finally {
+      clean.cleanup();
     }
   });
 });

@@ -112,7 +112,7 @@ function createEmptyUsageSummary(): BedrockUsageSummary {
   };
 }
 
-function assertWithinBudget(): void {
+export function assertWithinBedrockBudget(): void {
   const scope = usageScopeStorage.getStore();
   if (
     scope &&
@@ -126,6 +126,8 @@ function assertWithinBudget(): void {
     );
   }
 }
+
+const assertWithinBudget = assertWithinBedrockBudget;
 
 export function recordBedrockUsage(
   modelId: string,
@@ -160,9 +162,13 @@ export function recordBedrockUsage(
 export function getActiveBedrockUsage(): BedrockUsageSummary | null {
   const scope = usageScopeStorage.getStore();
   if (!scope) return null;
+  const byModelCopy: Record<string, BedrockUsageByModel> = {};
+  for (const [modelId, stats] of Object.entries(scope.summary.byModel)) {
+    byModelCopy[modelId] = { ...stats };
+  }
   return {
     ...scope.summary,
-    byModel: { ...scope.summary.byModel },
+    byModel: byModelCopy,
   };
 }
 

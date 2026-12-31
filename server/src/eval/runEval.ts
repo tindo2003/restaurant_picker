@@ -13,6 +13,8 @@ import type {
 import { config } from '../config.js';
 import { DishCacheDb } from '../db/cache.js';
 import {
+  assertWithinBedrockBudget,
+  BedrockBudgetExceededError,
   recordBedrockUsage,
   runWithBedrockUsageScope,
 } from '../services/bedrock.js';
@@ -178,6 +180,7 @@ async function invokeModelForExpansion(
   const { systemPrompt, userPrompt } = buildExpansionPrompt(query);
   const t0 = Date.now();
   try {
+    assertWithinBedrockBudget();
     const res = await sendWithThrottleRetry(() =>
       bedrock.send(
         new ConverseCommand({
@@ -209,6 +212,7 @@ async function invokeModelForExpansion(
       outputTokens,
     };
   } catch (err) {
+    if (err instanceof BedrockBudgetExceededError) throw err;
     return {
       parsed: null,
       rawText: '',
@@ -263,6 +267,7 @@ async function judgeExpansion(
   ].join('\n');
 
   try {
+    assertWithinBedrockBudget();
     const res = await sendWithThrottleRetry(
       () =>
         bedrock.send(
@@ -289,7 +294,8 @@ async function judgeExpansion(
         reason: String(parsed.reason ?? '').slice(0, 160),
       };
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof BedrockBudgetExceededError) throw err;
     // fallback below
   }
   return { score: 0, reason: 'Judge unavailable' };

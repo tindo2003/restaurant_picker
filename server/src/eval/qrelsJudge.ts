@@ -198,11 +198,13 @@ export async function defaultBedrockQrelJudge(params: {
   return { grades, modelId: res.modelId, costUsd: res.estimatedCostUsd };
 }
 
-export function computeQrelsNdcgAt10(grades: QrelGrade[]): number {
+export function computeQrelsNdcgAt10(grades: ReadonlyArray<QrelGrade | null>): number {
   const top = grades.slice(0, 10);
-  if (top.length === 0) return 0;
+  if (top.length === 0 || top.every((g) => g === null)) return 0;
+  // Preserve actual ranked positions (unjudged slots contribute 0 gain rather than
+  // shifting lower-ranked judged items up to rank 1).
   const dcg = top.reduce<number>(
-    (sum, g, idx) => sum + (Math.pow(2, g) - 1) / Math.log2(idx + 2),
+    (sum, g, idx) => sum + (g !== null ? (Math.pow(2, g) - 1) / Math.log2(idx + 2) : 0),
     0,
   );
   const idealDcg = top.reduce<number>(
@@ -225,94 +227,98 @@ export async function scoreTier0WithQrels(params: {
   let newlyJudgedPairs = 0;
   let judgedPairs = 0;
 
-  const { result: perCase, usage } = await runWithBedrockUsageScope(
-    async () => {
-      const out: QrelsScoreResult['perCase'] = [];
+  let perCase: QrelsScoreResult['perCase'];
+  let usage: { estimatedCostUsd: number };
+  try {
+    const scoped = await runWithBedrockUsageScope(
+      async () => {
+        const out: QrelsScoreResult['perCase'] = [];
 
-      for (const tc of params.cases) {
-        const dishes = tc.topDishes.filter((d) => d.signatureHash).slice(0, 10);
-        if (dishes.length === 0) {
+        for (const tc of params.cases) {
+          const dishes = tc.topDishes.filter((d) => d.signatureHash).slice(0, 10);
+          if (dishes.length === 0) {
+            out.push({
+              caseId: tc.caseId,
+              query: tc.query,
+              precisionAt5: tc.category === 'abstention' ? 1 : 0,
+              ndcgAt10: tc.category === 'abstention' ? 1 : 0,
+              grades: [],
+            });
+            continue;
+          }
+
+          const unseen: QrelsCandidateDish[] = [];
+          const seenInBatch = new Set<string>();
+          for (const d of dishes) {
+            const key = makeQrelKey(tc.query, d.signatureHash);
+            if (!store.entries[key] && !seenInBatch.has(d.signatureHash)) {
+              seenInBatch.add(d.signatureHash);
+              unseen.push(d);
+            }
+          }
+
+          if (params.judgeMissing && unseen.length > 0) {
+            const judged = await judgeFn({
+              query: tc.query,
+              category: tc.category,
+              dishes: unseen,
+            });
+            const nowIso = new Date().toISOString();
+            for (const d of unseen) {
+              const verdict = judged.grades.get(d.signatureHash);
+              if (verdict) {
+                const key = makeQrelKey(tc.query, d.signatureHash);
+                store.entries[key] = {
+                  grade: verdict.grade,
+                  reason: verdict.reason,
+                  judgeModel: judged.modelId,
+                  rubricVersion: QRELS_RUBRIC_VERSION,
+                  dishName: d.dishName,
+                  judgedAt: nowIso,
+                };
+                newlyJudgedPairs += 1;
+              }
+            }
+          }
+
+          const dishGrades: Array<{ dishName: string; grade: QrelGrade | null }> = dishes.map(
+            (d) => {
+              const entry = store.entries[makeQrelKey(tc.query, d.signatureHash)];
+              if (entry) judgedPairs += 1;
+              return { dishName: d.dishName, grade: entry ? entry.grade : null };
+            },
+          );
+
+          const top5Judged = dishGrades.slice(0, 5).filter((g) => g.grade !== null);
+          const precisionAt5 =
+            top5Judged.length > 0
+              ? Math.round(
+                  (top5Judged.filter((g) => (g.grade ?? 0) >= 2).length / top5Judged.length) *
+                    10000,
+                ) / 10000
+              : 0;
+          const ndcgAt10 = computeQrelsNdcgAt10(dishGrades.map((g) => g.grade));
+
           out.push({
             caseId: tc.caseId,
             query: tc.query,
-            precisionAt5: tc.category === 'abstention' ? 1 : 0,
-            ndcgAt10: tc.category === 'abstention' ? 1 : 0,
-            grades: [],
+            precisionAt5,
+            ndcgAt10,
+            grades: dishGrades,
           });
-          continue;
         }
 
-        const unseen: QrelsCandidateDish[] = [];
-        const seenInBatch = new Set<string>();
-        for (const d of dishes) {
-          const key = makeQrelKey(tc.query, d.signatureHash);
-          if (!store.entries[key] && !seenInBatch.has(d.signatureHash)) {
-            seenInBatch.add(d.signatureHash);
-            unseen.push(d);
-          }
-        }
-
-        if (params.judgeMissing && unseen.length > 0) {
-          const judged = await judgeFn({
-            query: tc.query,
-            category: tc.category,
-            dishes: unseen,
-          });
-          const nowIso = new Date().toISOString();
-          for (const d of unseen) {
-            const verdict = judged.grades.get(d.signatureHash);
-            if (verdict) {
-              const key = makeQrelKey(tc.query, d.signatureHash);
-              store.entries[key] = {
-                grade: verdict.grade,
-                reason: verdict.reason,
-                judgeModel: judged.modelId,
-                rubricVersion: QRELS_RUBRIC_VERSION,
-                dishName: d.dishName,
-                judgedAt: nowIso,
-              };
-              newlyJudgedPairs += 1;
-            }
-          }
-        }
-
-        const dishGrades: Array<{ dishName: string; grade: QrelGrade | null }> = dishes.map(
-          (d) => {
-            const entry = store.entries[makeQrelKey(tc.query, d.signatureHash)];
-            if (entry) judgedPairs += 1;
-            return { dishName: d.dishName, grade: entry ? entry.grade : null };
-          },
-        );
-
-        const top5Judged = dishGrades.slice(0, 5).filter((g) => g.grade !== null);
-        const precisionAt5 =
-          top5Judged.length > 0
-            ? Math.round(
-                (top5Judged.filter((g) => (g.grade ?? 0) >= 2).length / top5Judged.length) *
-                  10000,
-              ) / 10000
-            : 0;
-        const concreteGrades = dishGrades
-          .filter((g) => g.grade !== null)
-          .map((g) => g.grade as QrelGrade);
-        const ndcgAt10 = computeQrelsNdcgAt10(concreteGrades);
-
-        out.push({
-          caseId: tc.caseId,
-          query: tc.query,
-          precisionAt5,
-          ndcgAt10,
-          grades: dishGrades,
-        });
-      }
-
-      return out;
-    },
-    { maxBudgetUsd: params.maxBudgetUsd },
-  );
-
-  if (newlyJudgedPairs > 0) {
-    saveQrelsStore(params.qrelsPath, store);
+        return out;
+      },
+      { maxBudgetUsd: params.maxBudgetUsd },
+    );
+    perCase = scoped.result;
+    usage = scoped.usage;
+  } finally {
+    // Persist any newly paid frontier-judge grades even if a later case hits the budget cap
+    if (newlyJudgedPairs > 0) {
+      saveQrelsStore(params.qrelsPath, store);
+    }
   }
 
   const scoredCases = perCase.filter(

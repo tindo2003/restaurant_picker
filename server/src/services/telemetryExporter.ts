@@ -39,9 +39,24 @@ export function groupTelemetryByUtcDay(
   return byDay;
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+/**
+ * Returns the UTC midnight timestamp (`00:00:00.000Z`) `daysAgo` calendar days before `nowMs`.
+ * Aligning exports to UTC day boundaries prevents partial-day S3 overwrites.
+ */
+export function getUtcDayStartMs(nowMs = Date.now(), daysAgo = 0): number {
+  const d = new Date(nowMs);
+  return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate() - daysAgo);
+}
+
 export async function exportTelemetrySnapshotToS3(
   cache: DishCacheStore,
-  options: TelemetryExportOptions & { lookbackDays?: number; s3Client?: S3Client } = {},
+  options: TelemetryExportOptions & {
+    lookbackDays?: number;
+    nowMs?: number;
+    s3Client?: S3Client;
+  } = {},
 ): Promise<{
   status: 'exported' | 'skipped' | 'empty' | 'error';
   uploadedKeys: string[];
@@ -52,7 +67,7 @@ export async function exportTelemetrySnapshotToS3(
   const prunedRows = cache.pruneExpiredRows(options.retentionDays ?? 30);
   const { bucket, prefix, region } = resolveTelemetryS3Config(options);
 
-  if (!bucket || !config.hasAwsCredentials) {
+  if (!bucket || (!options.s3Client && !config.hasAwsCredentials)) {
     return {
       status: 'skipped',
       uploadedKeys: [],
@@ -61,10 +76,24 @@ export async function exportTelemetrySnapshotToS3(
     };
   }
 
-  const lookbackDays = options.lookbackDays ?? 2;
-  const sinceMs = Date.now() - lookbackDays * 24 * 60 * 60 * 1000;
-  const rows = cache.getTelemetryRowsForExport(sinceMs, 5000);
-  if (rows.length === 0) {
+  const nowMs = options.nowMs ?? Date.now();
+  const lookbackDays = Math.max(0, Math.floor(options.lookbackDays ?? 2));
+  const byDay = new Map<string, SearchTelemetryRecord[]>();
+  let totalRows = 0;
+
+  // Query each complete UTC day window [dayStart, dayEnd) separately so the oldest boundary day
+  // is never truncated mid-day and no single-query LIMIT can drop newer days.
+  for (let offset = lookbackDays; offset >= 0; offset -= 1) {
+    const dayStartMs = getUtcDayStartMs(nowMs, offset);
+    const dayEndMs = dayStartMs + MS_PER_DAY;
+    const dayRows = cache.getTelemetryRowsForExport(dayStartMs, 20_000, dayEndMs);
+    if (dayRows.length === 0) continue;
+    const dayKey = new Date(dayStartMs).toISOString().slice(0, 10);
+    byDay.set(dayKey, dayRows);
+    totalRows += dayRows.length;
+  }
+
+  if (totalRows === 0) {
     return {
       status: 'empty',
       uploadedKeys: [],
@@ -74,7 +103,6 @@ export async function exportTelemetrySnapshotToS3(
   }
 
   const client = options.s3Client ?? new S3Client({ region });
-  const byDay = groupTelemetryByUtcDay(rows);
   const uploadedKeys: string[] = [];
 
   try {
@@ -94,7 +122,7 @@ export async function exportTelemetrySnapshotToS3(
     return {
       status: 'exported',
       uploadedKeys,
-      rowCount: rows.length,
+      rowCount: totalRows,
       prunedRows,
     };
   } catch (err) {
@@ -103,7 +131,7 @@ export async function exportTelemetrySnapshotToS3(
     return {
       status: 'error',
       uploadedKeys,
-      rowCount: rows.length,
+      rowCount: totalRows,
       prunedRows,
       error: msg,
     };

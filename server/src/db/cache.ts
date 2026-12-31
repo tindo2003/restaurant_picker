@@ -186,7 +186,11 @@ export interface DishCacheStore {
   ): Promise<void>;
   recordSearchTelemetry(input: SearchTelemetryInput): { isReformulation: boolean };
   recordTelemetryClick(input: TelemetryClickInput): void;
-  getTelemetryRowsForExport(sinceMs: number, limit?: number): SearchTelemetryRecord[];
+  getTelemetryRowsForExport(
+    sinceMs: number,
+    limit?: number,
+    untilMs?: number,
+  ): SearchTelemetryRecord[];
   pruneExpiredRows(telemetryRetentionDays?: number): number;
   close(): void;
 }
@@ -817,7 +821,19 @@ export class DishCacheDb implements DishCacheStore {
       );
   }
 
-  getTelemetryRowsForExport(sinceMs: number, limit = 5000): SearchTelemetryRecord[] {
+  getTelemetryRowsForExport(
+    sinceMs: number,
+    limit = 5000,
+    untilMs?: number,
+  ): SearchTelemetryRecord[] {
+    const safeLimit = Math.max(1, Math.min(20000, limit));
+    const whereClause =
+      untilMs !== undefined
+        ? 'WHERE t.created_at >= ? AND t.created_at < ?'
+        : 'WHERE t.created_at >= ?';
+    const queryParams =
+      untilMs !== undefined ? [sinceMs, untilMs, safeLimit] : [sinceMs, safeLimit];
+
     const rows = this.db
       .prepare(
         `SELECT
@@ -828,11 +844,11 @@ export class DishCacheDb implements DishCacheStore {
            t.estimated_cost_usd, t.is_reformulation, t.top_dishes_json, t.created_at,
            (SELECT COUNT(*) FROM telemetry_clicks c WHERE c.search_id = t.search_id) AS click_count
          FROM search_telemetry t
-         WHERE t.created_at >= ?
+         ${whereClause}
          ORDER BY t.created_at ASC
          LIMIT ?`,
       )
-      .all(sinceMs, Math.max(1, Math.min(20000, limit))) as Array<{
+      .all(...queryParams) as Array<{
       search_id: string;
       query: string;
       normalized_query: string;

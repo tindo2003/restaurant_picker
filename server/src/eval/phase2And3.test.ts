@@ -7,10 +7,18 @@ import {
   roundCoordForPrivacy,
   type SearchTelemetryRecord,
 } from '../db/cache.js';
-import { groupTelemetryByUtcDay } from '../services/telemetryExporter.js';
+import {
+  exportTelemetrySnapshotToS3,
+  groupTelemetryByUtcDay,
+} from '../services/telemetryExporter.js';
+import { BedrockBudgetExceededError } from '../services/bedrock.js';
 import { mineFailureClusters } from './mineFailures.js';
 import { runOnlineJudgeAudit, selectPriorityTelemetrySample } from './onlineJudge.js';
-import { loadQrelsStore, scoreTier0WithQrels } from './qrelsJudge.js';
+import {
+  computeQrelsNdcgAt10,
+  loadQrelsStore,
+  scoreTier0WithQrels,
+} from './qrelsJudge.js';
 import { runStageBDriftEval } from './runStageBDrift.js';
 import { STAGE_B_DRIFT_PAIRS } from './stageBDriftDataset.js';
 
@@ -296,5 +304,142 @@ describe('Continuous Eval Phase 2 & 3 Suites', () => {
     expect(mined.clusters[0].normalizedQuery).toBe('stinky bamboo noodles');
     expect(mined.draftCases).toHaveLength(1);
     expect(mined.draftCases[0].id).toBe('mined-stinky-bamboo-noodles');
+
+    // Failed judge responses (grade: null) are tracked as unjudged, not 0/3 irrelevant
+    const unjudgedAudit = await runOnlineJudgeAudit({
+      rows: sampleRows,
+      sampleSize: 2,
+      judgeFn: async (row) =>
+        row.searchId === 's-good'
+          ? { grade: 3, reason: 'Exact match', modelId: 'deepseek.v3.2' }
+          : { grade: null, reason: 'Judge unavailable', modelId: 'failed' },
+    });
+    expect(unjudgedAudit.record.metrics.judgedCount).toBe(1);
+    expect(unjudgedAudit.record.metrics.unjudgedCount).toBe(1);
+    expect(unjudgedAudit.record.metrics.avgRelevanceGrade).toBe(3);
+    expect(unjudgedAudit.record.metrics.irrelevantCount).toBe(0);
+  });
+
+  it('exportTelemetrySnapshotToS3 aligns to UTC midnight so boundary days are never truncated', async () => {
+    let fakeNow = Date.parse('2026-12-28T01:00:00.000Z');
+    const cache = new DishCacheDb(':memory:', 7 * 86400_000, 86400_000, 900_000, () => fakeNow);
+    try {
+      const makeInput = (searchId: string, query: string) => ({
+        searchId,
+        tabSessionHash: null,
+        query,
+        lat: 37.34,
+        lng: -121.89,
+        requestedRadiusMiles: 5,
+        effectiveRadiusMiles: 5,
+        widened: false,
+        searchSource: 'local_index' as const,
+        confirmedCount: 2,
+        mentionedCount: 0,
+        similarCount: 0,
+        stageBOmissions: 0,
+        elapsedMs: 120,
+        bedrockCalls: 0,
+        placesCalls: 0,
+        estimatedCostUsd: 0,
+        topDishes: [{ restaurant: 'DiLac', dish: 'Sup Cua', tier: 'confirmed_menu' }],
+      });
+
+      // Early morning on Dec 28 (01:00 UTC) and evening on Dec 28 (20:00 UTC)
+      cache.recordSearchTelemetry(makeInput('s-early', 'pho'));
+      fakeNow = Date.parse('2026-12-28T20:00:00.000Z');
+      cache.recordSearchTelemetry(makeInput('s-late', 'sup cua'));
+
+      const uploaded = new Map<string, string>();
+      const mockS3 = {
+        send: async (cmd: { input?: { Key?: string; Body?: string } }) => {
+          if (cmd.input?.Key && typeof cmd.input.Body === 'string') {
+            uploaded.set(cmd.input.Key, cmd.input.Body);
+          }
+          return {};
+        },
+      };
+
+      // Export at 18:00 UTC on Dec 30 with lookbackDays=2 -> must include BOTH 01:00 and 20:00 rows from Dec 28
+      const res = await exportTelemetrySnapshotToS3(cache, {
+        bucket: 'test-bucket',
+        prefix: 'telemetry/',
+        lookbackDays: 2,
+        nowMs: Date.parse('2026-12-30T18:00:00.000Z'),
+        s3Client: mockS3 as never,
+      });
+      expect(res.status).toBe('exported');
+      expect(res.rowCount).toBe(2);
+      const dec28Lines = (uploaded.get('telemetry/2026-12-28.jsonl') ?? '')
+        .trim()
+        .split('\n');
+      expect(dec28Lines).toHaveLength(2);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('qrelsJudge persists earlier judgments on mid-run budget errors and preserves rank positions for unjudged slots', async () => {
+    expect(computeQrelsNdcgAt10([null, 3])).toBeLessThan(0.5);
+    expect(computeQrelsNdcgAt10([null, null])).toBe(0);
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-qrels-budget-'));
+    try {
+      const qrelsPath = path.join(dir, 'tier0-qrels.json');
+      let calls = 0;
+      await expect(
+        scoreTier0WithQrels({
+          qrelsPath,
+          judgeMissing: true,
+          cases: [
+            {
+              caseId: 'case-1',
+              query: 'sup cua',
+              category: 'exact_dish',
+              topDishes: [
+                {
+                  restaurant: 'DiLac',
+                  dishName: 'Sup Mang Cua',
+                  canonicalName: 'Sup Cua',
+                  description: null,
+                  signatureHash: 'sig-1',
+                },
+              ],
+            },
+            {
+              caseId: 'case-2',
+              query: 'pho',
+              category: 'exact_dish',
+              topDishes: [
+                {
+                  restaurant: 'Pho Ha Noi',
+                  dishName: 'Pho Tai',
+                  canonicalName: 'Pho',
+                  description: null,
+                  signatureHash: 'sig-2',
+                },
+              ],
+            },
+          ],
+          judgeFn: async () => {
+            calls += 1;
+            if (calls === 2) {
+              throw new BedrockBudgetExceededError(0.51, 0.5);
+            }
+            return {
+              grades: new Map([['sig-1', { grade: 3, reason: 'Exact match' }]]),
+              modelId: 'deepseek.v3.2',
+              costUsd: 0.001,
+            };
+          },
+        }),
+      ).rejects.toThrow(BedrockBudgetExceededError);
+
+      // Case 1's judgment must still have been saved to disk
+      const saved = loadQrelsStore(qrelsPath);
+      expect(Object.keys(saved.entries)).toHaveLength(1);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

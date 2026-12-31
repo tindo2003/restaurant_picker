@@ -7,7 +7,10 @@ import type {
 } from '../../../shared/types.js';
 import { config } from '../config.js';
 import { getCacheDb, type TelemetryDishSnapshot } from '../db/cache.js';
-import { runWithBedrockUsageScope } from '../services/bedrock.js';
+import {
+  getActiveBedrockUsage,
+  runWithBedrockUsageScope,
+} from '../services/bedrock.js';
 import { expandDishQuery } from '../services/dishExpander.js';
 import { getLocalMenuIndex } from '../services/localMenuIndex.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
@@ -137,6 +140,9 @@ searchRouter.get('/search', async (req, res) => {
   const rawSid = String(req.query.sid ?? '').trim().slice(0, 64);
   const searchId = rawSid || crypto.randomUUID();
   const tabSessionHash = hashEphemeralTabSession(String(req.query.tsid ?? ''));
+  const skipTelemetry =
+    req.get('x-dishmap-canary') === '1' ||
+    String(req.query.telemetry ?? '').trim() === '0';
 
   if (!query && dishes.length === 0) {
     res.status(400).json({ error: 'Missing dish or cuisine query (`q`).' });
@@ -192,13 +198,18 @@ searchRouter.get('/search', async (req, res) => {
       });
     }
     if (event.type === 'done') {
+      const activeUsage = getActiveBedrockUsage();
+      const enrichedStats: SearchStats = {
+        ...event.stats,
+        estimatedBedrockCostUsd: activeUsage?.estimatedCostUsd ?? 0,
+      };
       donePayload = {
         effectiveRadiusMiles: event.effectiveRadiusMiles,
         requestedRadiusMiles: event.requestedRadiusMiles,
         widened: event.widened,
-        stats: event.stats,
+        stats: enrichedStats,
       };
-      res.write(`data: ${JSON.stringify({ ...event, searchId })}\n\n`);
+      res.write(`data: ${JSON.stringify({ ...event, stats: enrichedStats, searchId })}\n\n`);
       return;
     }
     res.write(`data: ${JSON.stringify(event)}\n\n`);
@@ -232,7 +243,7 @@ searchRouter.get('/search', async (req, res) => {
       stats: SearchStats;
     } | null;
 
-    if (!aborted && offset === 0 && completed) {
+    if (!aborted && !skipTelemetry && offset === 0 && completed) {
       try {
         cache.recordSearchTelemetry({
           searchId,
@@ -249,7 +260,7 @@ searchRouter.get('/search', async (req, res) => {
           similarCount: completed.stats.similarCount,
           stageBOmissions: completed.stats.stageBOmissions ?? 0,
           elapsedMs: Math.round((performance.now() - tStart) * 100) / 100,
-          bedrockCalls: completed.stats.bedrockCalls,
+          bedrockCalls: Math.max(completed.stats.bedrockCalls, usage.calls),
           placesCalls: completed.stats.placesApiCalls,
           estimatedCostUsd: usage.estimatedCostUsd,
           topDishes,

@@ -39,16 +39,17 @@ jobs:
       - name: Run live canary against public DishMap URL
         id: canary
         continue-on-error: true
+        env:
+          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
         run: |
-          TARGET="${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}"
           npm run eval:canary -- --base-url "$TARGET" --step-summary
 
       - name: Open or update canary-outage issue on failure
         if: steps.canary.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
         run: |
-          TARGET="${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}"
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           BODY="DishMap 6-hourly live canary FAILED against ${TARGET}. Inspect probe output: ${RUN_URL}"
           gh label create "canary-outage" --color "b60205" --description "Production canary health or SSE probe failure" 2>/dev/null || true
