@@ -680,12 +680,16 @@ export class LocalMenuIndex {
 
     const parseLatinTerms = (rawQ: string): string[] => {
       const latinPart = foldVietnameseD(
-        rawQ.replace(CJK_RUN_REGEX, ' ').trim(),
+        rawQ.normalize('NFC').replace(CJK_RUN_REGEX, ' ').trim(),
       );
       if (!latinPart) return [];
       return latinPart
+        // Normalize English possessives ("tso's" -> "tso") so strict AND doesn't require a standalone "s" token
+        .replace(/(\p{L}\p{M}*)['’]s\b/giu, '$1')
+        // Split on any non-letter/non-number punctuation just like SQLite unicode61
+        .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
+        .trim()
         .split(/\s+/)
-        .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
         .filter((t) => t.length > 0);
     };
 
@@ -858,7 +862,8 @@ export class LocalMenuIndex {
 
     const canUseVectors =
       this.hasEmbeddingsTable && this.statusCache.embeddedDishCount > 0;
-    const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${this.cohereModelId}::${normEmbedQuery}`;
+    const needsHyde = isVibe || ftsRanked.length < 5;
+    const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
 
     if (canUseVectors && embedQueryText && !params.signal?.aborted) {
       if (!params.refresh) {
@@ -875,11 +880,12 @@ export class LocalMenuIndex {
           );
           if (dbHit && dbHit.queryVector) {
             hydeText = dbHit.hydeText;
+            canonicalTitle = dbHit.canonicalTitle;
             queryVector = dbHit.queryVector;
             hydeCacheHit = true;
             this.setInLru(cacheKey, {
               hydeText: dbHit.hydeText,
-              canonicalTitle: null,
+              canonicalTitle: dbHit.canonicalTitle,
               modelId: dbHit.modelId,
               queryVector: dbHit.queryVector,
               createdAt: dbHit.createdAt,
@@ -889,7 +895,6 @@ export class LocalMenuIndex {
       }
 
       // On cache miss, invoke HyDE (for vibes / sparse FTS) + Cohere search_query embedder
-      const needsHyde = isVibe || ftsRanked.length < 5;
       if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
         let textToEmbed = embedQueryText;
         if (needsHyde) {
@@ -917,6 +922,7 @@ export class LocalMenuIndex {
             });
             await params.cache.setHydeEntry(cacheKey, {
               hydeText: storedText,
+              canonicalTitle,
               modelId: this.cohereModelId,
               queryVector,
             });
@@ -1168,7 +1174,6 @@ export class LocalMenuIndex {
     const verdictBySig = new Map<string, StageBVerdict>();
     let stageBCacheHits = 0;
     let stageBUsed = false;
-    let stageBFailed = false;
 
     const allSigHashes = Array.from(signatureCandidates.keys());
     if (allSigHashes.length > 0 && stageBQueryKey) {
@@ -1242,6 +1247,7 @@ export class LocalMenuIndex {
           usedBedrock = true;
           stageBUsed = true;
           const nowMs = Date.now();
+          let appliedCount = 0;
           const toPersist: Array<{
             dishSignatureHash: string;
             verdict: StageBVerdict;
@@ -1250,6 +1256,7 @@ export class LocalMenuIndex {
           for (const [sigHash, verdict] of stageBRes.verdicts.entries()) {
             if (!signatureCandidates.has(sigHash)) continue;
             verdictBySig.set(sigHash, verdict);
+            appliedCount += 1;
             const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
             this.setStageBInLru(lruKey, { verdict, createdAt: nowMs });
             toPersist.push({
@@ -1257,6 +1264,11 @@ export class LocalMenuIndex {
               verdict,
               modelId: stageBRes.modelId,
             });
+          }
+          if (appliedCount < uncachedCandidates.length) {
+            console.warn(
+              `[local-menu-index] Stage B omitted ${uncachedCandidates.length - appliedCount}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+            );
           }
           if (toPersist.length > 0) {
             await params.cache.setStageBVerdicts(
@@ -1266,31 +1278,27 @@ export class LocalMenuIndex {
             );
           }
         } else {
-          stageBFailed = true;
           stageBUsed = false;
         }
       } else {
         // skipLlm: true or aborted with uncached candidates -> fail closed
-        stageBFailed = true;
         stageBUsed = false;
       }
     }
 
-    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise)
+    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
+    // while rescuing unjudged Pass 1A/1B strict-AND matches on full or partial Stage B misses)
     type ClassifiedDishRow = (typeof stageARows)[number] & {
       verdict: 'exact' | 'similar';
     };
     const classifiedDishes: ClassifiedDishRow[] = [];
     for (const item of stageARows) {
-      let verdict: StageBVerdict;
       const known = verdictBySig.get(item.signatureHash);
-      if (known) {
-        verdict = known;
-      } else if (stageBFailed) {
-        verdict = !isVibe && item.isStrictAnd ? 'exact' : 'reject';
-      } else {
-        verdict = 'reject';
-      }
+      const verdict: StageBVerdict = known
+        ? known
+        : !isVibe && item.isStrictAnd
+          ? 'exact'
+          : 'reject';
       if (verdict === 'exact' || verdict === 'similar') {
         classifiedDishes.push({ ...item, verdict });
       }

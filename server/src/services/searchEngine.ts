@@ -410,15 +410,19 @@ export async function runDishSearchStream(
     searchSource: mockMode ? 'mock' : 'live_pipeline',
   });
 
-  // Auto-widen only applies on initial search (offset === 0)
+  // Auto-widen only applies on initial search (offset === 0).
+  // When Keep-and-Backfill retained Tier 0 hits after widening, start live discovery at
+  // keptTier0Radius so live coverage, status updates, done.effectiveRadiusMiles, and
+  // loadMore pagination all operate on the same radius.
+  const liveStartRadius = Math.max(requestedRadius, keptTier0Radius);
   const radiusSteps =
     req.offset === 0
-      ? buildAutoWidenSteps(requestedRadius, config.autoWidenMaxMiles)
+      ? buildAutoWidenSteps(liveStartRadius, config.autoWidenMaxMiles)
       : [requestedRadius];
 
   const liveSeenPlaceIds = new Set<string>();
   let liveCheckedCount = 0;
-  let effectiveRadius = requestedRadius;
+  let effectiveRadius = liveStartRadius;
   let totalCandidatesAtEffectiveRadius = 0;
 
   for (let stepIdx = 0; stepIdx < radiusSteps.length; stepIdx++) {

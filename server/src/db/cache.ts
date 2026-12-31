@@ -37,6 +37,7 @@ export interface CachedPlace {
 
 export interface CachedHydeEntry {
   hydeText: string;
+  canonicalTitle: string | null;
   modelId: string;
   queryVector: Int8Array | null;
   createdAt: number;
@@ -91,7 +92,12 @@ export interface DishCacheStore {
   ): Promise<CachedHydeEntry | null>;
   setHydeEntry(
     queryKey: string,
-    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+    entry: {
+      hydeText: string;
+      canonicalTitle?: string | null;
+      modelId: string;
+      queryVector: Int8Array | null;
+    },
   ): Promise<void>;
   getPlaceLink(indexerRestaurantId: number): Promise<RestaurantPlaceLink | null>;
   setPlaceLink(indexerRestaurantId: number, googlePlaceId: string): Promise<void>;
@@ -200,6 +206,7 @@ export class DishCacheDb implements DishCacheStore {
       CREATE TABLE IF NOT EXISTS hyde_cache (
         query_key TEXT PRIMARY KEY,
         hyde_text TEXT NOT NULL,
+        canonical_title TEXT,
         model_id TEXT NOT NULL,
         query_vector_i8 BLOB,
         created_at INTEGER NOT NULL
@@ -221,6 +228,13 @@ export class DishCacheDb implements DishCacheStore {
         PRIMARY KEY (normalized_query, mode, dish_signature_hash)
       );
     `);
+
+    const hydeColumns = this.db
+      .prepare('PRAGMA table_info(hyde_cache)')
+      .all() as Array<{ name: string }>;
+    if (!hydeColumns.some((col) => col.name === 'canonical_title')) {
+      this.db.exec('ALTER TABLE hyde_cache ADD COLUMN canonical_title TEXT;');
+    }
   }
 
   async getDishExpansion(
@@ -397,11 +411,12 @@ export class DishCacheDb implements DishCacheStore {
     const key = normalizeText(queryKey);
     const row = this.db
       .prepare(
-        'SELECT hyde_text, model_id, query_vector_i8, created_at FROM hyde_cache WHERE query_key = ?',
+        'SELECT hyde_text, canonical_title, model_id, query_vector_i8, created_at FROM hyde_cache WHERE query_key = ?',
       )
       .get(key) as
       | {
           hyde_text: string;
+          canonical_title: string | null;
           model_id: string;
           query_vector_i8: Uint8Array | null;
           created_at: number;
@@ -419,6 +434,7 @@ export class DishCacheDb implements DishCacheStore {
       : null;
     return {
       hydeText: row.hyde_text,
+      canonicalTitle: row.canonical_title ?? null,
       modelId: row.model_id,
       queryVector: vec,
       createdAt: row.created_at,
@@ -427,7 +443,12 @@ export class DishCacheDb implements DishCacheStore {
 
   async setHydeEntry(
     queryKey: string,
-    entry: { hydeText: string; modelId: string; queryVector: Int8Array | null },
+    entry: {
+      hydeText: string;
+      canonicalTitle?: string | null;
+      modelId: string;
+      queryVector: Int8Array | null;
+    },
   ): Promise<void> {
     const key = normalizeText(queryKey);
     const blob = entry.queryVector
@@ -439,15 +460,23 @@ export class DishCacheDb implements DishCacheStore {
       : null;
     this.db
       .prepare(
-        `INSERT INTO hyde_cache (query_key, hyde_text, model_id, query_vector_i8, created_at)
-         VALUES (?, ?, ?, ?, ?)
+        `INSERT INTO hyde_cache (query_key, hyde_text, canonical_title, model_id, query_vector_i8, created_at)
+         VALUES (?, ?, ?, ?, ?, ?)
          ON CONFLICT(query_key) DO UPDATE SET
            hyde_text = excluded.hyde_text,
+           canonical_title = excluded.canonical_title,
            model_id = excluded.model_id,
            query_vector_i8 = excluded.query_vector_i8,
            created_at = excluded.created_at`,
       )
-      .run(key, entry.hydeText, entry.modelId, blob, this.now());
+      .run(
+        key,
+        entry.hydeText,
+        entry.canonicalTitle ?? null,
+        entry.modelId,
+        blob,
+        this.now(),
+      );
   }
 
   async getPlaceLink(

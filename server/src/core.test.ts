@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { compareRestaurants } from '../../shared/sortRestaurants.js';
 import type { SearchSSEEvent, VerifiedRestaurant } from '../../shared/types.js';
 import { buildDishKey, DishCacheDb } from './db/cache.js';
@@ -2121,3 +2121,541 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
     }
   });
 });
+
+describe('RAG Pipeline Bug Audit regressions (P1–P4)', () => {
+  let cache: DishCacheDb | null = null;
+
+  afterEach(() => {
+    cache?.close();
+    cache = null;
+    vi.restoreAllMocks();
+  });
+
+  it('P1: splits punctuation and normalizes possessives/NFC in FTS5 Pass 1A to match unicode61 tokens', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-p1-fts-'));
+    const dbPath = path.join(dir, 'p1-menus.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+      `);
+
+      const seedRows = [
+        { rest: 'Sichuan House', raw: "General Tso's Chicken", canonical: "General Tso's Chicken" },
+        { rest: 'Thai Spice', raw: 'Tom Yum Soup', canonical: 'Tom Yum Soup' },
+        { rest: 'Saigon Bakery', raw: 'Bánh Mì Đặc Biệt', canonical: 'Bánh Mì' },
+        { rest: 'Silk Road Noodles', raw: "Xi'an Famous Noodles", canonical: "Xi'an Famous Noodles" },
+        { rest: 'Golden Palace', raw: 'Crab & Asparagus Soup', canonical: 'Crab & Asparagus Soup' },
+      ];
+
+      const fold = (s: string) => s.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+      for (let i = 0; i < seedRows.length; i++) {
+        const s = seedRows[i];
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '100 Main St', 'SAN JOSE', '95113', ?, -121.886, 'official_site') RETURNING id`,
+          )
+          .get(s.rest, 37.335 + i * 0.001) as { id: number };
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+             VALUES (?, ?, ?, 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id, s.raw, s.canonical) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags)
+           VALUES (?, ?, ?, '', '', '')`,
+        ).run(d.id, fold(s.raw), fold(s.canonical));
+      }
+    } finally {
+      db.close();
+    }
+
+    cache = new DishCacheDb(':memory:', 60_000);
+    const idx = new LocalMenuIndex({ dbPath, minCoverageRestaurants: 3 });
+
+    try {
+      // With skipLlm: true, ONLY Pass 1A/1B strict-AND FTS5 matches survive fail-closed rescue.
+      const cases: Array<{ query: string; expectedRest: string }> = [
+        { query: "general tso's chicken", expectedRest: 'Sichuan House' },
+        { query: "GENERAL TSO'S CHICKEN", expectedRest: 'Sichuan House' },
+        { query: 'tom-yum', expectedRest: 'Thai Spice' },
+        { query: 'banh-mi', expectedRest: 'Saigon Bakery' },
+        { query: "xi'an", expectedRest: 'Silk Road Noodles' },
+        { query: 'crab&asparagus', expectedRest: 'Golden Palace' },
+        // NFD-decomposed Vietnamese text must not split mid-word on combining marks
+        { query: 'ba\u0301nh-mi\u0300', expectedRest: 'Saigon Bakery' },
+      ];
+
+      for (const tc of cases) {
+        const res = await idx.searchLocalIndex({
+          query: tc.query,
+          lat: 37.336,
+          lng: -121.886,
+          radiusMiles: 5,
+          cache,
+          skipLlm: true,
+        });
+        expect(res.confirmedRestaurantCount, `Pass 1A failed for "${tc.query}"`).toBeGreaterThan(0);
+        expect(res.restaurants.map((r) => r.name)).toContain(tc.expectedRest);
+      }
+    } finally {
+      idx.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2: separates raw vs hyde cache keys across geo densities, persists canonicalTitle in SQLite, and migrates legacy hyde_cache', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-p2-hyde-'));
+    const dbPath = path.join(dir, 'p2-menus.db');
+    const legacyCachePath = path.join(dir, 'legacy-cache.db');
+
+    // 1. Verify idempotent ALTER TABLE migration on legacy 5-column hyde_cache DB
+    const legacyDb = new DatabaseSync(legacyCachePath);
+    try {
+      legacyDb.exec(`
+        CREATE TABLE hyde_cache (
+          query_key TEXT PRIMARY KEY,
+          hyde_text TEXT NOT NULL,
+          model_id TEXT NOT NULL,
+          query_vector_i8 BLOB,
+          created_at INTEGER NOT NULL
+        );
+      `);
+    } finally {
+      legacyDb.close();
+    }
+    const migratedCache = new DishCacheDb(legacyCachePath, 60_000);
+    try {
+      const vec = new Int8Array([10, 20, 30, 40]);
+      await migratedCache.setHydeEntry('dish::hyde::cohere.test::khao soi', {
+        hydeText: 'Northern Thai coconut curry egg noodle soup',
+        canonicalTitle: 'Chiang Mai Khao Soi',
+        modelId: 'cohere.test',
+        queryVector: vec,
+      });
+      const loaded = await migratedCache.getHydeEntry('dish::hyde::cohere.test::khao soi');
+      expect(loaded?.canonicalTitle).toBe('Chiang Mai Khao Soi');
+      expect(loaded?.hydeText).toBe('Northern Thai coconut curry egg noodle soup');
+    } finally {
+      migratedCache.close();
+    }
+
+    // 2. Seed menu DB with >= 5 "Khao Soi" FTS hits in Downtown San Jose and 0 in Morgan Hill
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, text_hash TEXT NOT NULL,
+          vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL
+        );
+      `);
+
+      const vec = new Int8Array([100, 10, 0, 0]);
+      const vecBlob = new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength);
+      const vecNorm = computeL2NormInt8(vec);
+
+      for (let i = 1; i <= 5; i++) {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '100 S 1st St', 'SAN JOSE', '95113', ?, -121.886, 'official_site') RETURNING id`,
+          )
+          .get(`SJ Thai ${i}`, 37.335 + i * 0.001) as { id: number };
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+             VALUES (?, 'Khao Soi', 'Khao Soi', 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags)
+           VALUES (?, 'Khao Soi', 'Khao Soi', '', '', '')`,
+        ).run(d.id);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, text_hash, vector_i8, l2_norm) VALUES (?, ?, ?, ?)`,
+        ).run(d.id, `h-sj-${i}`, vecBlob, vecNorm);
+      }
+
+      // Morgan Hill (~19 mi away): 0 FTS matches for "khao soi", rescuable only via HyDE + vector
+      const mhRest = db
+        .prepare(
+          `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+           VALUES ('Morgan Hill Thai', '100 Monterey Rd', 'MORGAN HILL', '95037', 37.1305, -121.6544, 'official_site') RETURNING id`,
+        )
+        .get() as { id: number };
+      const mhDish = db
+        .prepare(
+          `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, is_addon, source_url)
+           VALUES (?, 'Chiang Mai Curry Noodles', 'Chiang Mai Curry Noodles', 'Northern Thai coconut curry egg noodles', 0, 'https://example.com') RETURNING id`,
+        )
+        .get(mhRest.id) as { id: number };
+      db.prepare(
+        `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags)
+         VALUES (?, 'Chiang Mai Curry Noodles', 'Chiang Mai Curry Noodles', '', 'Northern Thai coconut curry egg noodles', '')`,
+      ).run(mhDish.id);
+      db.prepare(
+        `INSERT INTO dish_embeddings (dish_id, text_hash, vector_i8, l2_norm) VALUES (?, ?, ?, ?)`,
+      ).run(mhDish.id, 'h-mh-1', vecBlob, vecNorm);
+    } finally {
+      db.close();
+    }
+
+    cache = new DishCacheDb(':memory:', 60_000);
+    let hydeCalls = 0;
+    const embedInputs: string[] = [];
+
+    const makeIndex = () =>
+      new LocalMenuIndex({
+        dbPath,
+        minCoverageRestaurants: 3,
+        hydeFn: async () => {
+          hydeCalls += 1;
+          return {
+            hydeText: 'Northern Thai coconut curry egg noodles with crispy noodles',
+            canonicalTitle: 'Chiang Mai Khao Soi',
+            modelId: 'test-haiku',
+          };
+        },
+        embedQueryFn: async (text) => {
+          embedInputs.push(text);
+          const v = new Int8Array([100, 10, 0, 0]);
+          return { vector: v, l2Norm: computeL2NormInt8(v) };
+        },
+        stageBClassifyFn: async ({ candidates }) => ({
+          verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+          modelId: 'test-haiku-stageb',
+        }),
+      });
+
+    const idx1 = makeIndex();
+    let idx2: LocalMenuIndex | null = null;
+    try {
+      // Dense location (San Jose): >= 5 FTS hits -> needsHyde = false -> embeds raw query only
+      const denseRes = await idx1.searchLocalIndex({
+        query: 'khao soi',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(denseRes.confirmedRestaurantCount).toBe(5);
+      expect(hydeCalls).toBe(0);
+      expect(embedInputs).toEqual(['khao soi']);
+
+      // Sparse location (Morgan Hill): 0 FTS hits -> MUST NOT hit dense raw cache; MUST run HyDE
+      const sparseRes = await idx1.searchLocalIndex({
+        query: 'khao soi',
+        lat: 37.1305,
+        lng: -121.6544,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(hydeCalls).toBe(1);
+      expect(sparseRes.hydeCacheHit).toBe(false);
+      expect(sparseRes.canonicalTitle).toBe('Chiang Mai Khao Soi');
+      expect(embedInputs.length).toBe(2);
+      expect(embedInputs[1]).toContain('Northern Thai coconut curry');
+      expect(sparseRes.restaurants.map((r) => r.name)).toContain('Morgan Hill Thai');
+
+      // Fresh LocalMenuIndex (empty LRU -> reads SQLite hyde_cache) preserves canonicalTitle
+      idx2 = makeIndex();
+      const postRestartRes = await idx2.searchLocalIndex({
+        query: 'khao soi',
+        lat: 37.1305,
+        lng: -121.6544,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(postRestartRes.hydeCacheHit).toBe(true);
+      expect(postRestartRes.canonicalTitle).toBe('Chiang Mai Khao Soi');
+      expect(hydeCalls).toBe(1);
+      expect(embedInputs.length).toBe(2);
+    } finally {
+      idx1.close();
+      idx2?.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P3: rescues omitted Pass 1A strict-AND matches on partial Stage B responses while failing closed on omitted vector noise', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+    const qVec = new Int8Array([100, 20, 0, 0]);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => null,
+      embedQueryFn: async () => ({ vector: qVec, l2Norm: computeL2NormInt8(qVec) }),
+      // Simulate partial LLM response: judge ONLY "1. Bún Bò Huế" and omit all other candidates
+      // (including strict-AND "Bún Bò Huế Đặc Biệt" AND vector-only "Curry Laksa" / "Phở Gà")
+      stageBClassifyFn: async ({ candidates }) => {
+        const verdicts = new Map<string, 'exact' | 'similar' | 'reject'>();
+        const judged = candidates.find((c) => c.rawName === '1. Bún Bò Huế');
+        if (judged) verdicts.set(judged.signatureHash, 'exact');
+        return { verdicts, modelId: 'test-haiku-partial' };
+      },
+    });
+
+    try {
+      const res = await index.searchLocalIndex({
+        query: 'bún bò huế',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+
+      expect(res.stageBUsed).toBe(true);
+      // Both judged exact match (Bun Bo Hue An Nam) AND omitted strict-AND match (Pho Ha Noi) survive
+      expect(res.restaurants.map((r) => r.name).sort()).toEqual([
+        'Bun Bo Hue An Nam',
+        'Pho Ha Noi',
+      ]);
+      expect(res.confirmedRestaurantCount).toBe(2);
+
+      // Vector-only noise (Penang Curry House's Curry Laksa / Phở Gà and Pho Ha Noi's Phở Gà Ta) still fails closed
+      const phoHaNoi = res.restaurants.find((r) => r.name === 'Pho Ha Noi')!;
+      expect(phoHaNoi.matchTier).toBe('confirmed_menu');
+      expect(phoHaNoi.matchedDishes.map((d) => d.name)).toEqual(['Bún Bò Huế Đặc Biệt']);
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        expect.stringMatching(/Stage B omitted \d+\/\d+ candidates; applying strict-AND rescue/),
+      );
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('P4: starts Keep-and-Backfill live discovery at keptTier0Radius after Tier 0 auto-widening', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-p4-radius-'));
+    const dbPath = path.join(dir, 'p4-menus.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+      `);
+
+      // 3 non-matching downtown San Jose restaurants within 5 mi so isInIndexedCoverage returns true
+      for (let i = 1; i <= 3; i++) {
+        const r0 = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '100 S 1st St', 'SAN JOSE', '95113', ?, -121.8863, 'official_site') RETURNING id`,
+          )
+          .get(`Downtown Pad Thai ${i}`, 37.3382 + i * 0.001) as { id: number };
+        const d0 = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+             VALUES (?, 'Pad Thai', 'Pad Thai', 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r0.id) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags)
+           VALUES (?, 'Pad Thai', 'Pad Thai', '', '', '')`,
+        ).run(d0.id);
+      }
+
+      // 2 confirmed "Khao Soi" spots ~11.5 mi away (outside 5 mi and 10 mi, inside 15 mi)
+      const farSpots = [
+        { name: 'Mountain View Khao Soi 1', lat: 37.41, lng: -122.075 },
+        { name: 'Mountain View Khao Soi 2', lat: 37.412, lng: -122.078 },
+      ];
+      for (const s of farSpots) {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '200 Castro St', 'MOUNTAIN VIEW', '94041', ?, ?, 'official_site') RETURNING id`,
+          )
+          .get(s.name, s.lat, s.lng) as { id: number };
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, is_addon, source_url)
+             VALUES (?, 'Khao Soi', 'Khao Soi', 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags)
+           VALUES (?, 'Khao Soi', 'Khao Soi', '', '', '')`,
+        ).run(d.id);
+      }
+    } finally {
+      db.close();
+    }
+
+    cache = new DishCacheDb(':memory:', 60_000);
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 3,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+        modelId: 'test-haiku-stageb',
+      }),
+    });
+
+    const discoverRadii: number[] = [];
+    const events: SearchSSEEvent[] = [];
+
+    try {
+      await runDishSearchStream(
+        {
+          query: 'khao soi',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 5,
+          refresh: false,
+          offset: 0,
+          forceMock: false,
+        },
+        cache,
+        (ev) => events.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          hydrateOptions: { skipNetwork: true },
+          expandDishFn: async (q, c, opts) =>
+            expandDishQuery(q, c, { ...opts, skipLlm: true }),
+          discoverCandidatesFn: async (params) => {
+            discoverRadii.push(params.radiusMiles);
+            return {
+              placesApiCalls: 1,
+              candidates: [
+                {
+                  placeId: 'ChIJ-LIVE-KHAO-SOI',
+                  name: 'Live Khao Soi Spot',
+                  address: '500 El Camino Real, Mountain View, CA',
+                  city: 'Mountain View',
+                  lat: 37.39,
+                  lng: -122.08,
+                  distanceMiles: 11.2,
+                  rating: 4.7,
+                  ratingCount: 250,
+                  priceLevel: '$$',
+                  isOpenNow: true,
+                  todayHours: '11:00 AM – 9:30 PM',
+                  websiteUri: null,
+                  googleMapsUri: 'https://maps.google.com',
+                  cuisineLabel: 'Thai Restaurant',
+                  reviews: [],
+                  updatedAt: Date.now(),
+                  isDirectDishHit: true,
+                },
+              ],
+            };
+          },
+          verifyCandidateWaveFn: async ({ candidates, onResult, onProgress }) => {
+            for (const c of candidates) {
+              onProgress(1, `Checked ${c.name}`);
+              onResult({
+                placeId: c.placeId,
+                name: c.name,
+                address: c.address,
+                city: c.city,
+                lat: c.lat,
+                lng: c.lng,
+                distanceMiles: c.distanceMiles,
+                rating: c.rating,
+                ratingCount: c.ratingCount,
+                priceLevel: c.priceLevel,
+                isOpenNow: c.isOpenNow,
+                todayHours: c.todayHours,
+                websiteUri: c.websiteUri,
+                googleMapsUri: c.googleMapsUri,
+                cuisineLabel: c.cuisineLabel,
+                evidence: {
+                  tier: 'confirmed_menu',
+                  matchedItemName: 'Khao Soi',
+                  price: '$17.50',
+                  snippet: 'Northern Thai curry noodles',
+                  sourceUrl: 'https://example.com',
+                  sourceLabel: 'Official Menu',
+                  sourceType: 'official_menu',
+                  modifierMatch: false,
+                  verifiedAt: Date.now(),
+                  fromCache: false,
+                },
+              });
+            }
+          },
+        },
+      );
+
+      // Live backfill MUST start at keptTier0Radius (15 mi), never regressing back to 5 mi
+      expect(discoverRadii).toEqual([15]);
+
+      const widenedIdx = events.findIndex((e) => e.type === 'widened');
+      expect(widenedIdx).toBeGreaterThanOrEqual(0);
+      const statusAfterWiden = events
+        .slice(widenedIdx + 1)
+        .filter((e): e is Extract<SearchSSEEvent, { type: 'status' }> => e.type === 'status');
+      expect(statusAfterWiden.length).toBeGreaterThan(0);
+      for (const s of statusAfterWiden) {
+        expect(s.currentRadiusMiles).toBe(15);
+      }
+
+      const doneEv = events.find((e) => e.type === 'done');
+      expect(doneEv?.type).toBe('done');
+      if (doneEv?.type === 'done') {
+        expect(doneEv.widened).toBe(true);
+        expect(doneEv.requestedRadiusMiles).toBe(5);
+        expect(doneEv.effectiveRadiusMiles).toBe(15);
+        expect(doneEv.stats.confirmedCount).toBe(3);
+      }
+    } finally {
+      index.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
