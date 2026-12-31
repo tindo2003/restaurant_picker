@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { MenuStore } from './db/store.js';
+import { mergeCompactedMenuDbs } from './db/merge.js';
 import { DISHES_FTS_COLUMNS } from './db/fts.js';
 import {
   filterAndDedupeSccRecords,
@@ -2691,6 +2692,258 @@ describe('Phase 2 — Schema migration, raw_name dedupe, two-tier enrichment, an
         assert.ok(embRow.l2_norm > 0);
       } finally {
         compactDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('append-merges two compacted DBs while strictly preserving base IDs, deduplicating overlaps, remapping embeddings, and rebuilding FTS5 + CJK', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-merge-test-'));
+    const sccSrcPath = path.join(tmpDir, 'scc-src.db');
+    const sfSrcPath = path.join(tmpDir, 'sf-src.db');
+    const sccCompactPath = path.join(tmpDir, 'scc-compact.db');
+    const sfCompactPath = path.join(tmpDir, 'sf-compact.db');
+    const mergedPath = path.join(tmpDir, 'bay-area-compact.db');
+    const vec = new Int8Array([40, 30, 20, 10]);
+
+    try {
+      // Build compacted SCC base DB
+      const sccStore = new MenuStore(sccSrcPath);
+      let sccRest1Id = 0;
+      let sccDish1Id = 0;
+      try {
+        sccRest1Id = sccStore.upsertRestaurant({
+          external_id: 'scc-101',
+          overture_id: 'ov-shared-border',
+          name: 'Pho Ha Noi',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.3316,
+          lng: -121.8568,
+          website_url: 'https://phohanoi.example.com',
+        });
+        const sid = sccStore.upsertSnapshot({
+          restaurant_id: sccRest1Id,
+          source_url: 'https://phohanoi.example.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: 'Bún Đậu Mắm Tôm $19.00',
+          content_hash: sha256('scc-menu'),
+        });
+        sccStore.replaceDishesForRestaurant(sccRest1Id, sid, sha256('scc-v1'), [
+          {
+            raw_name: 'Bún Đậu Mắm Tôm',
+            canonical_name: 'Vermicelli with Fried Tofu and Shrimp Paste',
+            native_name: 'Bún Đậu Mắm Tôm',
+            category: 'Specialties',
+            description: 'Crispy fried tofu and fermented shrimp paste platter',
+            price_raw: '$19.00',
+            price_min_cents: 1900,
+            price_max_cents: 1900,
+            variants: [],
+            is_addon: false,
+            flavor_tags: ['umami', 'crispy'],
+            dietary_tags: [],
+            source_url: 'https://phohanoi.example.com/menu',
+          },
+        ]);
+        sccDish1Id = sccStore.getDishesForRestaurant(sccRest1Id)[0].id;
+        sccStore.applyDishEnrichmentsBatch([
+          {
+            dishIds: [sccDish1Id],
+            canonical_concept: 'Vietnamese Tofu Vermicelli Platter',
+            aliases: ['bun dau mam tom', 'hanoi tofu platter'],
+            dish_format: 'dry_noodle',
+            vibe_cues: 'savory funky crispy authentic hanoi',
+          },
+        ]);
+        sccStore.upsertDishEmbeddingsBatch([
+          {
+            dish_id: sccDish1Id,
+            model_id: 'cohere.embed-multilingual-v3',
+            dims: 4,
+            text_hash: sha256('scc-dish-1'),
+            vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: 'savory funky crispy authentic hanoi',
+          },
+        ]);
+        sccStore.compactDatabase(sccCompactPath);
+      } finally {
+        sccStore.close();
+      }
+
+      // Build compacted SF append DB (1 duplicate border spot sharing overture_id + 1 new SF spot with CJK dish)
+      const sfStore = new MenuStore(sfSrcPath);
+      try {
+        const dupId = sfStore.upsertRestaurant({
+          external_id: 'overture:ov-shared-border',
+          overture_id: 'ov-shared-border',
+          source: 'overture',
+          name: 'Pho Ha Noi Border Dup',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.3316,
+          lng: -121.8568,
+        });
+        const dupSid = sfStore.upsertSnapshot({
+          restaurant_id: dupId,
+          source_url: 'https://dup.example.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: 'Dup Dish $10',
+          content_hash: sha256('dup-menu'),
+        });
+        sfStore.replaceDishesForRestaurant(dupId, dupSid, sha256('dup-v1'), [
+          {
+            raw_name: 'Duplicate Dish',
+            canonical_name: 'Duplicate Dish',
+            native_name: null,
+            category: 'Mains',
+            description: 'Should be skipped',
+            price_raw: '$10.00',
+            price_min_cents: 1000,
+            price_max_cents: 1000,
+            variants: [],
+            is_addon: false,
+            flavor_tags: [],
+            dietary_tags: [],
+            source_url: 'https://dup.example.com/menu',
+          },
+        ]);
+
+        const sfRestId = sfStore.upsertRestaurant({
+          external_id: 'overture:ov-sf-z-and-y',
+          overture_id: 'ov-sf-z-and-y',
+          source: 'overture',
+          name: 'Z & Y Restaurant',
+          city: 'SAN FRANCISCO',
+          postal_code: '94133',
+          lat: 37.7959,
+          lng: -122.4059,
+          website_url: 'https://zandyrestaurant.com/',
+        });
+        const sfSid = sfStore.upsertSnapshot({
+          restaurant_id: sfRestId,
+          source_url: 'https://zandyrestaurant.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: '麻婆豆腐 Mapo Tofu $16.95',
+          content_hash: sha256('sf-menu'),
+        });
+        sfStore.replaceDishesForRestaurant(sfRestId, sfSid, sha256('sf-v1'), [
+          {
+            raw_name: '麻婆豆腐 Mapo Tofu',
+            canonical_name: 'Sichuan Mapo Tofu',
+            native_name: '麻婆豆腐',
+            category: 'Sichuan Classics',
+            description: 'Silken tofu in fiery numbing chili bean sauce',
+            price_raw: '$16.95',
+            price_min_cents: 1695,
+            price_max_cents: 1695,
+            variants: [],
+            is_addon: false,
+            flavor_tags: ['spicy', 'numbing', 'mala'],
+            dietary_tags: [],
+            source_url: 'https://zandyrestaurant.com/menu',
+          },
+        ]);
+        const sfDishId = sfStore.getDishesForRestaurant(sfRestId)[0].id;
+        sfStore.applyDishEnrichmentsBatch([
+          {
+            dishIds: [sfDishId],
+            canonical_concept: 'Sichuan Mapo Tofu',
+            aliases: ['mapo doufu', 'mala tofu'],
+            dish_format: 'stir_fry',
+            vibe_cues: 'fiery numbing sichuan comforting rice-killer',
+          },
+        ]);
+        sfStore.upsertDishEmbeddingsBatch([
+          {
+            dish_id: sfDishId,
+            model_id: 'cohere.embed-multilingual-v3',
+            dims: 4,
+            text_hash: sha256('sf-dish-1'),
+            vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: 'fiery numbing sichuan comforting rice-killer',
+          },
+        ]);
+        sfStore.compactDatabase(sfCompactPath);
+      } finally {
+        sfStore.close();
+      }
+
+      const summary = mergeCompactedMenuDbs({
+        basePath: sccCompactPath,
+        appendPath: sfCompactPath,
+        outPath: mergedPath,
+      });
+
+      assert.equal(summary.quickCheckOk, true);
+      assert.equal(summary.foreignKeyErrors, 0);
+      assert.equal(summary.baseAnchorsVerified, 1);
+      assert.equal(summary.baseCounts.restaurants, 1);
+      assert.equal(summary.appendedCounts.restaurants, 1);
+      assert.equal(summary.appendedCounts.skippedDuplicateRestaurants, 1);
+      assert.equal(summary.mergedCounts.restaurants, 2);
+      assert.equal(summary.mergedCounts.dishes, 2);
+      assert.equal(summary.mergedCounts.dishEmbeddings, 2);
+      assert.equal(summary.mergedCounts.dishesFts, 2);
+      assert.equal(summary.mergedCounts.dishesFtsCjk, 1);
+
+      const mergedDb = new DatabaseSync(mergedPath, { readOnly: true });
+      try {
+        // 1. Journal mode is DELETE
+        const jm = mergedDb.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+        assert.equal(jm.journal_mode.toLowerCase(), 'delete');
+
+        // 2. Base SCC restaurant and dish IDs strictly preserved
+        const baseRest = mergedDb
+          .prepare('SELECT id, external_id, name FROM restaurants WHERE id = ?')
+          .get(sccRest1Id) as { id: number; external_id: string; name: string };
+        assert.equal(baseRest.external_id, 'scc-101');
+        assert.equal(baseRest.name, 'Pho Ha Noi');
+
+        const baseDish = mergedDb
+          .prepare('SELECT id, restaurant_id, canonical_concept FROM dishes WHERE id = ?')
+          .get(sccDish1Id) as { id: number; restaurant_id: number; canonical_concept: string };
+        assert.equal(baseDish.restaurant_id, sccRest1Id);
+        assert.equal(baseDish.canonical_concept, 'Vietnamese Tofu Vermicelli Platter');
+
+        // 3. Appended SF restaurant & dish received strictly higher IDs and remapped embedding
+        const sfRest = mergedDb
+          .prepare(`SELECT id, name FROM restaurants WHERE external_id = 'overture:ov-sf-z-and-y'`)
+          .get() as { id: number; name: string };
+        assert.ok(sfRest.id > sccRest1Id);
+        const sfDish = mergedDb
+          .prepare('SELECT id, restaurant_id FROM dishes WHERE restaurant_id = ?')
+          .get(sfRest.id) as { id: number; restaurant_id: number };
+        assert.ok(sfDish.id > sccDish1Id);
+        const sfEmb = mergedDb
+          .prepare('SELECT dish_id, dims FROM dish_embeddings WHERE dish_id = ?')
+          .get(sfDish.id) as { dish_id: number; dims: number };
+        assert.equal(sfEmb.dish_id, sfDish.id);
+        assert.equal(sfEmb.dims, 4);
+
+        // 4. Both FTS5 (Vietnamese Đ/đ folded + alias) and CJK bigram FTS5 work across both regions
+        const ftsViet = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts WHERE dishes_fts MATCH 'bun dau'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsViet.map((r) => r.rowid), [sccDish1Id]);
+
+        const ftsAlias = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts WHERE dishes_fts MATCH 'doufu'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsAlias.map((r) => r.rowid), [sfDish.id]);
+
+        const ftsCjk = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts_cjk WHERE dishes_fts_cjk MATCH '豆腐'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsCjk.map((r) => r.rowid), [sfDish.id]);
+      } finally {
+        mergedDb.close();
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

@@ -12,6 +12,7 @@ import {
   type OvertureRegionPreset,
 } from './config.js';
 import { MenuStore } from './db/store.js';
+import { mergeCompactedMenuDbs } from './db/merge.js';
 import { runSeedStage } from './seed/sccSocrata.js';
 import { runOvertureSeedStage } from './seed/overtureSeed.js';
 import {
@@ -34,7 +35,11 @@ import {
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
-import { formatIndexGateReport, runIndexGate } from './eval/indexGate.js';
+import {
+  formatIndexGateReport,
+  parseIndexGateRegion,
+  runIndexGate,
+} from './eval/indexGate.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -1201,6 +1206,43 @@ program
   });
 
 program
+  .command('merge-db')
+  .description(
+    'Append-merge a secondary compacted menu DB (e.g. SF) onto a base compacted DB (e.g. SCC) while preserving every base restaurant/dish ID, rebuilding dishes_fts & dishes_fts_cjk, and verifying quick_check + FK + 50 base anchors',
+  )
+  .requiredOption('--base <path>', 'Base compacted SQLite DB whose IDs are strictly preserved (e.g. scc-menus-compact.db)')
+  .requiredOption('--append <path>', 'Secondary compacted SQLite DB to append (e.g. sf-menus-compact.db)')
+  .requiredOption('--out <path>', 'Destination path for merged compacted SQLite DB (e.g. bay-area-menus-compact.db)')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const summary = mergeCompactedMenuDbs({
+      basePath: opts.base,
+      appendPath: opts.append,
+      outPath: opts.out,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      const toMb = (b: number) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+      console.log(
+        `[merge-db] ${summary.basePath} + ${summary.appendPath} -> ${summary.outputPath} (${toMb(summary.outputBytes)}) in ${(summary.durationMs / 1000).toFixed(2)}s`,
+      );
+      console.log(
+        `  Base preserved: restaurants=${summary.baseCounts.restaurants} (maxId=${summary.baseCounts.maxRestaurantId}), dishes=${summary.baseCounts.dishes}, embeddings=${summary.baseCounts.dishEmbeddings}, anchorsVerified=${summary.baseAnchorsVerified}`,
+      );
+      console.log(
+        `  Appended:       restaurants=${summary.appendedCounts.restaurants} (skippedDupes=${summary.appendedCounts.skippedDuplicateRestaurants}), dishes=${summary.appendedCounts.dishes}, embeddings=${summary.appendedCounts.dishEmbeddings}`,
+      );
+      console.log(
+        `  Merged totals:  restaurants=${summary.mergedCounts.restaurants}, dishes=${summary.mergedCounts.dishes} (main=${summary.mergedCounts.mainDishes}), embeddings=${summary.mergedCounts.dishEmbeddings}, fts=${summary.mergedCounts.dishesFts}, fts_cjk=${summary.mergedCounts.dishesFtsCjk}`,
+      );
+      console.log(
+        `  Integrity:      quick_check=${summary.quickCheckOk ? 'OK' : 'FAIL'}, foreign_key_errors=${summary.foreignKeyErrors}`,
+      );
+    }
+  });
+
+program
   .command('audit-geo')
   .description(
     'Phase 2: Audit indexed restaurants & snapshots for wrong-city/out-of-state website resolution (dry-run by default; pass --quarantine to purge rejected rows)',
@@ -1272,6 +1314,7 @@ program
   )
   .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
   .option('--prod <path>', 'Optional path to current production SQLite index DB for A/B counterfactual diff')
+  .option('--region <region>', 'Geographic region bounds & golden list: scc (default), sf, bay_area', 'scc')
   .option('--offline', 'Run fast $0 offline structural + retrieval-candidate check (--skip-llm)')
   .option('--structural-only', 'Run structural DB invariants only (< 5s, $0)')
   .option('--max-duplicate-rate <pct>', 'Hard max duplicate dish rate %', '0.5')
@@ -1284,6 +1327,7 @@ program
     const report = runIndexGate({
       candidatePath: opts.candidate,
       prodPath: opts.prod ?? null,
+      region: parseIndexGateRegion(opts.region),
       offline: Boolean(opts.offline),
       structuralOnly: Boolean(opts.structuralOnly),
       maxDuplicateRatePct: parseFloatOpt(opts.maxDuplicateRate),
@@ -1311,6 +1355,7 @@ program
   )
   .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
   .option('--prod <path>', 'Optional current production DB for counterfactual 2x2 A/B diff')
+  .option('--gate-region <region>', 'Geographic region bounds & golden list for gate: scc (default), sf, bay_area', 'scc')
   .option('--bucket <name>', 'Target S3 bucket', process.env.DISHMAP_INDEX_BUCKET ?? 'dishmap-menu-index-236553837104')
   .option('--key <key>', 'Target S3 object key', 'scc-menus-compact.db')
   .option('--region <region>', 'AWS region', process.env.AWS_REGION ?? 'us-west-2')
@@ -1329,6 +1374,7 @@ program
     const report = runIndexGate({
       candidatePath: opts.candidate,
       prodPath: opts.prod ?? null,
+      region: parseIndexGateRegion(opts.gateRegion),
       offline: Boolean(opts.offline),
       structuralOnly: Boolean(opts.structuralOnly),
       maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),
