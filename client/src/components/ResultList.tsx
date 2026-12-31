@@ -9,6 +9,7 @@ interface ResultListProps {
   expansion: DishExpansion | null;
   selectedPlaceId: string | null;
   activeDishChipId?: string | null;
+  searchId?: string | null;
   onSelectPlace: (placeId: string) => void;
   showUnverified: boolean;
   onToggleUnverified: () => void;
@@ -27,6 +28,7 @@ export function ResultList({
   expansion,
   selectedPlaceId,
   activeDishChipId = null,
+  searchId = null,
   onSelectPlace,
   showUnverified,
   onToggleUnverified,
@@ -86,6 +88,7 @@ export function ResultList({
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
+                    searchId={searchId}
                     onSelect={onSelectPlace}
                   />
                 ))}
@@ -108,6 +111,7 @@ export function ResultList({
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
+              searchId={searchId}
               onSelect={onSelectPlace}
             />
           ))}
@@ -128,6 +132,7 @@ export function ResultList({
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
+                searchId={searchId}
                 onSelect={onSelectPlace}
               />
             ))}
@@ -175,6 +180,7 @@ export function ResultList({
                   restaurant={r}
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
+                  searchId={searchId}
                   onSelect={onSelectPlace}
                 />
               ))}

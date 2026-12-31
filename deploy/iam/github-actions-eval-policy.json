@@ -1,0 +1,40 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ReadProdMenuIndexAndTelemetry",
+      "Effect": "Allow",
+      "Action": [
+        "s3:GetObject",
+        "s3:ListBucket"
+      ],
+      "Resource": [
+        "arn:aws:s3:::dishmap-menu-index-236553837104",
+        "arn:aws:s3:::dishmap-menu-index-236553837104/scc-menus-compact.db",
+        "arn:aws:s3:::dishmap-menu-index-236553837104/telemetry/*",
+        "arn:aws:s3:::dishmap-menu-index-236553837104/eval/*"
+      ]
+    },
+    {
+      "Sid": "WriteEvalHistoryAndDashboardOnly",
+      "Effect": "Allow",
+      "Action": [
+        "s3:PutObject"
+      ],
+      "Resource": [
+        "arn:aws:s3:::dishmap-menu-index-236553837104/eval/*"
+      ]
+    },
+    {
+      "Sid": "InvokeBedrockEvalModels",
+      "Effect": "Allow",
+      "Action": [
+        "bedrock:InvokeModel"
+      ],
+      "Resource": [
+        "arn:aws:bedrock:*::foundation-model/*",
+        "arn:aws:bedrock:*:236553837104:inference-profile/*"
+      ]
+    }
+  ]
+}

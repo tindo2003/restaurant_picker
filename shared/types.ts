@@ -137,6 +137,12 @@ export interface SearchStats {
   geminiGroundingCalls: number;
   searchSource?: 'local_index' | 'live_pipeline' | 'mock';
   localIndexMs?: number;
+  stageBUsed?: boolean;
+  stageBCacheHits?: number;
+  stageBOmissions?: number;
+  hydeCacheHit?: boolean;
+  usedVector?: boolean;
+  estimatedBedrockCostUsd?: number;
 }
 
 export type SearchSSEEvent =
@@ -170,6 +176,7 @@ export type SearchSSEEvent =
     }
   | {
       type: 'done';
+      searchId?: string;
       effectiveRadiusMiles: number;
       requestedRadiusMiles: number;
       widened: boolean;

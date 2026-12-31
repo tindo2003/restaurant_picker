@@ -1,0 +1,203 @@
+name: Weekly Live LLM & Real-DB Eval
+
+on:
+  schedule:
+    # Mondays at 08:00 UTC (00:00/01:00 PT)
+    - cron: '0 8 * * 1'
+  workflow_dispatch:
+    inputs:
+      max_budget_usd:
+        description: 'Per-suite Bedrock USD budget cap'
+        required: false
+        default: '0.50'
+      judge_qrels:
+        description: 'Call frontier judge (DeepSeek V3.2 / Sonnet 4.6) on unseen Tier 0 qrels pairs'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  id-token: write
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: live-eval
+  cancel-in-progress: false
+
+env:
+  AWS_REGION: us-west-2
+  INDEX_BUCKET: dishmap-menu-index-236553837104
+  INDEX_KEY: scc-menus-compact.db
+  HISTORY_KEY: eval/eval-history.jsonl
+  DASHBOARD_KEY: eval/dashboard.html
+
+jobs:
+  weekly-live-eval:
+    name: Bedrock-Only Live Eval, Pooled qrels & Online Judge
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials via OIDC (zero static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_EVAL_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Pull production SQLite menu index and eval history from S3
+        id: pull_s3
+        run: |
+          mkdir -p "$PWD/eval-results" "$PWD/tmp-index"
+          aws s3 cp "s3://${INDEX_BUCKET}/${INDEX_KEY}" "$PWD/tmp-index/scc-menus-compact.db"
+          if aws s3api head-object --bucket "${INDEX_BUCKET}" --key "${HISTORY_KEY}" >/dev/null 2>&1; then
+            aws s3 cp "s3://${INDEX_BUCKET}/${HISTORY_KEY}" "$PWD/eval-results/eval-history.jsonl"
+          else
+            HEAD_ERR=$(aws s3api head-object --bucket "${INDEX_BUCKET}" --key "${HISTORY_KEY}" 2>&1 || true)
+            if echo "$HEAD_ERR" | grep -qE '404|Not Found|NoSuchKey'; then
+              touch "$PWD/eval-results/eval-history.jsonl"
+            else
+              echo "Unexpected error checking s3://${INDEX_BUCKET}/${HISTORY_KEY}: $HEAD_ERR" >&2
+              exit 1
+            fi
+          fi
+
+      - name: 1. Stage B 30-pair Bedrock Drift Monitor
+        id: drift
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
+        run: |
+          npm run eval:drift -- \
+            --strict \
+            --max-budget-usd "$BUDGET" \
+            --append-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: 2. Layer 1 Query & Vibe Expansion Eval (current-pipeline only, zero Places API)
+        id: layer1
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
+        run: |
+          npm run eval -- \
+            --current-only \
+            --strict \
+            --max-budget-usd "$BUDGET" \
+            --append-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: 3. Tier 0 Real-DB Precision/Recall + Pooled qrels (2B)
+        id: tier0
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
+          JUDGE_QRELS: ${{ inputs.judge_qrels != false }}
+        run: |
+          JUDGE_FLAG=""
+          if [ "$JUDGE_QRELS" = "true" ]; then
+            JUDGE_FLAG="--judge-qrels"
+          fi
+          npm run eval:tier0 -- \
+            --db "$PWD/tmp-index/scc-menus-compact.db" \
+            --qrels "$PWD/server/src/eval/qrels/tier0-qrels.json" \
+            $JUDGE_FLAG \
+            --strict \
+            --max-budget-usd "$BUDGET" \
+            --append-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: 4. Sampled Online LLM-as-Judge Auditor on S3 Telemetry (4C)
+        id: online_judge
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.50' }}
+        run: |
+          npm run eval:online-judge -- \
+            --s3-bucket "${INDEX_BUCKET}" \
+            --s3-prefix "telemetry/" \
+            --days 7 \
+            --sample 25 \
+            --max-budget-usd "$BUDGET" \
+            --append-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: Regenerate static SVG dashboard & sync history to S3 (6B)
+        if: always() && steps.pull_s3.outcome == 'success'
+        run: |
+          npm run eval:dashboard -- \
+            --history "$PWD/eval-results/eval-history.jsonl" \
+            --out "$PWD/eval-results/dashboard.html"
+          aws s3 cp "$PWD/eval-results/eval-history.jsonl" "s3://${INDEX_BUCKET}/${HISTORY_KEY}"
+          aws s3 cp "$PWD/eval-results/dashboard.html" "s3://${INDEX_BUCKET}/${DASHBOARD_KEY}" --content-type "text/html; charset=utf-8"
+
+      - name: Upload dashboard & eval artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-dashboard-${{ github.run_number }}
+          path: |
+            eval-results/dashboard.html
+            eval-results/eval-history.jsonl
+          retention-days: 30
+
+      - name: Auto-open PR if new pooled qrels grades were cached (2B)
+        if: always()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if git diff --quiet -- server/src/eval/qrels/tier0-qrels.json; then
+            echo "No new pooled qrels entries to sync."
+            exit 0
+          fi
+          git config user.name "dishmap-eval-bot[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B eval/qrels-update
+          git add server/src/eval/qrels/tier0-qrels.json
+          git commit -m "chore(eval): update pooled Tier 0 qrels grades"
+          git push --force origin eval/qrels-update
+          EXISTING=$(gh pr list --head eval/qrels-update --state open --json number --jq '.[0].number // empty')
+          if [ -z "$EXISTING" ]; then
+            gh pr create \
+              --base main \
+              --head eval/qrels-update \
+              --title "chore(eval): update pooled Tier 0 qrels cache" \
+              --body "Automated weekly pooled qrels cache update from Live Eval run #${{ github.run_number }}."
+          fi
+
+      - name: Open or update eval-regression GitHub Issue on failure
+        if: always() && (steps.drift.outcome == 'failure' || steps.layer1.outcome == 'failure' || steps.tier0.outcome == 'failure')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          BODY=$(cat <<EOF
+          Weekly live evaluation detected one or more hard gate regressions on \`${{ github.sha }}\`:
+          - Stage B Drift: \`${{ steps.drift.outcome }}\`
+          - Layer 1 Expander: \`${{ steps.layer1.outcome }}\`
+          - Tier 0 Real-DB: \`${{ steps.tier0.outcome }}\`
+          - Online Judge (4C): \`${{ steps.online_judge.outcome }}\`
+
+          Inspect full scorecard & SVG dashboard artifact: ${RUN_URL}
+          EOF
+          )
+          gh label create "eval-regression" --color "d73a4a" --description "Automated continuous evaluation regression" 2>/dev/null || true
+          ISSUE_NUM=$(gh issue list --label "eval-regression" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            gh issue comment "$ISSUE_NUM" --body "$BODY"
+          else
+            gh issue create --title "Eval Regression: Weekly Live Eval failed" --label "eval-regression" --body "$BODY"
+          fi
+          exit 1

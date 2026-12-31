@@ -13,17 +13,36 @@ import type {
 import { config } from '../config.js';
 import { DishCacheDb } from '../db/cache.js';
 import {
+  assertWithinBedrockBudget,
+  BedrockBudgetExceededError,
+  recordBedrockUsage,
+  runWithBedrockUsageScope,
+} from '../services/bedrock.js';
+import {
   buildExpansionPrompt,
   expandDishQuery,
 } from '../services/dishExpander.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
 import { extractJsonFromText, normalizeText } from '../utils/text.js';
 import {
+  compareAgainstBaseline,
+  formatComparisonMarkdown,
+  loadBaselineRecord,
+  saveBaselineRecord,
+} from './compare.js';
+import {
   LAYER1_CASES,
   LAYER2_ANCHORS,
   type Layer1EvalCase,
   type Layer2AnchorCase,
 } from './dataset.js';
+import {
+  appendGithubStepSummary,
+  appendHistoryJsonl,
+  resolveGitInfo,
+  type EvalCaseRecord,
+  type EvalRunRecord,
+} from './types.js';
 
 interface CandidateModelSpec {
   key: string;
@@ -161,6 +180,7 @@ async function invokeModelForExpansion(
   const { systemPrompt, userPrompt } = buildExpansionPrompt(query);
   const t0 = Date.now();
   try {
+    assertWithinBedrockBudget();
     const res = await sendWithThrottleRetry(() =>
       bedrock.send(
         new ConverseCommand({
@@ -177,6 +197,9 @@ async function invokeModelForExpansion(
         }),
       ),
     );
+    const inputTokens = res.usage?.inputTokens ?? 0;
+    const outputTokens = res.usage?.outputTokens ?? 0;
+    recordBedrockUsage(spec.modelId, inputTokens, outputTokens);
     const rawText = (res.output?.message?.content ?? [])
       .map((b) => ('text' in b && b.text ? b.text : ''))
       .join('\n');
@@ -185,10 +208,11 @@ async function invokeModelForExpansion(
       parsed,
       rawText,
       latencyMs: Date.now() - t0,
-      inputTokens: res.usage?.inputTokens ?? 0,
-      outputTokens: res.usage?.outputTokens ?? 0,
+      inputTokens,
+      outputTokens,
     };
   } catch (err) {
+    if (err instanceof BedrockBudgetExceededError) throw err;
     return {
       parsed: null,
       rawText: '',
@@ -243,6 +267,7 @@ async function judgeExpansion(
   ].join('\n');
 
   try {
+    assertWithinBedrockBudget();
     const res = await sendWithThrottleRetry(
       () =>
         bedrock.send(
@@ -254,6 +279,11 @@ async function judgeExpansion(
         ),
       5,
     );
+    recordBedrockUsage(
+      judgeModelId,
+      res.usage?.inputTokens ?? 0,
+      res.usage?.outputTokens ?? 0,
+    );
     const text = (res.output?.message?.content ?? [])
       .map((b) => ('text' in b && b.text ? b.text : ''))
       .join('\n');
@@ -264,7 +294,8 @@ async function judgeExpansion(
         reason: String(parsed.reason ?? '').slice(0, 160),
       };
     }
-  } catch {
+  } catch (err) {
+    if (err instanceof BedrockBudgetExceededError) throw err;
     // fallback below
   }
   return { score: 0, reason: 'Judge unavailable' };
@@ -904,66 +935,188 @@ function buildMarkdownReport(params: {
   return lines.join('\n');
 }
 
+function buildLayer1EvalRunRecord(params: {
+  label: string;
+  timestamp: string;
+  summary: ModelLayer1Summary;
+  estimatedCostUsd: number;
+}): EvalRunRecord {
+  const { gitSha, gitBranch } = resolveGitInfo(config.repoRoot);
+  const cases: EvalCaseRecord[] = params.summary.cases.map((c) => {
+    const failures: string[] = [];
+    if (!c.validJson) failures.push('Invalid JSON');
+    if (!c.queryTypeCorrect) failures.push(`Expected queryType mismatch (got ${c.actualQueryType})`);
+    if (c.promptLeaked) failures.push(`Prompt leak: ${c.leakedTerms.join(', ')}`);
+    if (c.judgeScore > 0 && c.judgeScore < 4) failures.push(`Low judge score ${c.judgeScore}/5 (${c.judgeReason})`);
+    return {
+      id: c.caseId,
+      query: c.query,
+      category: c.category,
+      passed: failures.length === 0,
+      metrics: {
+        validJson: c.validJson ? 1 : 0,
+        queryTypeCorrect: c.queryTypeCorrect ? 1 : 0,
+        promptLeaked: c.promptLeaked ? 1 : 0,
+        judgeScore: c.judgeScore,
+        latencyMs: c.latencyMs,
+      },
+      failures: failures.length > 0 ? failures : undefined,
+    };
+  });
+
+  return {
+    schemaVersion: 1,
+    suite: 'layer1-expander',
+    label: params.label,
+    timestamp: params.timestamp,
+    gitSha,
+    gitBranch,
+    mode: 'live',
+    metrics: {
+      validJsonPct: params.summary.validJsonPct,
+      queryTypeAccPct: params.summary.queryTypeAccPct,
+      hintHitPct: params.summary.hintHitPct,
+      promptLeakCount: params.summary.promptLeakCount,
+      vibePromptLeaks: params.summary.vibeLeakCount,
+      modifierAccPct: params.summary.modifierAccPct,
+      judgeAvg: params.summary.avgJudgeScore,
+      vibeJudgeAvg: params.summary.vibeAvgJudgeScore,
+      avgLatencyMs: params.summary.avgLatencyMs,
+      p95LatencyMs: params.summary.p95LatencyMs,
+    },
+    estimatedCostUsd: Math.round(params.estimatedCostUsd * 1_000_000) / 1_000_000,
+    passed: true,
+    failures: [],
+    warnings: [],
+    cases,
+  };
+}
+
+function readCliFlagValue(args: string[], flag: string): string | null {
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === flag && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith(`${flag}=`)) return args[i].slice(flag.length + 1);
+  }
+  return null;
+}
+
 async function main() {
   const args = process.argv.slice(2);
   const probeOnly = args.includes('--probe-only');
   const layer1Only = args.includes('--layer1-only');
   const layer2Only = args.includes('--layer2-only');
-  const labelArg = args.find((a) => a.startsWith('--label='))?.split('=')[1] ?? 'baseline';
-  const modelsArg = args
-    .find((a) => a.startsWith('--models='))
-    ?.split('=')[1]
+  const currentOnly = args.includes('--current-only');
+  const strict = args.includes('--strict');
+  const stepSummary = args.includes('--step-summary');
+  const labelArg = readCliFlagValue(args, '--label') ?? (currentOnly ? 'layer1-current' : 'baseline');
+  const modelsArg = readCliFlagValue(args, '--models')
     ?.split(',')
     .map((s) => s.trim())
     .filter(Boolean);
+  const maxBudgetRaw = readCliFlagValue(args, '--max-budget-usd');
+  const maxBudgetUsd =
+    maxBudgetRaw !== null && Number.isFinite(Number(maxBudgetRaw))
+      ? Number(maxBudgetRaw)
+      : undefined;
+  const compareBaselinePath = readCliFlagValue(args, '--compare-baseline');
+  const updateBaselinePath = readCliFlagValue(args, '--update-baseline');
+  const appendHistoryPath = readCliFlagValue(args, '--append-history');
 
-  console.log(`[eval] Probing ${CANDIDATE_MODELS.length} Bedrock models in ${config.awsRegion}...`);
-  const probes = await probeModels();
-  for (const p of probes) {
-    console.log(
-      `  ${p.accessible ? 'OK  ' : 'SKIP'} | ${p.spec.label.padEnd(22)} | ${p.spec.modelId.padEnd(44)} | ${p.latencyMs}ms${p.error ? ` | ${p.error}` : ''}`,
-    );
+  let probes: ProbeResult[] = [];
+  let accessibleSpecs: CandidateModelSpec[] = [];
+
+  if (!currentOnly) {
+    console.log(`[eval] Probing ${CANDIDATE_MODELS.length} Bedrock models in ${config.awsRegion}...`);
+    probes = await probeModels();
+    for (const p of probes) {
+      console.log(
+        `  ${p.accessible ? 'OK  ' : 'SKIP'} | ${p.spec.label.padEnd(22)} | ${p.spec.modelId.padEnd(44)} | ${p.latencyMs}ms${p.error ? ` | ${p.error}` : ''}`,
+      );
+    }
+
+    if (probeOnly) return;
+
+    accessibleSpecs = probes.filter((p) => p.accessible).map((p) => p.spec);
+    if (modelsArg && modelsArg.length > 0) {
+      accessibleSpecs = accessibleSpecs.filter(
+        (s) => modelsArg.includes(s.key) || modelsArg.includes(s.modelId),
+      );
+    }
+  } else {
+    console.log('[eval] --current-only enabled: skipping candidate model sweep, running current-pipeline only.');
   }
 
-  if (probeOnly) return;
+  const { result: evalOutputs, usage } = await runWithBedrockUsageScope(
+    async () => {
+      const judgeModelId = await pickJudgeModel();
+      console.log(`[eval] Judge model selected: ${judgeModelId ?? 'none'}`);
 
-  let accessibleSpecs = probes.filter((p) => p.accessible).map((p) => p.spec);
-  if (modelsArg && modelsArg.length > 0) {
-    accessibleSpecs = accessibleSpecs.filter(
-      (s) => modelsArg.includes(s.key) || modelsArg.includes(s.modelId),
-    );
-  }
+      const layer1 = layer2Only ? [] : await runLayer1(accessibleSpecs, judgeModelId);
+      const layer2 = layer1Only || currentOnly ? [] : await runLayer2();
+      return { judgeModelId, layer1, layer2 };
+    },
+    { maxBudgetUsd },
+  );
 
-  const judgeModelId = await pickJudgeModel();
-  console.log(`[eval] Judge model selected: ${judgeModelId ?? 'none'}`);
-
-  const layer1 = layer2Only ? [] : await runLayer1(accessibleSpecs, judgeModelId);
-  const layer2 = layer1Only ? [] : await runLayer2();
-
-  const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const { judgeModelId, layer1, layer2 } = evalOutputs;
+  const isoTimestamp = new Date().toISOString();
+  const fileTimestamp = isoTimestamp.replace(/[:.]/g, '-');
   const outDir = path.join(config.repoRoot, 'eval-results');
   fs.mkdirSync(outDir, { recursive: true });
 
-  const jsonPath = path.join(outDir, `${labelArg}-${timestamp}.json`);
-  const mdPath = path.join(outDir, `${labelArg}-${timestamp}.md`);
+  const prodSummary = layer1.find((s) => s.modelKey === 'current-pipeline');
+  let layer1Record: EvalRunRecord | null = null;
+  let comparisonMd = '';
+  if (prodSummary) {
+    layer1Record = buildLayer1EvalRunRecord({
+      label: labelArg,
+      timestamp: isoTimestamp,
+      summary: prodSummary,
+      estimatedCostUsd: usage.estimatedCostUsd,
+    });
+    const baseline = compareBaselinePath ? loadBaselineRecord(compareBaselinePath) : null;
+    const comparison = compareAgainstBaseline(layer1Record, baseline);
+    layer1Record.passed = comparison.passed;
+    layer1Record.failures = comparison.failures;
+    layer1Record.warnings = comparison.warnings;
+    comparisonMd = formatComparisonMarkdown(layer1Record, comparison);
+
+    if (updateBaselinePath) {
+      saveBaselineRecord(updateBaselinePath, layer1Record);
+    }
+    if (appendHistoryPath) {
+      appendHistoryJsonl(appendHistoryPath, layer1Record);
+    }
+    if (stepSummary) {
+      appendGithubStepSummary(comparisonMd);
+    }
+  }
+
+  const jsonPath = path.join(outDir, `${labelArg}-${fileTimestamp}.json`);
+  const mdPath = path.join(outDir, `${labelArg}-${fileTimestamp}.md`);
 
   const payload = {
     label: labelArg,
-    timestamp,
+    timestamp: isoTimestamp,
     awsRegion: config.awsRegion,
     judgeModelId,
+    estimatedCostUsd: usage.estimatedCostUsd,
     probes,
     layer1,
     layer2,
+    record: layer1Record,
   };
-  const markdown = buildMarkdownReport({
+  let markdown = buildMarkdownReport({
     label: labelArg,
-    timestamp,
+    timestamp: isoTimestamp,
     judgeModelId,
     probes,
     layer1,
     layer2,
   });
+  if (comparisonMd) {
+    markdown = `${markdown}\n${comparisonMd}`;
+  }
 
   fs.writeFileSync(jsonPath, JSON.stringify(payload, null, 2), 'utf8');
   fs.writeFileSync(mdPath, markdown, 'utf8');
@@ -971,8 +1124,16 @@ async function main() {
   console.log('\n' + '='.repeat(80));
   console.log(markdown);
   console.log('='.repeat(80));
+  console.log(`[eval] Estimated Bedrock cost: $${usage.estimatedCostUsd.toFixed(4)}`);
   console.log(`[eval] Saved JSON: ${jsonPath}`);
   console.log(`[eval] Saved Markdown: ${mdPath}`);
+
+  if (strict && layer1Record && !layer1Record.passed) {
+    console.error(
+      `[eval] STRICT FAILURE:\n${layer1Record.failures.map((f) => `  - ${f}`).join('\n')}`,
+    );
+    process.exit(1);
+  }
   process.exit(0);
 }
 

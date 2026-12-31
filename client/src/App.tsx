@@ -356,6 +356,7 @@ export function App() {
               expansion={state.expansion}
               selectedPlaceId={selectedPlaceId}
               activeDishChipId={state.activeDishChipId}
+              searchId={state.searchId}
               onSelectPlace={handleSelectPlace}
               showUnverified={showUnverified}
               onToggleUnverified={() => setShowUnverified((v) => !v)}
