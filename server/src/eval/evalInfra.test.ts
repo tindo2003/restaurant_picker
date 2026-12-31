@@ -7,8 +7,10 @@ import {
   BedrockBudgetExceededError,
   estimateBedrockCostUsd,
   getActiveBedrockUsage,
+  isBedrockThrottlingError,
   recordBedrockUsage,
   runWithBedrockUsageScope,
+  withBedrockThrottleRetry,
 } from '../services/bedrock.js';
 import { generateDashboardHtml } from './buildDashboard.js';
 import { compareAgainstBaseline, formatComparisonMarkdown } from './compare.js';
@@ -151,5 +153,61 @@ describe('Continuous Eval Infrastructure (Phase 1)', () => {
         { maxBudgetUsd: 0.5 },
       ),
     ).rejects.toThrow(BedrockBudgetExceededError);
+  });
+
+  it('withBedrockThrottleRetry retries transient throttling errors and skips non-throttling/budget errors', async () => {
+    const throttleErr = Object.assign(new Error('Too many requests, please wait before trying again.'), {
+      name: 'ThrottlingException',
+      $metadata: { httpStatusCode: 429 },
+    });
+    expect(isBedrockThrottlingError(throttleErr)).toBe(true);
+    expect(isBedrockThrottlingError(new Error('ValidationException: bad schema'))).toBe(false);
+    expect(isBedrockThrottlingError(new BedrockBudgetExceededError(0.5, 0.5))).toBe(false);
+
+    const delays: number[] = [];
+    let attempts = 0;
+    const result = await withBedrockThrottleRetry(
+      async () => {
+        attempts += 1;
+        if (attempts < 3) throw throttleErr;
+        return 'ok';
+      },
+      {
+        maxAttempts: 4,
+        baseDelayMs: 100,
+        maxDelayMs: 500,
+        sleepFn: async (ms) => {
+          delays.push(ms);
+        },
+      },
+    );
+    expect(result).toBe('ok');
+    expect(attempts).toBe(3);
+    expect(delays).toHaveLength(2);
+    expect(delays[0]).toBeGreaterThanOrEqual(100);
+    expect(delays[1]).toBeGreaterThanOrEqual(200);
+
+    let nonThrottleAttempts = 0;
+    await expect(
+      withBedrockThrottleRetry(
+        async () => {
+          nonThrottleAttempts += 1;
+          throw new Error('Malformed request');
+        },
+        { sleepFn: async () => {} },
+      ),
+    ).rejects.toThrow('Malformed request');
+    expect(nonThrottleAttempts).toBe(1);
+
+    const ac = new AbortController();
+    ac.abort(new Error('user cancelled'));
+    await expect(
+      withBedrockThrottleRetry(
+        async () => {
+          throw throttleErr;
+        },
+        { signal: ac.signal, sleepFn: async () => {} },
+      ),
+    ).rejects.toThrow('user cancelled');
   });
 });
