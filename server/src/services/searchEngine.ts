@@ -286,6 +286,11 @@ export async function runDishSearchStream(
       stats.totalCandidatesInRadius = hydrated.restaurants.length;
       stats.checkedCount = hydrated.restaurants.length;
       stats.remainingUnchecked = 0;
+      stats.stageBUsed = bestLocal.stageBUsed;
+      stats.stageBCacheHits = bestLocal.stageBCacheHits;
+      stats.stageBOmissions = bestLocal.stageBOmissions;
+      stats.hydeCacheHit = bestLocal.hydeCacheHit;
+      stats.usedVector = bestLocal.usedVector;
 
       // Remap C3 chip placeIds to hydrated Google Place IDs and emit chips before cards
       const remappedChips = remapGroundedChipPlaceIds(

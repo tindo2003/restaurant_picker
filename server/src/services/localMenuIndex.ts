@@ -240,6 +240,7 @@ export interface LocalSearchResult {
   similarRestaurantCount: number;
   stageBCacheHits: number;
   stageBUsed: boolean;
+  stageBOmissions: number;
   elapsedMs: number;
 }
 
@@ -800,6 +801,7 @@ export class LocalMenuIndex {
         similarRestaurantCount: 0,
         stageBCacheHits: 0,
         stageBUsed: false,
+        stageBOmissions: 0,
         elapsedMs: 0,
       };
     }
@@ -1174,6 +1176,7 @@ export class LocalMenuIndex {
     const verdictBySig = new Map<string, StageBVerdict>();
     let stageBCacheHits = 0;
     let stageBUsed = false;
+    let stageBOmissions = 0;
 
     const allSigHashes = Array.from(signatureCandidates.keys());
     if (allSigHashes.length > 0 && stageBQueryKey) {
@@ -1266,8 +1269,9 @@ export class LocalMenuIndex {
             });
           }
           if (appliedCount < uncachedCandidates.length) {
+            stageBOmissions = uncachedCandidates.length - appliedCount;
             console.warn(
-              `[local-menu-index] Stage B omitted ${uncachedCandidates.length - appliedCount}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+              `[local-menu-index] Stage B omitted ${stageBOmissions}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
             );
           }
           if (toPersist.length > 0) {
@@ -1452,6 +1456,7 @@ export class LocalMenuIndex {
       similarRestaurantCount,
       stageBCacheHits,
       stageBUsed,
+      stageBOmissions,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     };
   }

@@ -12,7 +12,14 @@
     "start": "node server/dist/server/src/index.js",
     "build": "npm run build --workspace=server && npm run build --workspace=client",
     "test": "npm run test --workspace=server",
-    "eval": "npm run eval --workspace=server",
+    "eval": "npm run eval --workspace=server --",
+    "eval:tier0": "npm run eval:tier0 --workspace=server --",
+    "eval:tier0:ci": "npm run eval:tier0:ci --workspace=server --",
+    "eval:drift": "npm run eval:drift --workspace=server --",
+    "eval:dashboard": "npm run eval:dashboard --workspace=server --",
+    "eval:canary": "npm run eval:canary --workspace=server --",
+    "eval:online-judge": "npm run eval:online-judge --workspace=server --",
+    "eval:mine": "npm run eval:mine --workspace=server --",
     "typecheck": "npm run typecheck --workspace=server && npm run typecheck --workspace=client"
   },
   "devDependencies": {

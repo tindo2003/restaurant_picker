@@ -1,4 +1,9 @@
-export type Tier0QueryCategory = 'exact_dish' | 'modifier_dish' | 'vibe';
+export type Tier0QueryCategory =
+  | 'exact_dish'
+  | 'modifier_dish'
+  | 'vibe'
+  | 'punctuation_edge'
+  | 'abstention';
 
 export interface Tier0EvalCase {
   id: string;
@@ -10,12 +15,16 @@ export interface Tier0EvalCase {
   radiusMiles: number;
   /** Normalized dish-name or description signals expected in confirmed_menu results */
   expectedDishSignals: string[];
+  /** Strongest top-rank signals used for MRR@5 / graded NDCG@5 (defaults to expectedDishSignals) */
+  expectedTopSignals?: string[];
   /** Optional known South Bay restaurant names expected for high-priority anchors */
   expectedRestaurantHints?: string[];
   /** Dish names/tokens that represent known false-positive traps if placed in confirmed_menu */
   falsePositiveTraps: string[];
   /** Optional trailing modifier that should be stripped before FTS5 / matched via evidence */
   expectedModifier?: string;
+  /** When true, zero confirmed_menu results are expected (negative/abstention probe) */
+  expectZeroConfirmed?: boolean;
   notes: string;
 }
 
@@ -499,5 +508,64 @@ export const TIER0_EVAL_CASES: Tier0EvalCase[] = [
       'garlic noodle',
     ],
     notes: 'Sweet icy tropical dessert vibe; zero savory soup/entrée leakage allowed.',
+  },
+
+  // === Punctuation & FTS5 tokenization edge cases (4 cases) ===
+  {
+    id: 'tier0-punct-general-tsos',
+    query: "general tso's chicken",
+    category: 'punctuation_edge',
+    ...SAN_JOSE,
+    radiusMiles: 10,
+    expectedDishSignals: ["general tso's chicken", 'general tso chicken', 'general tsos chicken', 'general tso'],
+    expectedTopSignals: ["general tso's chicken", 'general tso chicken'],
+    falsePositiveTraps: ['orange chicken', 'kung pao chicken', 'teriyaki chicken', 'chicken pho'],
+    notes: 'Tests possessive apostrophe handling in FTS5 tokenization ("tso\'s" vs "tsos").',
+  },
+  {
+    id: 'tier0-punct-tom-yum',
+    query: 'tom-yum',
+    category: 'punctuation_edge',
+    ...MOUNTAIN_VIEW,
+    radiusMiles: 10,
+    expectedDishSignals: ['tom yum', 'tom-yum', 'tomyum', 'tom yam'],
+    expectedTopSignals: ['tom yum', 'tom-yum'],
+    falsePositiveTraps: ['pad thai', 'green curry', 'khao soi', 'laksa'],
+    notes: 'Tests hyphenated query matching space-separated Thai hot & sour soup.',
+  },
+  {
+    id: 'tier0-punct-banh-mi',
+    query: 'banh-mi',
+    category: 'punctuation_edge',
+    ...SAN_JOSE,
+    radiusMiles: 10,
+    expectedDishSignals: ['banh mi', 'banh-mi', 'bánh mì'],
+    expectedTopSignals: ['banh mi', 'bánh mì'],
+    falsePositiveTraps: ['banh beo', 'banh xeo', 'banh canh', 'pho'],
+    notes: 'Tests hyphenated Vietnamese sandwich query matching diacritic menu title.',
+  },
+  {
+    id: 'tier0-punct-crab-asparagus',
+    query: 'crab&asparagus',
+    category: 'punctuation_edge',
+    ...SAN_JOSE,
+    radiusMiles: 10,
+    expectedDishSignals: ['crab & asparagus', 'crab and asparagus', 'sup mang cua', 'crab asparagus'],
+    expectedTopSignals: ['crab & asparagus', 'crab and asparagus', 'sup mang cua'],
+    falsePositiveTraps: ['bun rieu', 'pho', 'cuatro quesos', 'sopes'],
+    notes: 'Tests tight ampersand tokenization parity ("crab&asparagus" -> "crab" AND "asparagus").',
+  },
+
+  // === Abstention / Negative probe (1 case) ===
+  {
+    id: 'tier0-abstention-absent-dish',
+    query: 'zanzibari urojo mix',
+    category: 'abstention',
+    ...SAN_JOSE,
+    radiusMiles: 10,
+    expectedDishSignals: [],
+    falsePositiveTraps: ['pho', 'ramen', 'pad thai', 'tacos al pastor', 'sup cua', 'congee', 'caesar salad'],
+    expectZeroConfirmed: true,
+    notes: 'Absent dish negative probe; fail-closed Stage B must return 0 confirmed_menu results.',
   },
 ];

@@ -1,0 +1,72 @@
+name: CI & Offline Eval Gate
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  offline-eval-gate:
+    name: Tests, Build & Tier 0 Offline Ratchet ($0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install root workspace dependencies
+        run: npm ci
+
+      - name: Install indexer dependencies
+        working-directory: indexer
+        run: npm ci
+
+      - name: Typecheck server & client
+        run: npm run typecheck
+
+      - name: Run server unit & metamorphic invariance tests (2C)
+        run: npm run test
+
+      - name: Build & test indexer
+        working-directory: indexer
+        run: npm test
+
+      - name: Build server & client bundles
+        run: npm run build
+
+      - name: Run Tier 0 offline fixture eval + baseline ratchet (2A + 6A)
+        run: |
+          npm run eval:tier0:ci -- \
+            --append-history "$PWD/eval-results/ci-history.jsonl" \
+            --step-summary
+
+      - name: Generate static SVG eval dashboard (1A + 6B)
+        if: always()
+        run: |
+          npm run eval:dashboard -- \
+            --history "$PWD/eval-results/ci-history.jsonl" \
+            --out "$PWD/eval-results/dashboard.html"
+
+      - name: Upload eval dashboard & report artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-eval-dashboard-${{ github.run_number }}
+          path: |
+            eval-results/dashboard.html
+            eval-results/ci-history.jsonl
+          retention-days: 14

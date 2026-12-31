@@ -10,6 +10,7 @@ import { isBedrockConfigured } from './services/bedrock.js';
 import { isGeminiConfigured } from './services/gemini.js';
 import { syncLocalMenuDbFromS3 } from './services/localMenuDbSync.js';
 import { getLocalMenuIndex } from './services/localMenuIndex.js';
+import { startInProcessTelemetryExporter } from './services/telemetryExporter.js';
 
 async function startServer(): Promise<void> {
   const app = express();
@@ -27,6 +28,11 @@ async function startServer(): Promise<void> {
   // Optional Section 5 Step 3 startup S3 sync (atomic .tmp -> rename) before opening read-only SQLite DB
   const s3Sync = await syncLocalMenuDbFromS3();
   const localIndex = getLocalMenuIndex();
+
+  // In-process daily + startup catch-up telemetry JSONL exporter to S3 + 30-day rolling cache prune
+  if (!config.useMockData) {
+    startInProcessTelemetryExporter(cache);
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({

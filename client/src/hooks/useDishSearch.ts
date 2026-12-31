@@ -52,6 +52,7 @@ export interface DishSearchState {
   hasMore: boolean;
   nextOffset: number;
   hasSearched: boolean;
+  searchId: string | null;
 }
 
 const INITIAL_STATE: DishSearchState = {
@@ -76,9 +77,20 @@ const INITIAL_STATE: DishSearchState = {
   hasMore: false,
   nextOffset: 0,
   hasSearched: false,
+  searchId: null,
 };
 
 const MAX_SELECTED_DISHES = 3;
+
+function createEphemeralId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Ephemeral in-memory per-tab session ID for 15s reformulation detection (never stored in cookies/localStorage)
+const EPHEMERAL_TAB_SESSION_ID = createEphemeralId();
 
 function isWithinLocalIndexBounds(
   lat: number,
@@ -95,6 +107,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const eventSourceRef = useRef<EventSource | null>(null);
   const expandAbortRef = useRef<AbortController | null>(null);
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
+  const lastSearchIdRef = useRef<string | null>(null);
   const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
     localIndexStatus,
   );
@@ -124,6 +137,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       const refresh = Boolean(options.refresh);
       const offset = options.offset ?? 0;
       const append = Boolean(options.append);
+      const searchId = append
+        ? lastSearchIdRef.current ?? createEphemeralId()
+        : createEphemeralId();
+      lastSearchIdRef.current = searchId;
 
       const labelText =
         params.dishes && params.dishes.length > 0
@@ -138,6 +155,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         error: null,
         vibePicker: null,
         hasSearched: true,
+        searchId,
         ...(append
           ? {}
           : {
@@ -162,6 +180,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       url.searchParams.set('lat', String(params.lat));
       url.searchParams.set('lng', String(params.lng));
       url.searchParams.set('radius', String(params.radiusMiles));
+      url.searchParams.set('sid', searchId);
+      url.searchParams.set('tsid', EPHEMERAL_TAB_SESSION_ID);
       if (params.dishes && params.dishes.length > 0) {
         url.searchParams.set('dishes', params.dishes.join('|'));
       }

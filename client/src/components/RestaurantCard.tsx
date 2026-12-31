@@ -7,7 +7,34 @@ interface RestaurantCardProps {
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
+  searchId?: string | null;
   onSelect: (placeId: string) => void;
+}
+
+function sendClickBeacon(payload: {
+  searchId: string;
+  targetType: 'menu' | 'maps';
+  placeId: string;
+  restaurantName: string;
+  dishName: string;
+  tier: string;
+}): void {
+  try {
+    const body = JSON.stringify(payload);
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon('/api/telemetry/click', blob);
+      return;
+    }
+    void fetch('/api/telemetry/click', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // telemetry is strictly best-effort
+  }
 }
 
 function normalizeDishLabel(text: string): string {
@@ -40,6 +67,7 @@ export function RestaurantCard({
   selected,
   modifiers,
   activeDishChipId = null,
+  searchId = null,
   onSelect,
 }: RestaurantCardProps) {
   const [showExtraDishes, setShowExtraDishes] = useState(false);
@@ -98,6 +126,18 @@ export function RestaurantCard({
     evidence.sourceLabel === 'Menu Index'
       ? 'Menu'
       : evidence.sourceLabel || 'Menu';
+
+  const emitOutboundClick = (targetType: 'menu' | 'maps') => {
+    if (!searchId) return;
+    sendClickBeacon({
+      searchId,
+      targetType,
+      placeId: restaurant.placeId,
+      restaurantName: restaurant.name,
+      dishName: bandTitle,
+      tier: evidence.tier,
+    });
+  };
 
   return (
     <article
@@ -185,7 +225,10 @@ export function RestaurantCard({
                   href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    emitOutboundClick('menu');
+                  }}
                 >
                   <ExternalLink size={12} />
                   {sourceLinkLabel}
@@ -195,7 +238,10 @@ export function RestaurantCard({
               href={restaurant.googleMapsUri}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                emitOutboundClick('maps');
+              }}
             >
               <MapPin size={12} />
               Maps

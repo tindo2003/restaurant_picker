@@ -1,0 +1,151 @@
+import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import { config } from '../config.js';
+import type { DishCacheStore, SearchTelemetryRecord } from '../db/cache.js';
+
+export interface TelemetryExportOptions {
+  bucket?: string | null;
+  prefix?: string;
+  region?: string;
+  intervalMs?: number;
+  retentionDays?: number;
+}
+
+export function resolveTelemetryS3Config(options: TelemetryExportOptions = {}): {
+  bucket: string | null;
+  prefix: string;
+  region: string;
+} {
+  let bucket = (options.bucket ?? process.env.TELEMETRY_S3_BUCKET ?? '').trim() || null;
+  if (!bucket && config.localMenuDbS3Uri) {
+    const m = /^s3:\/\/([^/]+)\//.exec(config.localMenuDbS3Uri);
+    if (m) bucket = m[1];
+  }
+  const rawPrefix = (options.prefix ?? process.env.TELEMETRY_S3_PREFIX ?? 'telemetry/').trim();
+  const prefix = rawPrefix.endsWith('/') ? rawPrefix : `${rawPrefix}/`;
+  const region = (options.region ?? config.awsS3Region).trim();
+  return { bucket, prefix, region };
+}
+
+export function groupTelemetryByUtcDay(
+  rows: SearchTelemetryRecord[],
+): Map<string, SearchTelemetryRecord[]> {
+  const byDay = new Map<string, SearchTelemetryRecord[]>();
+  for (const row of rows) {
+    const day = new Date(row.createdAt).toISOString().slice(0, 10);
+    const list = byDay.get(day) ?? [];
+    list.push(row);
+    byDay.set(day, list);
+  }
+  return byDay;
+}
+
+export async function exportTelemetrySnapshotToS3(
+  cache: DishCacheStore,
+  options: TelemetryExportOptions & { lookbackDays?: number; s3Client?: S3Client } = {},
+): Promise<{
+  status: 'exported' | 'skipped' | 'empty' | 'error';
+  uploadedKeys: string[];
+  rowCount: number;
+  prunedRows: number;
+  error?: string;
+}> {
+  const prunedRows = cache.pruneExpiredRows(options.retentionDays ?? 30);
+  const { bucket, prefix, region } = resolveTelemetryS3Config(options);
+
+  if (!bucket || !config.hasAwsCredentials) {
+    return {
+      status: 'skipped',
+      uploadedKeys: [],
+      rowCount: 0,
+      prunedRows,
+    };
+  }
+
+  const lookbackDays = options.lookbackDays ?? 2;
+  const sinceMs = Date.now() - lookbackDays * 24 * 60 * 60 * 1000;
+  const rows = cache.getTelemetryRowsForExport(sinceMs, 5000);
+  if (rows.length === 0) {
+    return {
+      status: 'empty',
+      uploadedKeys: [],
+      rowCount: 0,
+      prunedRows,
+    };
+  }
+
+  const client = options.s3Client ?? new S3Client({ region });
+  const byDay = groupTelemetryByUtcDay(rows);
+  const uploadedKeys: string[] = [];
+
+  try {
+    for (const [day, dayRows] of byDay.entries()) {
+      const key = `${prefix}${day}.jsonl`;
+      const body = dayRows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+      await client.send(
+        new PutObjectCommand({
+          Bucket: bucket,
+          Key: key,
+          Body: body,
+          ContentType: 'application/x-ndjson',
+        }),
+      );
+      uploadedKeys.push(key);
+    }
+    return {
+      status: 'exported',
+      uploadedKeys,
+      rowCount: rows.length,
+      prunedRows,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn(`[telemetry-exporter] S3 export failed (${bucket}/${prefix}):`, msg);
+    return {
+      status: 'error',
+      uploadedKeys,
+      rowCount: rows.length,
+      prunedRows,
+      error: msg,
+    };
+  }
+}
+
+/**
+ * Starts the in-process daily + startup catch-up telemetry exporter inside the Express server.
+ * Deploys cleanly with zero new systemd units on EC2 and uses the existing EC2 IAM Instance Profile.
+ */
+export function startInProcessTelemetryExporter(
+  cache: DishCacheStore,
+  options: TelemetryExportOptions = {},
+): { stop: () => void } {
+  const intervalMs = options.intervalMs ?? 24 * 60 * 60 * 1000;
+  const runOnce = async (trigger: 'startup' | 'daily') => {
+    const res = await exportTelemetrySnapshotToS3(cache, {
+      ...options,
+      lookbackDays: trigger === 'startup' ? 3 : 2,
+    });
+    if (res.status === 'exported') {
+      console.log(
+        `[telemetry-exporter] ${trigger} exported ${res.rowCount} rows to ${res.uploadedKeys.join(', ')} (pruned ${res.prunedRows} expired rows)`,
+      );
+    }
+  };
+
+  // Defer startup catch-up by 20s so it never competes with server boot / S3 DB sync
+  const startupTimer = setTimeout(() => {
+    void runOnce('startup');
+  }, 20_000);
+  startupTimer.unref?.();
+
+  const dailyTimer = setInterval(() => {
+    void runOnce('daily');
+  }, intervalMs);
+  dailyTimer.unref?.();
+
+  return {
+    stop: () => {
+      clearTimeout(startupTimer);
+      clearInterval(dailyTimer);
+    },
+  };
+}
