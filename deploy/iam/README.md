@@ -55,3 +55,24 @@ aws iam put-role-policy \
 ```
 
 On the EC2 host (`.env` or systemd `Environment=`), ensure `USE_AWS_IAM_ROLE=true` is set (required so the server uses the EC2 Instance Profile without static AWS keys). Telemetry export is then enabled automatically when `LOCAL_MENU_DB_S3_URI` is configured, or you can override the destination via `TELEMETRY_S3_BUCKET` / `TELEMETRY_S3_PREFIX=telemetry/`.
+
+## 4. Activate First-Party Telemetry Admin UI & Daily SQLite S3 Backups on EC2
+
+PR #4 adds a dedicated SQLite telemetry store (`data/telemetry.db`), a token-gated Admin Web UI (`/api/admin/telemetry/ui`, fail-closed `503` when unset), and daily worker-thread `VACUUM INTO` gzipped snapshot backups to S3.
+
+Add these variables to `/opt/dishmap/.env` on EC2 and run `deploy/ec2-redeploy.sh`:
+
+```bash
+# Generate a strong secret (e.g. `openssl rand -hex 32`) to enable /api/admin/telemetry/ui & /api/admin/telemetry/*
+TELEMETRY_ADMIN_TOKEN=<random-32-byte-hex-secret>
+
+# Daily gzipped SQLite snapshot destination (telemetry-YYYY-MM-DD.db.gz + telemetry-latest.db.gz)
+TELEMETRY_S3_BACKUP_URI=s3://dishmap-menu-index-236553837104/telemetry/backups/
+
+# Express proxy hop count behind Caddy/ALB (defaults to 1)
+TRUST_PROXY=1
+```
+
+- **IAM compatibility:** No additional IAM permissions are required beyond `DishMapEc2TelemetryPutS3` above (`s3:PutObject` on `telemetry/*`). Updating `telemetry-latest.db.gz` attempts `CopyObject` first and automatically falls back to a second streamed `PutObject` on `403 AccessDenied` under write-only IAM policies.
+- **Verify:** `curl -s https://dishmap-50-112-93-136.sslip.io/api/health | jq .telemetry` should report `"enabled": true`, `"adminUiEnabled": true`, and `"s3BackupEnabled": true`.
+
