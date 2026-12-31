@@ -1,9 +1,12 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
+import { trackClientEvent } from '../telemetry/telemetry';
 
 interface RestaurantCardProps {
   restaurant: VerifiedRestaurant;
+  rank?: number;
+  searchId?: string | null;
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
@@ -37,6 +40,8 @@ function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean 
 
 export function RestaurantCard({
   restaurant,
+  rank,
+  searchId = null,
   selected,
   modifiers,
   activeDishChipId = null,
@@ -99,6 +104,20 @@ export function RestaurantCard({
       ? 'Menu'
       : evidence.sourceLabel || 'Menu';
 
+  const emitOutboundClick = (target: 'maps' | 'menu') => {
+    trackClientEvent(
+      'outbound_click',
+      {
+        target,
+        rank: rank ?? null,
+        tier: evidence.tier,
+        placeId: restaurant.placeId,
+        sourceType: evidence.sourceType,
+      },
+      searchId,
+    );
+  };
+
   return (
     <article
       id={`card-${restaurant.placeId}`}
@@ -150,7 +169,20 @@ export function RestaurantCard({
               aria-expanded={showExtraDishes}
               onClick={(e) => {
                 e.stopPropagation();
-                setShowExtraDishes((open) => !open);
+                setShowExtraDishes((open) => {
+                  const next = !open;
+                  trackClientEvent(
+                    'extra_dishes_expand',
+                    {
+                      expanded: next,
+                      extraCount: extraDishes.length,
+                      placeId: restaurant.placeId,
+                      rank: rank ?? null,
+                    },
+                    searchId,
+                  );
+                  return next;
+                });
               }}
             >
               <span>
@@ -185,7 +217,10 @@ export function RestaurantCard({
                   href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    emitOutboundClick('menu');
+                  }}
                 >
                   <ExternalLink size={12} />
                   {sourceLinkLabel}
@@ -195,7 +230,10 @@ export function RestaurantCard({
               href={restaurant.googleMapsUri}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                emitOutboundClick('maps');
+              }}
             >
               <MapPin size={12} />
               Maps

@@ -29,6 +29,11 @@ import {
   getCuratedDishVariants,
   stripHoursModifiers,
 } from './dishExpander.js';
+import {
+  recordSpan,
+  recordStageBMetrics,
+  recordTier0Signals,
+} from '../telemetry/context.js';
 
 export type {
   StageBCandidateInput,
@@ -833,6 +838,8 @@ export class LocalMenuIndex {
           new Set(ftsQueries.flatMap((q) => getCuratedDishVariants(q))),
         )
       : [];
+    const ftsStart = performance.now();
+    const ftsWallStart = Date.now();
     const {
       rankedDishIds: ftsRanked,
       exactMatchDishIds,
@@ -845,6 +852,17 @@ export class LocalMenuIndex {
       radiusMiles: params.radiusMiles,
       poolSize,
     });
+    recordSpan(
+      'tier0.fts',
+      performance.now() - ftsStart,
+      'ok',
+      {
+        radiusMiles: params.radiusMiles,
+        hits: ftsRanked.length,
+        exactHits: exactMatchDishIds.size,
+      },
+      ftsWallStart,
+    );
 
     // 2. Check normalized-query HyDE + Cohere search_query cache (LRU -> SQLite 7-day TTL)
     let hydeText: string | null = null;
@@ -873,6 +891,7 @@ export class LocalMenuIndex {
           canonicalTitle = lruHit.canonicalTitle;
           queryVector = lruHit.queryVector;
           hydeCacheHit = true;
+          recordSpan('tier0.hyde', 0, 'cache_hit', { layer: 'lru', needsHyde });
         } else {
           const dbHit = await params.cache.getHydeEntry(
             cacheKey,
@@ -883,6 +902,7 @@ export class LocalMenuIndex {
             canonicalTitle = dbHit.canonicalTitle;
             queryVector = dbHit.queryVector;
             hydeCacheHit = true;
+            recordSpan('tier0.hyde', 0, 'cache_hit', { layer: 'sqlite', needsHyde });
             this.setInLru(cacheKey, {
               hydeText: dbHit.hydeText,
               canonicalTitle: dbHit.canonicalTitle,
@@ -898,7 +918,16 @@ export class LocalMenuIndex {
       if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
         let textToEmbed = embedQueryText;
         if (needsHyde) {
+          const hydeStart = performance.now();
+          const hydeWallStart = Date.now();
           const hydeRes = await this.hydeFn(embedQueryText, params.signal);
+          recordSpan(
+            'tier0.hyde',
+            performance.now() - hydeStart,
+            params.signal?.aborted ? 'aborted' : hydeRes?.hydeText ? 'ok' : 'error',
+            { layer: 'bedrock', isVibe },
+            hydeWallStart,
+          );
           if (hydeRes?.hydeText) {
             hydeText = hydeRes.hydeText;
             canonicalTitle = hydeRes.canonicalTitle;
@@ -908,7 +937,20 @@ export class LocalMenuIndex {
         }
 
         if (!params.signal?.aborted) {
+          const embedStart = performance.now();
+          const embedWallStart = Date.now();
           const emb = await this.embedQueryFn(textToEmbed, params.signal);
+          recordSpan(
+            'tier0.embed',
+            performance.now() - embedStart,
+            params.signal?.aborted
+              ? 'aborted'
+              : emb && emb.vector.length > 0
+                ? 'ok'
+                : 'error',
+            { textLen: textToEmbed.length },
+            embedWallStart,
+          );
           if (emb && emb.vector.length > 0) {
             queryVector = emb.vector;
             usedBedrock = true;
@@ -935,6 +977,8 @@ export class LocalMenuIndex {
     const vectorRanked: Array<{ dish_id: number; score: number; distMiles: number }> = [];
     const usedVector = Boolean(queryVector && queryVector.length > 0);
     if (usedVector && queryVector) {
+      const vecStart = performance.now();
+      const vecWallStart = Date.now();
       const qNorm = computeL2NormInt8(queryVector);
       if (qNorm > 0) {
         const box = circleToBoundingBox(
@@ -1050,6 +1094,13 @@ export class LocalMenuIndex {
           }
         }
       }
+      recordSpan(
+        'tier0.vector_scan',
+        performance.now() - vecStart,
+        'ok',
+        { hits: vectorRanked.length, radiusMiles: params.radiusMiles },
+        vecWallStart,
+      );
     }
 
     // 4. Stage A Reciprocal Rank Fusion (k = 60) -> dedupe top-40 unique dish signatures
@@ -1174,9 +1225,13 @@ export class LocalMenuIndex {
     const verdictBySig = new Map<string, StageBVerdict>();
     let stageBCacheHits = 0;
     let stageBUsed = false;
+    let stageBOmitted = 0;
+    let stageBFailedClosed = false;
 
     const allSigHashes = Array.from(signatureCandidates.keys());
     if (allSigHashes.length > 0 && stageBQueryKey) {
+      const stageBStart = performance.now();
+      const stageBWallStart = Date.now();
       const missingAfterLru: string[] = [];
 
       if (!params.refresh) {
@@ -1222,6 +1277,13 @@ export class LocalMenuIndex {
 
       if (uncachedCandidates.length === 0) {
         stageBUsed = true;
+        recordSpan(
+          'tier0.stage_b',
+          performance.now() - stageBStart,
+          'cache_hit',
+          { candidates: allSigHashes.length, cacheHits: stageBCacheHits },
+          stageBWallStart,
+        );
       } else if (!params.skipLlm && !params.signal?.aborted) {
         let stageBRes: StageBClassifyResult | null = null;
         try {
@@ -1266,8 +1328,9 @@ export class LocalMenuIndex {
             });
           }
           if (appliedCount < uncachedCandidates.length) {
+            stageBOmitted = uncachedCandidates.length - appliedCount;
             console.warn(
-              `[local-menu-index] Stage B omitted ${uncachedCandidates.length - appliedCount}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+              `[local-menu-index] Stage B omitted ${stageBOmitted}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
             );
           }
           if (toPersist.length > 0) {
@@ -1277,14 +1340,64 @@ export class LocalMenuIndex {
               toPersist,
             );
           }
+          recordSpan(
+            'tier0.stage_b',
+            performance.now() - stageBStart,
+            'ok',
+            {
+              candidates: allSigHashes.length,
+              uncached: uncachedCandidates.length,
+              omitted: stageBOmitted,
+              modelId: stageBRes.modelId,
+            },
+            stageBWallStart,
+          );
         } else {
           stageBUsed = false;
+          stageBFailedClosed = !params.signal?.aborted;
+          recordSpan(
+            'tier0.stage_b',
+            performance.now() - stageBStart,
+            params.signal?.aborted ? 'aborted' : 'error',
+            {
+              candidates: allSigHashes.length,
+              uncached: uncachedCandidates.length,
+              failedClosed: stageBFailedClosed,
+            },
+            stageBWallStart,
+          );
         }
       } else {
         // skipLlm: true or aborted with uncached candidates -> fail closed
         stageBUsed = false;
+        stageBFailedClosed = !params.signal?.aborted;
       }
+
+      let exactVerdicts = 0;
+      let similarVerdicts = 0;
+      let rejectVerdicts = 0;
+      for (const v of verdictBySig.values()) {
+        if (v === 'exact') exactVerdicts += 1;
+        else if (v === 'similar') similarVerdicts += 1;
+        else rejectVerdicts += 1;
+      }
+      recordStageBMetrics({
+        candidates: allSigHashes.length,
+        cacheHits: stageBCacheHits,
+        exact: exactVerdicts,
+        similar: similarVerdicts,
+        reject: rejectVerdicts,
+        omitted: stageBOmitted,
+        failedClosed: stageBFailedClosed,
+      });
     }
+
+    recordTier0Signals({
+      hydeUsed: Boolean(hydeText),
+      hydeCacheHit,
+      vectorUsed: usedVector,
+      localIndexMs: performance.now() - start,
+    });
 
     // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
     // while rescuing unjudged Pass 1A/1B strict-AND matches on full or partial Stage B misses)

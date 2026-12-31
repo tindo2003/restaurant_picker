@@ -6,16 +6,22 @@ import { config } from './config.js';
 import { getCacheDb } from './db/cache.js';
 import { geocodeRouter } from './routes/geocode.js';
 import { searchRouter } from './routes/search.js';
+import { telemetryRouter } from './routes/telemetry.js';
 import { isBedrockConfigured } from './services/bedrock.js';
 import { isGeminiConfigured } from './services/gemini.js';
 import { syncLocalMenuDbFromS3 } from './services/localMenuDbSync.js';
 import { getLocalMenuIndex } from './services/localMenuIndex.js';
+import {
+  getLastBackupResult,
+  initTelemetry,
+  shutdownTelemetry,
+} from './telemetry/sink.js';
 
 async function startServer(): Promise<void> {
   const app = express();
 
   app.use(cors());
-  app.use(express.json());
+  app.use(express.json({ limit: '64kb' }));
   app.use((req, _res, next) => {
     console.log(`[dish-finder] ${req.method} ${req.url}`);
     next();
@@ -28,6 +34,9 @@ async function startServer(): Promise<void> {
   const s3Sync = await syncLocalMenuDbFromS3();
   const localIndex = getLocalMenuIndex();
 
+  // Initialize dedicated SQLite telemetry store (data/telemetry.db) & daily S3 snapshot timer
+  initTelemetry();
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -38,6 +47,12 @@ async function startServer(): Promise<void> {
         status: s3Sync.status,
         etag: s3Sync.etag,
         elapsedMs: s3Sync.elapsedMs,
+      },
+      telemetry: {
+        enabled: config.telemetryEnabled,
+        adminUiEnabled: config.telemetryAdminToken.length > 0,
+        s3BackupEnabled: Boolean(config.telemetryS3BackupUri),
+        lastBackupStatus: getLastBackupResult()?.status ?? null,
       },
       providers: {
         googlePlaces: config.googlePlacesApiKey.length > 0,
@@ -54,6 +69,7 @@ async function startServer(): Promise<void> {
 
   app.use('/api', geocodeRouter);
   app.use('/api', searchRouter);
+  app.use('/api', telemetryRouter);
 
   // Serve built React SPA when client/dist exists (production / EC2)
   if (fs.existsSync(config.clientDistDir)) {
@@ -67,11 +83,23 @@ async function startServer(): Promise<void> {
     });
   }
 
-  app.listen(config.port, config.host, () => {
+  const server = app.listen(config.port, config.host, () => {
     console.log(
       `[dish-finder] Server listening on http://${config.host}:${config.port} | mode=${config.useMockData ? 'MOCK' : 'LIVE'} | cache=${cache.backend}`,
     );
   });
+
+  const gracefulShutdown = (signal: string) => {
+    console.log(`[dish-finder] Received ${signal} — flushing telemetry and closing server…`);
+    shutdownTelemetry();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 5000).unref();
+  };
+
+  process.once('SIGINT', () => gracefulShutdown('SIGINT'));
+  process.once('SIGTERM', () => gracefulShutdown('SIGTERM'));
 }
 
 startServer().catch((err) => {

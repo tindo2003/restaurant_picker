@@ -9,6 +9,7 @@ interface ResultListProps {
   expansion: DishExpansion | null;
   selectedPlaceId: string | null;
   activeDishChipId?: string | null;
+  searchId?: string | null;
   onSelectPlace: (placeId: string) => void;
   showUnverified: boolean;
   onToggleUnverified: () => void;
@@ -27,6 +28,7 @@ export function ResultList({
   expansion,
   selectedPlaceId,
   activeDishChipId = null,
+  searchId = null,
   onSelectPlace,
   showUnverified,
   onToggleUnverified,
@@ -79,10 +81,12 @@ export function ResultList({
             </button>
             {showUnverified && (
               <div className="clippings-grid">
-                {unverified.map((r) => (
+                {unverified.map((r, idx) => (
                   <RestaurantCard
                     key={r.placeId}
                     restaurant={r}
+                    rank={idx + 1}
+                    searchId={searchId}
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
@@ -101,10 +105,12 @@ export function ResultList({
     <div className="status-stack">
       {verified.length > 0 && (
         <div className="clippings-grid">
-          {verified.map((r) => (
+          {verified.map((r, idx) => (
             <RestaurantCard
               key={r.placeId}
               restaurant={r}
+              rank={idx + 1}
+              searchId={searchId}
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
@@ -121,10 +127,12 @@ export function ResultList({
             <span>Close culinary cousins</span>
           </div>
           <div className="clippings-grid">
-            {similar.map((r) => (
+            {similar.map((r, idx) => (
               <RestaurantCard
                 key={r.placeId}
                 restaurant={r}
+                rank={verified.length + idx + 1}
+                searchId={searchId}
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
@@ -169,10 +177,12 @@ export function ResultList({
 
           {showUnverified && (
             <div className="clippings-grid">
-              {unverified.map((r) => (
+              {unverified.map((r, idx) => (
                 <RestaurantCard
                   key={r.placeId}
                   restaurant={r}
+                  rank={verified.length + similar.length + idx + 1}
+                  searchId={searchId}
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
                   onSelect={onSelectPlace}

@@ -8,6 +8,11 @@ import type {
   SearchStats,
   VerifiedRestaurant,
 } from '../../../shared/types';
+import {
+  createClientSearchId,
+  getTelemetrySessionId,
+  trackClientEvent,
+} from '../telemetry/telemetry';
 
 export interface ActiveSearchParams {
   query: string;
@@ -16,6 +21,7 @@ export interface ActiveSearchParams {
   lat: number;
   lng: number;
   radiusMiles: number;
+  presetId?: string | null;
 }
 
 export interface WidenNotice {
@@ -28,9 +34,11 @@ export interface VibePickerState {
   expansion: DishExpansion;
   selectedDishes: string[];
   pendingParams: ActiveSearchParams;
+  searchId: string;
 }
 
 export interface DishSearchState {
+  searchId: string | null;
   expanding: boolean;
   loading: boolean;
   loadingMore: boolean;
@@ -55,6 +63,7 @@ export interface DishSearchState {
 }
 
 const INITIAL_STATE: DishSearchState = {
+  searchId: null,
   expanding: false,
   loading: false,
   loadingMore: false,
@@ -95,6 +104,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const eventSourceRef = useRef<EventSource | null>(null);
   const expandAbortRef = useRef<AbortController | null>(null);
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
+  const activeSearchIdRef = useRef<string | null>(null);
+  const pendingVibeSearchIdRef = useRef<string | null>(null);
   const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
     localIndexStatus,
   );
@@ -116,7 +127,12 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const startStream = useCallback(
     (
       params: ActiveSearchParams,
-      options: { refresh?: boolean; offset?: number; append?: boolean } = {},
+      options: {
+        refresh?: boolean;
+        offset?: number;
+        append?: boolean;
+        searchId?: string;
+      } = {},
     ) => {
       closeStream();
       lastParamsRef.current = params;
@@ -124,6 +140,9 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       const refresh = Boolean(options.refresh);
       const offset = options.offset ?? 0;
       const append = Boolean(options.append);
+      const searchId = options.searchId ?? createClientSearchId();
+      activeSearchIdRef.current = searchId;
+      pendingVibeSearchIdRef.current = null;
 
       const labelText =
         params.dishes && params.dishes.length > 0
@@ -132,6 +151,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
 
       setState((prev) => ({
         ...prev,
+        searchId,
         expanding: false,
         loading: !append,
         loadingMore: append,
@@ -162,6 +182,9 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       url.searchParams.set('lat', String(params.lat));
       url.searchParams.set('lng', String(params.lng));
       url.searchParams.set('radius', String(params.radiusMiles));
+      url.searchParams.set('searchId', searchId);
+      url.searchParams.set('sessionId', getTelemetrySessionId());
+      if (params.presetId) url.searchParams.set('presetId', params.presetId);
       if (params.dishes && params.dishes.length > 0) {
         url.searchParams.set('dishes', params.dishes.join('|'));
       }
@@ -177,8 +200,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           const event = JSON.parse(msg.data) as SearchSSEEvent;
           switch (event.type) {
             case 'expansion':
+              if (event.searchId) activeSearchIdRef.current = event.searchId;
               setState((prev) => ({
                 ...prev,
+                searchId: event.searchId ?? prev.searchId,
                 expansion: event.expansion,
                 mockMode: event.mockMode,
                 searchSource: event.searchSource ?? prev.searchSource,
@@ -229,8 +254,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             case 'done':
               es.close();
               eventSourceRef.current = null;
+              if (event.searchId) activeSearchIdRef.current = event.searchId;
               setState((prev) => ({
                 ...prev,
+                searchId: event.searchId ?? prev.searchId,
                 loading: false,
                 loadingMore: false,
                 effectiveRadiusMiles: event.effectiveRadiusMiles,
@@ -263,6 +290,14 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         eventSourceRef.current = null;
         setState((prev) => {
           if (!prev.loading && !prev.loadingMore) return prev;
+          trackClientEvent(
+            'sse_client_error',
+            {
+              append,
+              receivedCount: prev.restaurants.length,
+            },
+            activeSearchIdRef.current,
+          );
           return {
             ...prev,
             loading: false,
@@ -288,8 +323,19 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       params: ActiveSearchParams,
       options: { refreshExpand?: boolean } = {},
     ) => {
+      if (pendingVibeSearchIdRef.current && !options.refreshExpand) {
+        trackClientEvent(
+          'vibe_picker_action',
+          { action: 'abandon', radiusChanged: false },
+          pendingVibeSearchIdRef.current,
+        );
+        pendingVibeSearchIdRef.current = null;
+      }
+
       closeStream();
       lastParamsRef.current = params;
+      const searchId = createClientSearchId();
+      activeSearchIdRef.current = searchId;
 
       const inLocalBounds =
         !options.refreshExpand &&
@@ -304,7 +350,12 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         (params.dishes && params.dishes.length > 0) ||
         inLocalBounds
       ) {
-        startStream(params, { refresh: false, offset: 0, append: false });
+        startStream(params, {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+        });
         return;
       }
 
@@ -313,6 +364,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
 
       setState((prev) => ({
         ...prev,
+        searchId,
         expanding: true,
         loading: false,
         loadingMore: false,
@@ -331,6 +383,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         expandUrl.searchParams.set('lat', String(params.lat));
         expandUrl.searchParams.set('lng', String(params.lng));
         expandUrl.searchParams.set('radius', String(params.radiusMiles));
+        expandUrl.searchParams.set('searchId', searchId);
+        expandUrl.searchParams.set('sessionId', getTelemetrySessionId());
         if (options.refreshExpand) expandUrl.searchParams.set('refresh', 'true');
 
         const res = await fetch(expandUrl.toString(), {
@@ -343,6 +397,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         if (controller.signal.aborted) return;
 
         expandAbortRef.current = null;
+        const resolvedSearchId = data.searchId ?? searchId;
+        activeSearchIdRef.current = resolvedSearchId;
         const suggested = data.expansion.suggestedDishes ?? [];
 
         if (
@@ -350,8 +406,18 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           data.expansion.queryType === 'vibe' &&
           suggested.length > 0
         ) {
+          pendingVibeSearchIdRef.current = resolvedSearchId;
+          trackClientEvent(
+            'vibe_picker_shown',
+            {
+              suggestedCount: suggested.length,
+              fromCache: data.fromCache,
+            },
+            resolvedSearchId,
+          );
           setState((prev) => ({
             ...prev,
+            searchId: resolvedSearchId,
             expanding: false,
             loading: false,
             expansion: data.expansion,
@@ -362,29 +428,56 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
               expansion: data.expansion,
               selectedDishes: [suggested[0]],
               pendingParams: params,
+              searchId: resolvedSearchId,
             },
           }));
           return;
         }
 
         // Exact dish, broad cuisine, or inside indexed coverage -> immediately start SSE search
-        startStream(params, { refresh: false, offset: 0, append: false });
+        startStream(params, {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId: resolvedSearchId,
+        });
       } catch (err) {
         if (controller.signal.aborted) return;
         expandAbortRef.current = null;
         // Graceful fallback: start direct stream if /api/expand failed
         console.warn('[useDishSearch] Expand step failed, streaming directly:', err);
-        startStream(params, { refresh: false, offset: 0, append: false });
+        startStream(params, {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+        });
       }
     },
     [closeStream, startStream],
   );
 
   const selectDishChip = useCallback((chipId: string | null) => {
-    setState((prev) => ({
-      ...prev,
-      activeDishChipId: prev.activeDishChipId === chipId ? null : chipId,
-    }));
+    setState((prev) => {
+      const nextId = prev.activeDishChipId === chipId ? null : chipId;
+      const chip = chipId
+        ? prev.groundedChips.find((c) => c.id === chipId)
+        : null;
+      trackClientEvent(
+        'dish_chip_click',
+        {
+          chipId: nextId,
+          label: chip?.label ?? 'All',
+          active: nextId !== null,
+          restaurantCount: chip?.restaurantCount ?? prev.restaurants.length,
+        },
+        prev.searchId,
+      );
+      return {
+        ...prev,
+        activeDishChipId: nextId,
+      };
+    });
   }, []);
 
   const toggleVibeDish = useCallback((dish: string) => {
@@ -413,14 +506,25 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const confirmVibeSelection = useCallback(
     (radiusOverride?: number) => {
       if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
-      const { pendingParams, selectedDishes } = state.vibePicker;
+      const { pendingParams, selectedDishes, searchId } = state.vibePicker;
+      const nextRadius = radiusOverride ?? pendingParams.radiusMiles;
+      pendingVibeSearchIdRef.current = null;
+      trackClientEvent(
+        'vibe_picker_action',
+        {
+          action: 'confirm',
+          selectedCount: selectedDishes.length,
+          radiusChanged: nextRadius !== pendingParams.radiusMiles,
+        },
+        searchId,
+      );
       startStream(
         {
           ...pendingParams,
-          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+          radiusMiles: nextRadius,
           dishes: selectedDishes,
         },
-        { refresh: false, offset: 0, append: false },
+        { refresh: false, offset: 0, append: false, searchId },
       );
     },
     [startStream, state.vibePicker],
@@ -429,15 +533,25 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const searchVibeAsLiteral = useCallback(
     (radiusOverride?: number) => {
       if (!state.vibePicker) return;
-      const { pendingParams } = state.vibePicker;
+      const { pendingParams, searchId } = state.vibePicker;
+      const nextRadius = radiusOverride ?? pendingParams.radiusMiles;
+      pendingVibeSearchIdRef.current = null;
+      trackClientEvent(
+        'vibe_picker_action',
+        {
+          action: 'literal',
+          radiusChanged: nextRadius !== pendingParams.radiusMiles,
+        },
+        searchId,
+      );
       startStream(
         {
           ...pendingParams,
-          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+          radiusMiles: nextRadius,
           dishes: undefined,
           literal: true,
         },
-        { refresh: false, offset: 0, append: false },
+        { refresh: false, offset: 0, append: false, searchId },
       );
     },
     [startStream, state.vibePicker],
@@ -446,11 +560,21 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const refreshVibeIdeas = useCallback(
     (radiusOverride?: number) => {
       if (!state.vibePicker) return;
-      const { pendingParams } = state.vibePicker;
+      const { pendingParams, searchId } = state.vibePicker;
+      const nextRadius = radiusOverride ?? pendingParams.radiusMiles;
+      pendingVibeSearchIdRef.current = null;
+      trackClientEvent(
+        'vibe_picker_action',
+        {
+          action: 'refresh',
+          radiusChanged: nextRadius !== pendingParams.radiusMiles,
+        },
+        searchId,
+      );
       void search(
         {
           ...pendingParams,
-          radiusMiles: radiusOverride ?? pendingParams.radiusMiles,
+          radiusMiles: nextRadius,
         },
         { refreshExpand: true },
       );
@@ -460,15 +584,31 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
 
   const refreshLive = useCallback(() => {
     if (!lastParamsRef.current) return;
+    trackClientEvent(
+      'refresh_live_click',
+      {
+        priorSource: state.searchSource,
+        priorCount: state.restaurants.length,
+      },
+      activeSearchIdRef.current,
+    );
     startStream(lastParamsRef.current, {
       refresh: true,
       offset: 0,
       append: false,
     });
-  }, [startStream]);
+  }, [startStream, state.restaurants.length, state.searchSource]);
 
   const loadMore = useCallback(() => {
     if (!lastParamsRef.current || state.loadingMore || !state.hasMore) return;
+    trackClientEvent(
+      'load_more_click',
+      {
+        offset: state.nextOffset,
+        effectiveRadiusMiles: state.effectiveRadiusMiles,
+      },
+      activeSearchIdRef.current,
+    );
     startStream(
       {
         ...lastParamsRef.current,

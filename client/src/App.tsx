@@ -12,6 +12,7 @@ import { ProgressBanner } from './components/ProgressBanner';
 import { ResultList } from './components/ResultList';
 import { SearchBar } from './components/SearchBar';
 import { useDishSearch } from './hooks/useDishSearch';
+import { trackClientEvent } from './telemetry/telemetry';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -83,7 +84,11 @@ export function App() {
   }, []);
 
   const executeSearch = useCallback(
-    async (overrideQuery?: string, overrideCoords?: { lat: number; lng: number }) => {
+    async (
+      overrideQuery?: string,
+      overrideCoords?: { lat: number; lng: number },
+      overridePresetId?: string | null,
+    ) => {
       const q = (overrideQuery ?? query).trim();
       if (!q) return;
       setGeoError(null);
@@ -91,13 +96,16 @@ export function App() {
       setShowUnverified(false);
 
       let targetCoords = overrideCoords ?? coords;
+      const effectivePresetId =
+        overridePresetId !== undefined ? overridePresetId : activePresetId;
 
-      if (!overrideCoords && !activePresetId && locationText.trim()) {
+      if (!overrideCoords && !effectivePresetId && locationText.trim()) {
         try {
           const res = await fetch(
             `/api/geocode?q=${encodeURIComponent(locationText.trim())}`,
           );
           if (!res.ok) {
+            trackClientEvent('location_method', { method: 'geocode', status: 'error' }, state.searchId);
             const err = (await res.json().catch(() => ({}))) as { error?: string };
             setGeoError(
               err.error || `Could not locate "${locationText}". Pick a Bay Area city or enter a valid address.`,
@@ -105,10 +113,12 @@ export function App() {
             return;
           }
           const geo = (await res.json()) as GeocodeResult;
+          trackClientEvent('location_method', { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea }, state.searchId);
           targetCoords = { lat: geo.lat, lng: geo.lng };
           setCoords(targetCoords);
           setLocationText(geo.displayName);
         } catch {
+          trackClientEvent('location_method', { method: 'geocode', status: 'error' }, state.searchId);
           setGeoError('Location lookup failed. Check your connection and try again.');
           return;
         }
@@ -119,9 +129,10 @@ export function App() {
         lat: targetCoords.lat,
         lng: targetCoords.lng,
         radiusMiles,
+        presetId: effectivePresetId,
       });
     },
-    [activePresetId, coords, locationText, query, radiusMiles, search],
+    [activePresetId, coords, locationText, query, radiusMiles, search, state.searchId],
   );
 
   const handleSelectPreset = useCallback(
@@ -130,15 +141,17 @@ export function App() {
       setLocationText(preset.label);
       setCoords({ lat: preset.lat, lng: preset.lng });
       setGeoError(null);
+      trackClientEvent('location_method', { method: 'preset', presetId: preset.id, status: 'ok' }, state.searchId);
       if (query.trim()) {
-        executeSearch(query, { lat: preset.lat, lng: preset.lng });
+        executeSearch(query, { lat: preset.lat, lng: preset.lng }, preset.id);
       }
     },
-    [executeSearch, query],
+    [executeSearch, query, state.searchId],
   );
 
   const handleUseMyLocation = useCallback(() => {
     if (!navigator.geolocation) {
+      trackClientEvent('location_method', { method: 'gps', status: 'unavailable' }, state.searchId);
       setGeoError('Browser geolocation is unavailable. Enter a Bay Area city or address.');
       return;
     }
@@ -154,25 +167,19 @@ export function App() {
         setActivePresetId('gps');
         setLocationText(`My Location (${nextCoords.lat}, ${nextCoords.lng})`);
         setLocatingGps(false);
+        trackClientEvent('location_method', { method: 'gps', status: 'ok' }, state.searchId);
         if (query.trim()) {
-          executeSearch(query, nextCoords);
+          executeSearch(query, nextCoords, 'gps');
         }
       },
       () => {
         setLocatingGps(false);
+        trackClientEvent('location_method', { method: 'gps', status: 'error' }, state.searchId);
         setGeoError('Could not access GPS location. Choose a Bay Area city or type your address.');
       },
       { enableHighAccuracy: false, timeout: 7000 },
     );
-  }, [executeSearch, query]);
-
-  const handleSelectPlace = useCallback((placeId: string) => {
-    setSelectedPlaceId(placeId);
-    const cardEl = document.getElementById(`card-${placeId}`);
-    if (cardEl) {
-      cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-    }
-  }, []);
+  }, [executeSearch, query, state.searchId]);
 
   const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
     useMemo(() => {
@@ -252,6 +259,74 @@ export function App() {
       state.searchSource,
     ]);
 
+  const handleSelectPlaceFromSource = useCallback(
+    (placeId: string, source: 'card' | 'map_pin') => {
+      setSelectedPlaceId(placeId);
+      const displayed = [...verified, ...similar, ...unverified];
+      const idx = displayed.findIndex((r) => r.placeId === placeId);
+      const target = idx >= 0 ? displayed[idx] : null;
+      trackClientEvent(
+        'card_select',
+        {
+          source,
+          placeId,
+          rank: idx >= 0 ? idx + 1 : null,
+          tier: target?.evidence.tier ?? null,
+        },
+        state.searchId,
+      );
+      const cardEl = document.getElementById(`card-${placeId}`);
+      if (cardEl) {
+        cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+      }
+    },
+    [similar, state.searchId, unverified, verified],
+  );
+
+  const handleFiltersChange = useCallback(
+    (next: FilterState) => {
+      let changedKey: keyof FilterState = 'sortBy';
+      for (const k of [
+        'openNow',
+        'confirmedOnly',
+        'price',
+        'minRating',
+        'sortBy',
+      ] as const) {
+        if (next[k] !== filters[k]) {
+          changedKey = k;
+          break;
+        }
+      }
+      const remainingCount = state.restaurants.filter((r) => {
+        if (next.confirmedOnly && r.evidence.tier !== 'confirmed_menu') return false;
+        if (
+          !next.confirmedOnly &&
+          r.evidence.tier !== 'confirmed_menu' &&
+          r.evidence.tier !== 'mentioned'
+        ) {
+          return false;
+        }
+        if (next.openNow && r.isOpenNow === false) return false;
+        if (next.price !== 'all' && r.priceLevel !== next.price) return false;
+        if (next.minRating > 0 && (r.rating ?? 0) < next.minRating) return false;
+        return true;
+      }).length;
+
+      trackClientEvent(
+        'filter_change',
+        {
+          filter: changedKey,
+          value: next[changedKey],
+          remainingCount,
+        },
+        state.searchId,
+      );
+      setFilters(next);
+    },
+    [filters, state.restaurants, state.searchId],
+  );
+
   const effectiveRadius =
     state.hasSearched && !state.vibePicker
       ? state.effectiveRadiusMiles
@@ -288,14 +363,20 @@ export function App() {
         <button
           type="button"
           className={`mobile-tab-btn ${mobileView === 'list' ? 'active' : ''}`}
-          onClick={() => setMobileView('list')}
+          onClick={() => {
+            setMobileView('list');
+            trackClientEvent('mobile_tab_switch', { tab: 'list' }, state.searchId);
+          }}
         >
           Dishes ({verified.length})
         </button>
         <button
           type="button"
           className={`mobile-tab-btn ${mobileView === 'map' ? 'active' : ''}`}
-          onClick={() => setMobileView('map')}
+          onClick={() => {
+            setMobileView('map');
+            trackClientEvent('mobile_tab_switch', { tab: 'map' }, state.searchId);
+          }}
         >
           Map ({effectiveRadius} mi)
         </button>
@@ -310,7 +391,7 @@ export function App() {
             radiusMiles={effectiveRadius}
             restaurants={mapRestaurants}
             selectedPlaceId={selectedPlaceId}
-            onSelectPlace={handleSelectPlace}
+            onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'map_pin')}
           />
         </aside>
 
@@ -335,7 +416,7 @@ export function App() {
           {state.hasSearched && !state.vibePicker && (
             <FilterBar
               filters={filters}
-              onChange={setFilters}
+              onChange={handleFiltersChange}
               verifiedCount={verified.length}
               effectiveRadiusMiles={effectiveRadius}
               onRefreshLive={refreshLive}
@@ -356,9 +437,20 @@ export function App() {
               expansion={state.expansion}
               selectedPlaceId={selectedPlaceId}
               activeDishChipId={state.activeDishChipId}
-              onSelectPlace={handleSelectPlace}
+              searchId={state.searchId}
+              onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'card')}
               showUnverified={showUnverified}
-              onToggleUnverified={() => setShowUnverified((v) => !v)}
+              onToggleUnverified={() => {
+                setShowUnverified((v) => {
+                  const next = !v;
+                  trackClientEvent(
+                    'unverified_toggle',
+                    { expanded: next, unverifiedCount: unverified.length },
+                    state.searchId,
+                  );
+                  return next;
+                });
+              }}
               hasMore={state.hasMore}
               remainingUnchecked={state.stats?.remainingUnchecked ?? 0}
               loading={state.loading}

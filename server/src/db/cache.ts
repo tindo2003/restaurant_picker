@@ -8,6 +8,7 @@ import type {
   PriceLevel,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
+import { recordCacheLookup } from '../telemetry/context.js';
 import { canonicalKey, normalizeText } from '../utils/text.js';
 
 export interface CachedPlaceReview {
@@ -247,11 +248,16 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, created_at FROM dish_expansions WHERE query_key = ?',
       )
       .get(key) as { payload_json: string; created_at: number } | undefined;
-    if (!row) return null;
-    if (!ignoreTtl && this.now() - row.created_at > this.ttlMs) return null;
+    if (!row || (!ignoreTtl && this.now() - row.created_at > this.ttlMs)) {
+      recordCacheLookup('dish_expansions', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as DishExpansion;
+      const parsed = JSON.parse(row.payload_json) as DishExpansion;
+      recordCacheLookup('dish_expansions', true);
+      return parsed;
     } catch {
+      recordCacheLookup('dish_expansions', false);
       return null;
     }
   }
@@ -282,12 +288,17 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM places_cache WHERE place_id = ?',
       )
       .get(placeId) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
     const effectiveTtl = customTtlMs ?? this.ttlMs;
-    if (!ignoreTtl && this.now() - row.updated_at > effectiveTtl) return null;
+    if (!row || (!ignoreTtl && this.now() - row.updated_at > effectiveTtl)) {
+      recordCacheLookup('places_cache', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as CachedPlace;
+      const parsed = JSON.parse(row.payload_json) as CachedPlace;
+      recordCacheLookup('places_cache', true);
+      return parsed;
     } catch {
+      recordCacheLookup('places_cache', false);
       return null;
     }
   }
@@ -317,14 +328,22 @@ export class DishCacheDb implements DishCacheStore {
       .get(placeId, dishKey) as
       | { payload_json: string; verified_at: number }
       | undefined;
-    if (!row) return null;
+    if (!row) {
+      recordCacheLookup('verifications', false);
+      return null;
+    }
     try {
       const parsed = JSON.parse(row.payload_json) as DishEvidence;
       const effectiveTtl =
         parsed.tier === 'cuisine_only' ? this.negativeTtlMs : this.ttlMs;
-      if (this.now() - row.verified_at > effectiveTtl) return null;
+      if (this.now() - row.verified_at > effectiveTtl) {
+        recordCacheLookup('verifications', false);
+        return null;
+      }
+      recordCacheLookup('verifications', true);
       return { ...parsed, fromCache: true };
     } catch {
+      recordCacheLookup('verifications', false);
       return null;
     }
   }
@@ -353,12 +372,20 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM candidate_pools WHERE pool_key = ?',
       )
       .get(poolKey) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
-    if (this.now() - row.updated_at > this.candidatePoolTtlMs) return null;
+    if (!row || this.now() - row.updated_at > this.candidatePoolTtlMs) {
+      recordCacheLookup('candidate_pools', false);
+      return null;
+    }
     try {
       const parsed = JSON.parse(row.payload_json);
-      return Array.isArray(parsed) ? (parsed as T[]) : null;
+      if (Array.isArray(parsed)) {
+        recordCacheLookup('candidate_pools', true);
+        return parsed as T[];
+      }
+      recordCacheLookup('candidate_pools', false);
+      return null;
     } catch {
+      recordCacheLookup('candidate_pools', false);
       return null;
     }
   }
@@ -382,11 +409,16 @@ export class DishCacheDb implements DishCacheStore {
         'SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?',
       )
       .get(key) as { payload_json: string; updated_at: number } | undefined;
-    if (!row) return null;
-    if (this.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) return null;
+    if (!row || this.now() - row.updated_at > 30 * 24 * 60 * 60 * 1000) {
+      recordCacheLookup('geocode_cache', false);
+      return null;
+    }
     try {
-      return JSON.parse(row.payload_json) as GeocodeResult;
+      const parsed = JSON.parse(row.payload_json) as GeocodeResult;
+      recordCacheLookup('geocode_cache', true);
+      return parsed;
     } catch {
+      recordCacheLookup('geocode_cache', false);
       return null;
     }
   }
@@ -422,8 +454,11 @@ export class DishCacheDb implements DishCacheStore {
           created_at: number;
         }
       | undefined;
-    if (!row) return null;
-    if (this.now() - row.created_at > ttlMs) return null;
+    if (!row || this.now() - row.created_at > ttlMs) {
+      recordCacheLookup('hyde_cache', false);
+      return null;
+    }
+    recordCacheLookup('hyde_cache', true);
     const vec = row.query_vector_i8
       ? new Int8Array(
           row.query_vector_i8.buffer.slice(
@@ -493,7 +528,11 @@ export class DishCacheDb implements DishCacheStore {
           matched_at: number;
         }
       | undefined;
-    if (!row) return null;
+    if (!row) {
+      recordCacheLookup('restaurant_place_links', false);
+      return null;
+    }
+    recordCacheLookup('restaurant_place_links', true);
     return {
       indexerRestaurantId: row.indexer_restaurant_id,
       googlePlaceId: row.google_place_id,
@@ -558,6 +597,12 @@ export class DishCacheDb implements DishCacheStore {
           });
         }
       }
+    }
+    for (let i = 0; i < out.size; i++) {
+      recordCacheLookup('stage_b_verdicts', true);
+    }
+    for (let i = 0; i < Math.max(0, uniqueHashes.length - out.size); i++) {
+      recordCacheLookup('stage_b_verdicts', false);
     }
     return out;
   }
