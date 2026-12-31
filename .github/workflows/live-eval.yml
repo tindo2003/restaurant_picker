@@ -170,11 +170,27 @@ jobs:
           git push --force origin eval/qrels-update
           EXISTING=$(gh pr list --head eval/qrels-update --state open --json number --jq '.[0].number // empty')
           if [ -z "$EXISTING" ]; then
+            RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            TOTAL_ENTRIES=$(node -e "const d=JSON.parse(require('fs').readFileSync('server/src/eval/qrels/tier0-qrels.json','utf8')); console.log(Object.keys(d.entries||{}).length);" 2>/dev/null || echo "unknown")
+            PR_BODY=$(cat <<EOF
+          ### What is this PR?
+          Opened automatically by GitHub Actions (**Weekly Live LLM & Real-DB Eval**, run [#${{ github.run_number }}](${RUN_URL})) because new \`(query, dish)\` pairs were graded by the frontier judge during Tier 0 evaluation (total cached pairs: **${TOTAL_ENTRIES}**).
+
+          ### Why merge it?
+          - **\$0 judge reuse:** Future weekly runs and local \`indexer gate\` / \`eval:tier0\` runs reuse these cached \`0–3\` grades instead of re-paying Bedrock to judge the same pairs.
+          - **Deterministic metrics:** Freezing judge grades in git prevents LLM judge variance from causing noisy week-over-week swings in \`Precision@5\` and \`NDCG@10\`.
+          - **Human auditability:** Every entry records \`dishName\`, \`grade\`, and \`reason\` so grades can be reviewed or manually overridden.
+
+          ### Review Checklist
+          - [ ] Spot-check any newly added \`grade: 0\` entries (potential real false positives) and \`grade: 3\` entries.
+          - [ ] Squash-merge into \`main\` (see [\`docs/EVAL_FAILURE_RUNBOOK.md\` §5](docs/EVAL_FAILURE_RUNBOOK.md#5-baseline-qrels--issue-hygiene-policy)).
+          EOF
+          )
             gh pr create \
               --base main \
               --head eval/qrels-update \
               --title "chore(eval): update pooled Tier 0 qrels cache" \
-              --body "Automated weekly pooled qrels cache update from Live Eval run #${{ github.run_number }}."
+              --body "$PR_BODY"
           fi
 
       - name: Open or update eval-regression GitHub Issue on failure
