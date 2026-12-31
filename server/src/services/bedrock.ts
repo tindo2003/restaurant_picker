@@ -15,6 +15,12 @@ import {
   findMatchingCitation,
   type CitationCandidate,
 } from './dishMatcher.js';
+import { recordApiUsage } from '../telemetry/context.js';
+import {
+  estimateBedrockConverseCostUsd,
+  estimateCohereEmbedCostUsd,
+  estimateCohereEmbedTokens,
+} from '../telemetry/pricing.js';
 
 export type { StageBMode, StageBVerdict };
 
@@ -317,6 +323,7 @@ export interface InvokeBedrockJsonOptions {
   signal?: AbortSignal;
   timeoutMs?: number;
   temperature?: number;
+  operation?: string;
 }
 
 export interface InvokeBedrockJsonMetaResult<T> {
@@ -349,10 +356,12 @@ export async function invokeBedrockJsonWithMeta<T>(
   );
   const timeoutMs = options.timeoutMs ?? config.bedrockTimeoutMs;
   const temperature = options.temperature ?? 0.1;
+  const operation = options.operation ?? 'converse_json';
 
   for (const modelId of modelOrder) {
     if (options.signal?.aborted) return null;
-    const t0 = performance.now();
+    const startedAt = performance.now();
+    let timedOut = false;
     try {
       const response = await withBedrockThrottleRetry(
         async () => {
@@ -375,6 +384,9 @@ export async function invokeBedrockJsonWithMeta<T>(
             });
             return await getClient().send(command, { abortSignal: signal });
           } finally {
+            if (signal.aborted && !options.signal?.aborted) {
+              timedOut = true;
+            }
             cleanup();
           }
         },
@@ -397,6 +409,23 @@ export async function invokeBedrockJsonWithMeta<T>(
         .join('\n');
 
       const parsed = extractJsonFromText<T>(text);
+      const latencyMs = Math.round((performance.now() - startedAt) * 100) / 100;
+      recordApiUsage({
+        provider: 'bedrock',
+        operation,
+        modelOrSku: modelId,
+        inputTokens,
+        outputTokens,
+        requestUnits: 1,
+        estCostUsd: estimateBedrockConverseCostUsd({
+          modelId,
+          inputTokens,
+          outputTokens,
+        }),
+        latencyMs,
+        status: parsed !== null ? 'ok' : 'error',
+        errorMessage: parsed !== null ? null : 'invalid_json_output',
+      });
       if (parsed !== null) {
         return {
           data: parsed,
@@ -404,12 +433,27 @@ export async function invokeBedrockJsonWithMeta<T>(
           inputTokens,
           outputTokens,
           estimatedCostUsd,
-          latencyMs: Math.round((performance.now() - t0) * 100) / 100,
+          latencyMs,
         };
       }
     } catch (error) {
       if (error instanceof BedrockBudgetExceededError) throw error;
-      if (options.signal?.aborted) return null;
+      const isExternalAbort = Boolean(options.signal?.aborted);
+      recordApiUsage({
+        provider: 'bedrock',
+        operation,
+        modelOrSku: modelId,
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: isExternalAbort
+          ? 'aborted'
+          : timedOut
+            ? 'timeout'
+            : 'error',
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+      if (isExternalAbort) return null;
       console.warn(
         `[bedrock] Text invocation failed (${modelId}):`,
         (error as Error).message,
@@ -468,6 +512,7 @@ export async function extractDishFromMenuMedia(params: {
     config.bedrockTimeoutMs,
     params.signal,
   );
+  const startedAt = performance.now();
   try {
     const mediaBlock: ContentBlock =
       params.mediaKind === 'pdf'
@@ -518,18 +563,47 @@ export async function extractDishFromMenuMedia(params: {
 
     assertWithinBudget();
     const response = await getClient().send(command, { abortSignal: signal });
-    recordBedrockUsage(
-      config.bedrockModelId,
-      response.usage?.inputTokens ?? 0,
-      response.usage?.outputTokens ?? 0,
-    );
+    const inputTokens = response.usage?.inputTokens ?? 0;
+    const outputTokens = response.usage?.outputTokens ?? 0;
+    recordBedrockUsage(config.bedrockModelId, inputTokens, outputTokens);
     const text = (response.output?.message?.content ?? [])
       .map((block) => ('text' in block && block.text ? block.text : ''))
       .join('\n');
+    const parsed = extractJsonFromText<BedrockMenuOcrResult>(text);
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'menu_ocr',
+      modelOrSku: config.bedrockModelId,
+      inputTokens,
+      outputTokens,
+      requestUnits: 1,
+      estCostUsd: estimateBedrockConverseCostUsd({
+        modelId: config.bedrockModelId,
+        inputTokens,
+        outputTokens,
+      }),
+      latencyMs: performance.now() - startedAt,
+      status: parsed !== null ? 'ok' : 'error',
+      errorMessage: parsed !== null ? null : 'invalid_json_output',
+    });
 
-    return extractJsonFromText<BedrockMenuOcrResult>(text);
+    return parsed;
   } catch (error) {
     if (error instanceof BedrockBudgetExceededError) throw error;
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'menu_ocr',
+      modelOrSku: config.bedrockModelId,
+      requestUnits: 1,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: params.signal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
     if (!params.signal?.aborted) {
       console.warn(
         `[bedrock] Multimodal OCR failed for ${params.restaurantName}:`,
@@ -678,6 +752,8 @@ export async function verifyBatchWithBedrockGrounding(params: {
     config.bedrockTimeoutMs,
     params.signal,
   );
+  const startedAt = performance.now();
+  let retries = 0;
   try {
     const novaGroundingTool = {
       systemTool: { name: 'nova_grounding' },
@@ -720,6 +796,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
         if (!isThrottle || attempt === 1 || signal.aborted) {
           throw err;
         }
+        retries += 1;
         await new Promise((r) =>
           setTimeout(r, 900 + Math.floor(Math.random() * 500)),
         );
@@ -728,6 +805,8 @@ export async function verifyBatchWithBedrockGrounding(params: {
     if (!response) {
       return { matches, respondedPlaceIds, succeeded: false };
     }
+    const inputTokens = response.usage?.inputTokens ?? 0;
+    const outputTokens = response.usage?.outputTokens ?? 0;
     const blocks = (response.output?.message?.content ?? []) as unknown[];
     const text = blocks
       .map((block) =>
@@ -740,8 +819,31 @@ export async function verifyBatchWithBedrockGrounding(params: {
     const citations = extractNovaCitations(blocks);
     const verifiedUrlSet = new Set(citations.map((c) => c.url));
     const parsed = extractJsonFromText<RawGroundingResponse>(text);
+    const hasValidResults = Boolean(
+      parsed?.results && Array.isArray(parsed.results),
+    );
 
-    if (!parsed?.results || !Array.isArray(parsed.results)) {
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'nova_grounding',
+      modelOrSku: config.bedrockModelId,
+      inputTokens,
+      outputTokens,
+      requestUnits: 1,
+      estCostUsd: estimateBedrockConverseCostUsd({
+        modelId: config.bedrockModelId,
+        inputTokens,
+        outputTokens,
+        usedNovaGrounding: true,
+      }),
+      latencyMs: performance.now() - startedAt,
+      status: hasValidResults ? 'ok' : 'error',
+      retries,
+      errorMessage: hasValidResults ? null : 'invalid_json_output',
+      usedNovaGrounding: true,
+    });
+
+    if (!hasValidResults || !parsed) {
       return { matches, respondedPlaceIds, succeeded: false };
     }
 
@@ -807,6 +909,21 @@ export async function verifyBatchWithBedrockGrounding(params: {
     return { matches, respondedPlaceIds, succeeded: true };
   } catch (error) {
     if (error instanceof BedrockBudgetExceededError) throw error;
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'nova_grounding',
+      modelOrSku: config.bedrockModelId,
+      requestUnits: 1,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: params.signal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      retries,
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
     if (!params.signal?.aborted) {
       console.warn(
         '[bedrock] Nova Web Grounding batch failed:',
@@ -838,11 +955,14 @@ export async function embedQueryCohereInt8(
 
   const modelId = options.modelId ?? config.cohereEmbedModelId;
   const timeoutMs = options.timeoutMs ?? 8_000;
+  const startedAt = performance.now();
+  const truncated = cleaned.slice(0, 1800);
+  const estTokens = estimateCohereEmbedTokens(truncated);
+  let timedOut = false;
 
   try {
-    const truncatedText = cleaned.slice(0, 1800);
     const body = JSON.stringify({
-      texts: [truncatedText],
+      texts: [truncated],
       input_type: 'search_query',
       embedding_types: ['int8'],
       truncate: 'END',
@@ -861,6 +981,9 @@ export async function embedQueryCohereInt8(
           });
           return await getClient().send(command, { abortSignal: signal });
         } finally {
+          if (signal.aborted && !options.signal?.aborted) {
+            timedOut = true;
+          }
           cleanup();
         }
       },
@@ -873,7 +996,7 @@ export async function embedQueryCohereInt8(
         },
       },
     );
-    recordBedrockUsage(modelId, Math.max(1, Math.ceil(truncatedText.length / 4)), 0);
+    recordBedrockUsage(modelId, Math.max(1, estTokens), 0);
     const rawJson = new TextDecoder().decode(response.body);
     const parsed = JSON.parse(rawJson) as {
       embeddings?: { int8?: number[][] } | number[][];
@@ -884,8 +1007,32 @@ export async function embedQueryCohereInt8(
       : parsed.embeddings?.int8;
 
     if (!Array.isArray(rawVectors) || !Array.isArray(rawVectors[0])) {
+      recordApiUsage({
+        provider: 'bedrock',
+        operation: 'cohere_embed',
+        modelOrSku: modelId,
+        inputTokens: estTokens,
+        requestUnits: 1,
+        estCostUsd: estimateCohereEmbedCostUsd(estTokens),
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        errorMessage: 'empty_embedding_response',
+        isCohereEmbed: true,
+      });
       return null;
     }
+
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'cohere_embed',
+      modelOrSku: modelId,
+      inputTokens: estTokens,
+      requestUnits: 1,
+      estCostUsd: estimateCohereEmbedCostUsd(estTokens),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      isCohereEmbed: true,
+    });
 
     const raw = rawVectors[0];
     const vector = new Int8Array(raw.length);
@@ -902,6 +1049,22 @@ export async function embedQueryCohereInt8(
     };
   } catch (error) {
     if (error instanceof BedrockBudgetExceededError) throw error;
+    recordApiUsage({
+      provider: 'bedrock',
+      operation: 'cohere_embed',
+      modelOrSku: modelId,
+      inputTokens: 0,
+      requestUnits: 1,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: options.signal?.aborted
+        ? 'aborted'
+        : timedOut
+          ? 'timeout'
+          : 'error',
+      errorMessage: error instanceof Error ? error.message : String(error),
+      isCohereEmbed: true,
+    });
     if (!options.signal?.aborted) {
       console.warn(
         `[bedrock] Cohere query embed failed (${modelId}):`,
@@ -951,6 +1114,7 @@ export async function generateHydeQueryExpansion(
       signal: options.signal,
       timeoutMs: options.timeoutMs ?? 8_000,
       temperature: 0.15,
+      operation: 'hyde_expand',
     },
   );
 
@@ -1165,6 +1329,7 @@ export async function classifyDishCandidatesListwise(
         signal: params.signal,
         timeoutMs: params.timeoutMs ?? config.bedrockTimeoutMs,
         temperature: 0.0,
+        operation: 'stage_b_classify',
       },
     );
     const verdicts = parseStageBVerdictsResponse(raw, params.candidates);

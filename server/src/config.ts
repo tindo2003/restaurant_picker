@@ -152,6 +152,52 @@ export const config = {
   negativeCacheTtlMs: 24 * 60 * 60 * 1000, // 24h TTL for genuine cuisine_only misses
   candidatePoolTtlMs: 15 * 60 * 1000, // 15m TTL for Places candidate pools (stable pagination)
   dbPath: path.join(repoRoot, 'data', 'cache.db'),
+  telemetryEnabled: parseBool(process.env.TELEMETRY_ENABLED, true),
+  telemetryDbPath: (() => {
+    const raw = (process.env.TELEMETRY_DB_PATH ?? '').trim();
+    if (!raw) return path.join(repoRoot, 'data', 'telemetry.db');
+    if (raw === ':memory:') return ':memory:';
+    return path.isAbsolute(raw) ? raw : path.resolve(repoRoot, raw);
+  })(),
+  telemetryAdminToken: (process.env.TELEMETRY_ADMIN_TOKEN ?? '').trim(),
+  telemetryMaxDbMb: parseIntClamped(process.env.TELEMETRY_MAX_DB_MB, 256, 16, 2048),
+  telemetrySearchRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_SEARCH_RETENTION_DAYS,
+    90,
+    1,
+    365,
+  ),
+  telemetryEventRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_EVENT_RETENTION_DAYS,
+    30,
+    1,
+    180,
+  ),
+  telemetryRollupRetentionDays: parseIntClamped(
+    process.env.TELEMETRY_ROLLUP_RETENTION_DAYS,
+    365,
+    30,
+    1825,
+  ),
+  telemetryS3BackupUri: (process.env.TELEMETRY_S3_BACKUP_URI ?? '').trim() || null,
+  telemetryS3BackupIntervalHours: parseIntClamped(
+    process.env.TELEMETRY_S3_BACKUP_INTERVAL_HOURS,
+    24,
+    1,
+    168,
+  ),
+  telemetryStdoutJsonl: parseBool(
+    process.env.TELEMETRY_STDOUT_JSONL,
+    process.env.NODE_ENV === 'production',
+  ),
+  trustProxy: ((): boolean | number => {
+    const raw = (process.env.TRUST_PROXY ?? '').trim().toLowerCase();
+    if (!raw) return 1;
+    if (raw === 'false' || raw === '0' || raw === 'off' || raw === 'no') return false;
+    if (raw === 'true' || raw === 'on' || raw === 'yes') return true;
+    const hops = Number.parseInt(raw, 10);
+    return Number.isFinite(hops) && hops > 0 ? hops : 1;
+  })(),
   clientDistDir: path.join(repoRoot, 'client', 'dist'),
   fetchTimeoutMs: 4500,
   placesTimeoutMs: 10_000,

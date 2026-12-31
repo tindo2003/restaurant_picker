@@ -28,6 +28,11 @@ import {
   type HydrateLocalOptions,
 } from './placesHydrator.js';
 import { verifyCandidateWave } from './verifier.js';
+import {
+  getTelemetryContext,
+  markFirstResult,
+  recordSpan,
+} from '../telemetry/context.js';
 
 /**
  * Generates progressive radius steps starting from `requestedMiles` up to `maxAutoWidenMiles` (default 15 mi).
@@ -129,6 +134,7 @@ export async function runDishSearchStream(
 
   const tallyAndEmit = (r: VerifiedRestaurant) => {
     if (aborted()) return;
+    markFirstResult();
     if (r.evidence.tier === 'confirmed_menu') stats.confirmedCount += 1;
     else if (r.evidence.tier === 'mentioned') stats.mentionedCount += 1;
     else if (r.evidence.tier === 'similar_dish') stats.similarCount += 1;
@@ -152,11 +158,19 @@ export async function runDishSearchStream(
   const isBroadCuisine =
     !req.literal && !hasSelectedDishes && isBroadCuisineQuery(req.query);
 
+  const inIndexedCoverage = Boolean(
+    localIndex?.isInIndexedCoverage(req.lat, req.lng, requestedRadius),
+  );
+  const telemetryCtx = getTelemetryContext();
+  if (telemetryCtx) {
+    telemetryCtx.inIndexedCoverage = inIndexedCoverage;
+  }
+
   const canUseTier0 =
     !mockMode &&
     !isBroadCuisine &&
     req.offset === 0 &&
-    Boolean(localIndex?.isInIndexedCoverage(req.lat, req.lng, requestedRadius));
+    inIndexedCoverage;
 
   if (canUseTier0 && localIndex) {
     const localSteps = buildAutoWidenSteps(
@@ -339,6 +353,9 @@ export async function runDishSearchStream(
     // hydrate and stream those Tier 0 hits immediately, seed seenPlaceIds with their resolved
     // Google Place IDs, and continue into the 4-stage live pipeline to backfill without duplicates.
     if (bestLocal && bestLocal.confirmedRestaurantCount >= 1) {
+      if (telemetryCtx) {
+        telemetryCtx.usedHybridBackfill = true;
+      }
       stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
       keptTier0Radius = bestRadius;
 
@@ -402,6 +419,8 @@ export async function runDishSearchStream(
   // =========================================================================
 
   // Stage 1: Dish / Multi-Dish Query Expansion (honors refresh=true cache bypass)
+  const expandStart = performance.now();
+  const expandWallStart = Date.now();
   const expandResult =
     req.dishes && req.dishes.length > 0
       ? await expandManyFn(req.query, req.dishes, cache, {
@@ -415,6 +434,17 @@ export async function runDishSearchStream(
           forceLiteral: req.literal,
           signal,
         });
+  recordSpan(
+    'live.expand',
+    performance.now() - expandStart,
+    aborted() ? 'aborted' : expandResult.fromCache ? 'cache_hit' : 'ok',
+    {
+      queryType: expandResult.expansion.queryType,
+      usedBedrock: expandResult.usedBedrock,
+      fromCache: expandResult.fromCache,
+    },
+    expandWallStart,
+  );
 
   const { expansion, usedBedrock } = expandResult;
   if (usedBedrock) stats.bedrockCalls += 1;
@@ -503,6 +533,8 @@ export async function runDishSearchStream(
         });
       }
     } else {
+      const discoverStart = performance.now();
+      const discoverWallStart = Date.now();
       const discovered = await discoverFn({
         expansion,
         lat: req.lat,
@@ -513,6 +545,17 @@ export async function runDishSearchStream(
         refresh: req.refresh && req.offset === 0,
         signal,
       });
+      recordSpan(
+        'live.discover',
+        performance.now() - discoverStart,
+        aborted() ? 'aborted' : discovered.fromPoolCache ? 'cache_hit' : 'ok',
+        {
+          radiusMiles: currentRadius,
+          candidates: discovered.candidates.length,
+          placesApiCalls: discovered.placesApiCalls,
+        },
+        discoverWallStart,
+      );
       if (aborted()) return;
 
       stats.placesApiCalls += discovered.placesApiCalls;

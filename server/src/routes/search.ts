@@ -14,8 +14,133 @@ import {
 import { expandDishQuery } from '../services/dishExpander.js';
 import { getLocalMenuIndex } from '../services/localMenuIndex.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
+import {
+  createTelemetryContext,
+  generateSearchId,
+  roundCoarseCoord,
+  runWithTelemetryContext,
+  sanitizeId,
+  type TelemetryRequestContext,
+} from '../telemetry/context.js';
+import { roundUsd } from '../telemetry/pricing.js';
+import {
+  decrementActiveSseStreams,
+  getSqliteTelemetrySink,
+  getTelemetrySink,
+  incrementActiveSseStreams,
+} from '../telemetry/sink.js';
+import type {
+  TelemetryCacheTable,
+  TelemetrySearchSource,
+} from '../telemetry/types.js';
+import { normalizeText } from '../utils/text.js';
 
 export const searchRouter = Router();
+
+interface ExpandTelemetryCarryOver {
+  recordedAt: number;
+  estCostUsd: number;
+  bedrockCalls: number;
+  bedrockInputTokens: number;
+  bedrockOutputTokens: number;
+  geminiCalls: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheBreakdown: Partial<
+    Record<TelemetryCacheTable, { hits: number; misses: number }>
+  >;
+}
+
+const EXPAND_CARRYOVER_TTL_MS = 15 * 60 * 1000;
+const EXPAND_CARRYOVER_MAX_ENTRIES = 500;
+const expandCarryOver = new Map<string, ExpandTelemetryCarryOver>();
+
+function storeExpandCarryOver(ctx: TelemetryRequestContext): void {
+  const now = Date.now();
+  // Prune expired or oldest entries when bounded cap is approached
+  if (expandCarryOver.size >= EXPAND_CARRYOVER_MAX_ENTRIES) {
+    for (const [key, val] of expandCarryOver.entries()) {
+      if (now - val.recordedAt > EXPAND_CARRYOVER_TTL_MS) {
+        expandCarryOver.delete(key);
+      }
+    }
+    if (expandCarryOver.size >= EXPAND_CARRYOVER_MAX_ENTRIES) {
+      const oldestKey = expandCarryOver.keys().next().value;
+      if (oldestKey) expandCarryOver.delete(oldestKey);
+    }
+  }
+
+  const prev = expandCarryOver.get(ctx.searchId);
+  const mergedBreakdown: Partial<
+    Record<TelemetryCacheTable, { hits: number; misses: number }>
+  > = { ...(prev?.cacheBreakdown ?? {}) };
+  for (const [tbl, counts] of Object.entries(ctx.cacheBreakdown) as Array<
+    [TelemetryCacheTable, { hits: number; misses: number }]
+  >) {
+    const existing = mergedBreakdown[tbl] ?? { hits: 0, misses: 0 };
+    mergedBreakdown[tbl] = {
+      hits: existing.hits + counts.hits,
+      misses: existing.misses + counts.misses,
+    };
+  }
+
+  expandCarryOver.set(ctx.searchId, {
+    recordedAt: now,
+    estCostUsd: roundUsd((prev?.estCostUsd ?? 0) + ctx.estCostUsd),
+    bedrockCalls: (prev?.bedrockCalls ?? 0) + ctx.bedrockCalls,
+    bedrockInputTokens: (prev?.bedrockInputTokens ?? 0) + ctx.bedrockInputTokens,
+    bedrockOutputTokens: (prev?.bedrockOutputTokens ?? 0) + ctx.bedrockOutputTokens,
+    geminiCalls: (prev?.geminiCalls ?? 0) + ctx.geminiCalls,
+    cacheHits: (prev?.cacheHits ?? 0) + ctx.cacheHits,
+    cacheMisses: (prev?.cacheMisses ?? 0) + ctx.cacheMisses,
+    cacheBreakdown: mergedBreakdown,
+  });
+}
+
+function applyExpandCarryOver(ctx: TelemetryRequestContext): void {
+  const entry = expandCarryOver.get(ctx.searchId);
+  if (!entry) return;
+  expandCarryOver.delete(ctx.searchId);
+  if (Date.now() - entry.recordedAt > EXPAND_CARRYOVER_TTL_MS) return;
+
+  ctx.estCostUsd = roundUsd(ctx.estCostUsd + entry.estCostUsd);
+  ctx.bedrockCalls += entry.bedrockCalls;
+  ctx.bedrockInputTokens += entry.bedrockInputTokens;
+  ctx.bedrockOutputTokens += entry.bedrockOutputTokens;
+  ctx.geminiCalls += entry.geminiCalls;
+  ctx.cacheHits += entry.cacheHits;
+  ctx.cacheMisses += entry.cacheMisses;
+
+  for (const [tbl, counts] of Object.entries(entry.cacheBreakdown) as Array<
+    [TelemetryCacheTable, { hits: number; misses: number }]
+  >) {
+    const existing = ctx.cacheBreakdown[tbl] ?? { hits: 0, misses: 0 };
+    ctx.cacheBreakdown[tbl] = {
+      hits: existing.hits + counts.hits,
+      misses: existing.misses + counts.misses,
+    };
+  }
+}
+
+const inFlightSearchIds = new Set<string>();
+
+function resolveNonCollidingSearchId(
+  incoming: string | null,
+  reserveForSearch = false,
+): string {
+  const sqlite = getSqliteTelemetrySink();
+  let resolved = incoming || generateSearchId();
+  while (
+    inFlightSearchIds.has(resolved) ||
+    (sqlite ? sqlite.hasSearchRun(resolved) : false)
+  ) {
+    resolved = generateSearchId();
+  }
+  if (reserveForSearch) {
+    inFlightSearchIds.add(resolved);
+  }
+  return resolved;
+}
 
 // Lightweight in-memory per-IP rate limiter for click beacons (IPs are NEVER persisted to SQLite)
 const CLICK_RATE_WINDOW_MS = 60_000;
@@ -73,56 +198,90 @@ searchRouter.get('/expand', async (req, res) => {
   const lat = Number.parseFloat(String(req.query.lat ?? ''));
   const lng = Number.parseFloat(String(req.query.lng ?? ''));
   const radius = Number.parseFloat(String(req.query.radius ?? '5'));
+  const incomingSearchId = sanitizeId(req.query.searchId);
+  const sessionId = sanitizeId(req.query.sessionId);
+  const skipTelemetry =
+    req.get('x-dishmap-canary') === '1' ||
+    String(req.query.telemetry ?? '').trim() === '0';
 
   if (!query) {
     res.status(400).json({ error: 'Missing dish or craving query (`q`).' });
     return;
   }
 
+  const searchId = resolveNonCollidingSearchId(incomingSearchId);
   const abortController = new AbortController();
-  req.on('close', () => {
+  res.on('close', () => {
     if (!res.writableEnded) {
       abortController.abort();
     }
   });
 
-  try {
-    const { expansion, fromCache } = await expandDishQuery(query, getCacheDb(), {
-      skipLlm: config.useMockData,
-      skipCache: refresh,
-      forceLiteral: literal,
-      signal: abortController.signal,
-    });
+  const executeExpand = async () => {
+    try {
+      const { expansion, fromCache } = await expandDishQuery(query, getCacheDb(), {
+        skipLlm: config.useMockData,
+        skipCache: refresh,
+        forceLiteral: literal,
+        signal: abortController.signal,
+      });
 
-    if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted) return;
 
-    const inIndexedCoverage =
-      !config.useMockData &&
-      Number.isFinite(lat) &&
-      Number.isFinite(lng) &&
-      getLocalMenuIndex().isInIndexedCoverage(
-        lat,
-        lng,
-        Number.isFinite(radius) ? radius : 5,
-      );
+      const inIndexedCoverage =
+        !config.useMockData &&
+        Number.isFinite(lat) &&
+        Number.isFinite(lng) &&
+        getLocalMenuIndex().isInIndexedCoverage(
+          lat,
+          lng,
+          Number.isFinite(radius) ? radius : 5,
+        );
 
-    const payload: ExpandResponse = {
-      expansion,
-      mockMode: config.useMockData,
-      fromCache,
-      inIndexedCoverage,
-    };
-    res.json(payload);
-  } catch (error) {
-    if (abortController.signal.aborted) return;
-    console.error('[expand] Error:', error);
-    res.status(500).json({
-      error:
-        error instanceof Error
-          ? error.message
-          : 'Unexpected error while analyzing your dish query.',
-    });
+      const payload: ExpandResponse = {
+        expansion,
+        mockMode: config.useMockData,
+        fromCache,
+        inIndexedCoverage,
+        searchId,
+      };
+      res.json(payload);
+    } catch (error) {
+      if (abortController.signal.aborted) return;
+      console.error('[expand] Error:', error);
+      res.status(500).json({
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Unexpected error while analyzing your dish query.',
+      });
+    }
+  };
+
+  if (skipTelemetry) {
+    await executeExpand();
+    return;
   }
+
+  const telemetryCtx = createTelemetryContext({
+    searchId,
+    sessionId,
+  });
+
+  await runWithTelemetryContext(telemetryCtx, async () => {
+    try {
+      await executeExpand();
+    } finally {
+      const sink = getTelemetrySink();
+      for (const usage of telemetryCtx.apiUsage) {
+        sink.recordApiUsage(usage);
+      }
+      for (const span of telemetryCtx.spans) {
+        sink.recordSpan(span);
+      }
+      storeExpandCarryOver(telemetryCtx);
+    }
+  });
 });
 
 searchRouter.get('/search', async (req, res) => {
@@ -137,8 +296,10 @@ searchRouter.get('/search', async (req, res) => {
     0,
     Number.parseInt(String(req.query.offset ?? '0'), 10) || 0,
   );
-  const rawSid = String(req.query.sid ?? '').trim().slice(0, 64);
-  const searchId = rawSid || crypto.randomUUID();
+  const incomingSearchId =
+    sanitizeId(req.query.searchId) ?? sanitizeId(req.query.sid);
+  const sessionId = sanitizeId(req.query.sessionId);
+  const presetId = sanitizeId(req.query.presetId, 48);
   const tabSessionHash = hashEphemeralTabSession(String(req.query.tsid ?? ''));
   const skipTelemetry =
     req.get('x-dishmap-canary') === '1' ||
@@ -162,128 +323,282 @@ searchRouter.get('/search', async (req, res) => {
     return;
   }
 
-  // Configure Server-Sent Events headers
-  res.setHeader('Content-Type', 'text/event-stream');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.flushHeaders?.();
-
-  const abortController = new AbortController();
-  let aborted = false;
-  req.on('close', () => {
-    aborted = true;
-    abortController.abort();
+  const normalizedRadius = Number.isNaN(radiusMiles) ? 5 : radiusMiles;
+  const telemetryCtx = createTelemetryContext({
+    searchId: resolveNonCollidingSearchId(incomingSearchId, true),
+    sessionId,
   });
 
-  const tStart = performance.now();
-  const topDishes: TelemetryDishSnapshot[] = [];
-  let donePayload: {
-    effectiveRadiusMiles: number;
-    requestedRadiusMiles: number;
-    widened: boolean;
-    stats: SearchStats;
-  } | null = null;
-
-  const emit = (event: SearchSSEEvent) => {
-    if (aborted) return;
-    if (event.type === 'restaurant' && topDishes.length < 3) {
-      const primaryDish =
-        event.restaurant.matchedDishes?.[0]?.name ||
-        event.restaurant.evidence.matchedItemName ||
-        event.restaurant.cuisineLabel;
-      topDishes.push({
-        restaurant: event.restaurant.name,
-        dish: primaryDish,
-        tier: event.restaurant.evidence.tier,
-      });
-    }
-    if (event.type === 'done') {
-      const activeUsage = getActiveBedrockUsage();
-      const enrichedStats: SearchStats = {
-        ...event.stats,
-        estimatedBedrockCostUsd: activeUsage?.estimatedCostUsd ?? 0,
-      };
-      donePayload = {
-        effectiveRadiusMiles: event.effectiveRadiusMiles,
-        requestedRadiusMiles: event.requestedRadiusMiles,
-        widened: event.widened,
-        stats: enrichedStats,
-      };
-      res.write(`data: ${JSON.stringify({ ...event, stats: enrichedStats, searchId })}\n\n`);
-      return;
-    }
-    res.write(`data: ${JSON.stringify(event)}\n\n`);
-  };
-
   try {
-    const cache = getCacheDb();
-    const { usage } = await runWithBedrockUsageScope(async () => {
-      await runDishSearchStream(
-        {
-          query: query || dishes.join(', '),
-          dishes: dishes.length > 0 ? dishes : undefined,
-          literal,
-          lat,
-          lng,
-          radiusMiles: Number.isNaN(radiusMiles) ? 5 : radiusMiles,
-          refresh,
-          offset,
-        },
-        cache,
-        emit,
-        () => aborted,
-        abortController.signal,
-      );
+    // Fold in any Bedrock/cache costs incurred during the preceding /api/expand step for this searchId
+    applyExpandCarryOver(telemetryCtx);
+
+    // Configure Server-Sent Events headers
+    res.setHeader('Content-Type', 'text/event-stream');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.flushHeaders?.();
+
+    incrementActiveSseStreams();
+    const abortController = new AbortController();
+    let aborted = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        aborted = true;
+        abortController.abort();
+      }
     });
 
-    const completed = donePayload as {
+    const tStart = performance.now();
+    const topDishes: TelemetryDishSnapshot[] = [];
+    let donePayload: {
       effectiveRadiusMiles: number;
       requestedRadiusMiles: number;
       widened: boolean;
       stats: SearchStats;
-    } | null;
+    } | null = null;
+    let observedQueryType: string | null = null;
+    let observedSearchSource: TelemetrySearchSource = config.useMockData
+      ? 'mock'
+      : 'live_pipeline';
+    let observedEffectiveRadius = normalizedRadius;
+    let observedWidened = false;
+    let observedChipCount = 0;
+    let observedStats: SearchStats | null = null;
+    let observedConfirmed = 0;
+    let observedMentioned = 0;
+    let observedSimilar = 0;
+    let observedCuisineOnly = 0;
+    let errorCode: string | null = null;
+    let errorMessage: string | null = null;
 
-    if (!aborted && !skipTelemetry && offset === 0 && completed) {
-      try {
-        cache.recordSearchTelemetry({
-          searchId,
-          tabSessionHash,
-          query: query || dishes.join(', '),
-          lat,
-          lng,
-          requestedRadiusMiles: completed.requestedRadiusMiles,
-          effectiveRadiusMiles: completed.effectiveRadiusMiles,
-          widened: completed.widened,
-          searchSource: completed.stats.searchSource ?? 'live_pipeline',
-          confirmedCount: completed.stats.confirmedCount,
-          mentionedCount: completed.stats.mentionedCount,
-          similarCount: completed.stats.similarCount,
-          stageBOmissions: completed.stats.stageBOmissions ?? 0,
-          elapsedMs: Math.round((performance.now() - tStart) * 100) / 100,
-          bedrockCalls: Math.max(completed.stats.bedrockCalls, usage.calls),
-          placesCalls: completed.stats.placesApiCalls,
-          estimatedCostUsd: usage.estimatedCostUsd,
-          topDishes,
-        });
-      } catch (telemetryErr) {
-        console.warn('[telemetry] Failed to record search telemetry:', telemetryErr);
+    const emit = (event: SearchSSEEvent) => {
+      if (aborted || res.writableEnded || res.destroyed) return;
+
+      let outbound: SearchSSEEvent = event;
+      if (event.type === 'expansion') {
+        observedQueryType = event.expansion.queryType;
+        if (event.searchSource) {
+          observedSearchSource = event.searchSource;
+        }
+        outbound = { ...event, searchId: telemetryCtx.searchId };
+      } else if (event.type === 'chips') {
+        observedChipCount = event.chips.length;
+      } else if (event.type === 'restaurant') {
+        const tier = event.restaurant.evidence.tier;
+        if (tier === 'confirmed_menu') observedConfirmed += 1;
+        else if (tier === 'mentioned') observedMentioned += 1;
+        else if (tier === 'similar_dish') observedSimilar += 1;
+        else observedCuisineOnly += 1;
+
+        if (topDishes.length < 3) {
+          const primaryDish =
+            event.restaurant.matchedDishes?.[0]?.name ||
+            event.restaurant.evidence.matchedItemName ||
+            event.restaurant.cuisineLabel;
+          topDishes.push({
+            restaurant: event.restaurant.name,
+            dish: primaryDish,
+            tier,
+          });
+        }
+      } else if (event.type === 'done') {
+        const activeUsage = getActiveBedrockUsage();
+        const enrichedStats: SearchStats = {
+          ...event.stats,
+          estimatedBedrockCostUsd: activeUsage?.estimatedCostUsd ?? 0,
+        };
+        donePayload = {
+          effectiveRadiusMiles: event.effectiveRadiusMiles,
+          requestedRadiusMiles: event.requestedRadiusMiles,
+          widened: event.widened,
+          stats: enrichedStats,
+        };
+        observedEffectiveRadius = event.effectiveRadiusMiles;
+        observedWidened = event.widened;
+        observedStats = enrichedStats;
+        if (enrichedStats.searchSource) {
+          observedSearchSource = enrichedStats.searchSource;
+        }
+        outbound = {
+          ...event,
+          stats: enrichedStats,
+          searchId: telemetryCtx.searchId,
+        };
+      } else if (event.type === 'error') {
+        errorCode = 'stream_error';
+        errorMessage = event.message.slice(0, 240);
       }
-    }
-  } catch (error) {
-    if (!aborted) {
-      console.error('[search] Stream error:', error);
-      emit({
-        type: 'error',
-        message:
-          error instanceof Error
-            ? error.message
-            : 'Unexpected error while searching restaurants.',
-      });
-    }
+
+      try {
+        res.write(`data: ${JSON.stringify(outbound)}\n\n`);
+      } catch {
+        aborted = true;
+        abortController.abort();
+      }
+    };
+
+    const queryRaw = query || dishes.join(', ');
+
+    await runWithTelemetryContext(telemetryCtx, async () => {
+      try {
+        const cache = getCacheDb();
+        const { usage } = await runWithBedrockUsageScope(async () => {
+          await runDishSearchStream(
+            {
+              query: queryRaw,
+              dishes: dishes.length > 0 ? dishes : undefined,
+              literal,
+              lat,
+              lng,
+              radiusMiles: normalizedRadius,
+              refresh,
+              offset,
+            },
+            cache,
+            emit,
+            () => aborted,
+            abortController.signal,
+          );
+        });
+
+        const completed = donePayload as {
+          effectiveRadiusMiles: number;
+          requestedRadiusMiles: number;
+          widened: boolean;
+          stats: SearchStats;
+        } | null;
+
+        if (!aborted && !skipTelemetry && offset === 0 && completed) {
+          try {
+            cache.recordSearchTelemetry({
+              searchId: telemetryCtx.searchId,
+              tabSessionHash,
+              query: queryRaw,
+              lat,
+              lng,
+              requestedRadiusMiles: completed.requestedRadiusMiles,
+              effectiveRadiusMiles: completed.effectiveRadiusMiles,
+              widened: completed.widened,
+              searchSource: completed.stats.searchSource ?? 'live_pipeline',
+              confirmedCount: completed.stats.confirmedCount,
+              mentionedCount: completed.stats.mentionedCount,
+              similarCount: completed.stats.similarCount,
+              stageBOmissions: completed.stats.stageBOmissions ?? 0,
+              elapsedMs: Math.round((performance.now() - tStart) * 100) / 100,
+              bedrockCalls: Math.max(completed.stats.bedrockCalls, usage.calls),
+              placesCalls: completed.stats.placesApiCalls,
+              estimatedCostUsd: usage.estimatedCostUsd,
+              topDishes,
+            });
+          } catch (telemetryErr) {
+            console.warn(
+              '[telemetry] Failed to record search telemetry:',
+              telemetryErr,
+            );
+          }
+        }
+      } catch (error) {
+        if (!aborted) {
+          errorCode = error instanceof Error ? error.name || 'error' : 'error';
+          errorMessage = (
+            error instanceof Error
+              ? error.message
+              : 'Unexpected error while searching restaurants.'
+          ).slice(0, 240);
+          console.error('[search] Stream error:', error);
+          emit({
+            type: 'error',
+            message: errorMessage,
+          });
+        }
+      } finally {
+        decrementActiveSseStreams();
+        if (!aborted && !res.writableEnded && !res.destroyed) {
+          res.end();
+        }
+
+        if (!skipTelemetry) {
+          const finalSource: TelemetrySearchSource = config.useMockData
+            ? 'mock'
+            : telemetryCtx.usedHybridBackfill
+              ? 'hybrid_backfill'
+              : observedSearchSource;
+
+          const totalMs = Math.max(0, Date.now() - telemetryCtx.startedAtMs);
+          const sink = getTelemetrySink();
+
+          for (const span of telemetryCtx.spans) {
+            sink.recordSpan(span);
+          }
+          for (const usage of telemetryCtx.apiUsage) {
+            sink.recordApiUsage(usage);
+          }
+
+          sink.recordSearchRun({
+            searchId: telemetryCtx.searchId,
+            sessionId: telemetryCtx.sessionId,
+            sourceApp: telemetryCtx.sourceApp,
+            createdAt: telemetryCtx.startedAtMs,
+            queryRaw,
+            queryNorm: normalizeText(queryRaw),
+            queryType: observedQueryType,
+            selectedDishes: dishes,
+            literal,
+            refresh,
+            offset,
+            latRound: roundCoarseCoord(lat),
+            lngRound: roundCoarseCoord(lng),
+            presetId,
+            requestedRadiusMi: normalizedRadius,
+            effectiveRadiusMi: observedEffectiveRadius,
+            widened: observedWidened,
+            inIndexedCoverage: telemetryCtx.inIndexedCoverage,
+            searchSource: finalSource,
+            mockMode: observedStats?.mockMode ?? config.useMockData,
+            confirmedCount: observedStats?.confirmedCount ?? observedConfirmed,
+            mentionedCount: observedStats?.mentionedCount ?? observedMentioned,
+            similarCount: observedStats?.similarCount ?? observedSimilar,
+            cuisineOnlyCount:
+              observedStats?.cuisineOnlyCount ?? observedCuisineOnly,
+            chipCount: observedChipCount,
+            stageB: telemetryCtx.stageB,
+            hydeUsed: telemetryCtx.hydeUsed,
+            hydeCacheHit: telemetryCtx.hydeCacheHit,
+            vectorUsed: telemetryCtx.vectorUsed,
+            ttfrMs: telemetryCtx.ttfrMs,
+            totalMs,
+            localIndexMs:
+              observedStats?.localIndexMs ?? telemetryCtx.localIndexMs,
+            hydrationMs: telemetryCtx.hydrationMs,
+            estCostUsd: telemetryCtx.estCostUsd,
+            bedrockCalls: Math.max(
+              telemetryCtx.bedrockCalls,
+              observedStats?.bedrockCalls ?? 0,
+            ),
+            bedrockInputTokens: telemetryCtx.bedrockInputTokens,
+            bedrockOutputTokens: telemetryCtx.bedrockOutputTokens,
+            cohereEmbedTokens: telemetryCtx.cohereEmbedTokens,
+            groundingCalls: telemetryCtx.groundingCalls,
+            placesTextSearchCalls: telemetryCtx.placesTextSearchCalls,
+            placesReconcileCalls: telemetryCtx.placesReconcileCalls,
+            placesDetailsCalls: telemetryCtx.placesDetailsCalls,
+            geminiCalls: Math.max(
+              telemetryCtx.geminiCalls,
+              observedStats?.geminiGroundingCalls ?? 0,
+            ),
+            cacheHits: telemetryCtx.cacheHits,
+            cacheMisses: telemetryCtx.cacheMisses,
+            cacheBreakdown: telemetryCtx.cacheBreakdown,
+            aborted,
+            errorCode,
+            errorMessage,
+          });
+        }
+      }
+    });
   } finally {
-    if (!aborted) {
-      res.end();
-    }
+    inFlightSearchIds.delete(telemetryCtx.searchId);
   }
 });
 
