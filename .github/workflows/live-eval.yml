@@ -201,3 +201,14 @@ jobs:
             gh issue create --title "Eval Regression: Weekly Live Eval failed" --label "eval-regression" --body "$BODY"
           fi
           exit 1
+
+      - name: Auto-close eval-regression GitHub Issue on recovery
+        if: steps.drift.outcome == 'success' && steps.layer1.outcome == 'success' && steps.tier0.outcome == 'success'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ISSUE_NUM=$(gh issue list --label "eval-regression" --state open --json number --jq '.[0].number // empty')
+          if [ -n "$ISSUE_NUM" ]; then
+            RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+            gh issue close "$ISSUE_NUM" --comment "Weekly live evaluation recovered on \`${{ github.sha }}\`: Stage B Drift, Layer 1 Expander, and Tier 0 Real-DB all passed in run #${{ github.run_number }} (${RUN_URL})."
+          fi
