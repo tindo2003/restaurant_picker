@@ -9,7 +9,11 @@ import { searchRouter } from './routes/search.js';
 import { telemetryRouter } from './routes/telemetry.js';
 import { isBedrockConfigured } from './services/bedrock.js';
 import { isGeminiConfigured } from './services/gemini.js';
-import { syncLocalMenuDbFromS3 } from './services/localMenuDbSync.js';
+import {
+  startPeriodicMenuDbSync,
+  syncLocalMenuShardsFromS3,
+  type MultiShardSyncResult,
+} from './services/localMenuDbSync.js';
 import { getLocalMenuIndex } from './services/localMenuIndex.js';
 import { startInProcessTelemetryExporter } from './services/telemetryExporter.js';
 import {
@@ -31,12 +35,48 @@ async function startServer(): Promise<void> {
     next();
   });
 
-  // Initialize built-in Node 22 SQLite cache store
+  // Initialize built-in Node 22 SQLite cache store (runs idempotent shard-safe migrations)
   const cache = getCacheDb();
 
-  // Optional Section 5 Step 3 startup S3 sync (atomic .tmp -> rename) before opening read-only SQLite DB
-  const s3Sync = await syncLocalMenuDbFromS3();
+  // Startup S3 sync across all configured regional shards before opening read-only SQLite DBs
+  let latestSync: MultiShardSyncResult = await syncLocalMenuShardsFromS3({
+    shards: config.localMenuShards,
+  });
   const localIndex = getLocalMenuIndex();
+
+  // Track shards whose previous reloadShard() failed so subsequent 'up_to_date' sync cycles retry them
+  const failedReloadShards = new Set<string>();
+
+  // Opt-in periodic S3 ETag hot-reload (disabled by default when LOCAL_MENU_DB_SYNC_INTERVAL_MS=0)
+  const periodicSync = startPeriodicMenuDbSync({
+    shards: config.localMenuShards,
+    intervalMs: config.localMenuDbSyncIntervalMs,
+    onShardSynced: (shardId, result) => {
+      const shouldReload =
+        result.dbPath &&
+        (result.status === 'downloaded' ||
+          (result.status === 'up_to_date' &&
+            (failedReloadShards.has(shardId) || !localIndex.isShardEnabled(shardId))));
+      if (shouldReload && result.dbPath) {
+        const ok = localIndex.reloadShard(shardId, result.dbPath, {
+          onIdGenerationChanged: (changedShardId) => {
+            console.warn(
+              `[local-menu-sync] Shard "${changedShardId}" restaurant ID generation changed on rebuild; clearing stale restaurant_place_links.`,
+            );
+            void cache.deletePlaceLinksForShard(changedShardId);
+          },
+        });
+        if (ok) {
+          failedReloadShards.delete(shardId);
+        } else {
+          failedReloadShards.add(shardId);
+        }
+      }
+    },
+    onCycleComplete: (cycleResult) => {
+      latestSync = cycleResult;
+    },
+  });
 
   // Initialize dedicated SQLite telemetry store (data/telemetry.db) & daily S3 snapshot timer
   initTelemetry();
@@ -47,15 +87,31 @@ async function startServer(): Promise<void> {
   }
 
   app.get('/api/health', (_req, res) => {
+    const liveIndexStatus = localIndex.getStatus();
+    const enrichedShards = (liveIndexStatus.shards ?? []).map((shard) => {
+      const syncInfo = latestSync.shards[shard.id];
+      return {
+        ...shard,
+        syncStatus: syncInfo?.status,
+        etag: syncInfo?.etag ?? null,
+        lastSyncedAt: syncInfo?.syncedAt ?? null,
+        ...(syncInfo?.error ? { error: syncInfo.error } : {}),
+      };
+    });
+
     res.json({
       ok: true,
       mockMode: config.useMockData,
       cacheBackend: cache.backend,
-      localIndex: localIndex.getStatus(),
+      localIndex: {
+        ...liveIndexStatus,
+        shards: enrichedShards,
+      },
       localIndexSync: {
-        status: s3Sync.status,
-        etag: s3Sync.etag,
-        elapsedMs: s3Sync.elapsedMs,
+        status: latestSync.status,
+        etag: latestSync.etag,
+        elapsedMs: latestSync.elapsedMs,
+        shards: latestSync.shards,
       },
       telemetry: {
         enabled: config.telemetryEnabled,
@@ -99,22 +155,38 @@ async function startServer(): Promise<void> {
   });
 
   let shuttingDown = false;
-  let telemetryClosed = false;
-  const closeTelemetryOnce = () => {
-    if (telemetryClosed) return;
-    telemetryClosed = true;
-    shutdownTelemetry();
+  let resourcesClosed = false;
+  const closeResourcesOnce = () => {
+    if (resourcesClosed) return;
+    resourcesClosed = true;
+    try {
+      localIndex.close();
+    } catch {
+      // ignore close error
+    }
+    try {
+      cache.close();
+    } catch {
+      // ignore close error
+    }
+    try {
+      shutdownTelemetry();
+    } catch {
+      // ignore close error
+    }
   };
 
   const gracefulShutdown = (signal: string) => {
     if (shuttingDown) return;
     shuttingDown = true;
     console.log(
-      `[dish-finder] Received ${signal} — draining active requests before closing telemetry…`,
+      `[dish-finder] Received ${signal} — draining active requests before closing DBs and telemetry…`,
     );
+    periodicSync?.stop();
 
     const forceTimer = setTimeout(() => {
-      closeTelemetryOnce();
+      server.closeAllConnections?.();
+      closeResourcesOnce();
       process.exit(0);
     }, 5000);
     forceTimer.unref();
@@ -122,10 +194,11 @@ async function startServer(): Promise<void> {
     server.close(() => {
       void waitForInFlightBackup(2500).finally(() => {
         clearTimeout(forceTimer);
-        closeTelemetryOnce();
+        closeResourcesOnce();
         process.exit(0);
       });
     });
+    server.closeIdleConnections?.();
   };
 
   process.once('SIGINT', () => gracefulShutdown('SIGINT'));
