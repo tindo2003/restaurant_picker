@@ -178,6 +178,11 @@ export async function runDishSearchStream(
     let bestLocal: LocalSearchResult | null = null;
     let bestRadius = requestedRadius;
     let totalLocalMs = 0;
+    let totalStageBOmissions = 0;
+    let totalStageBCacheHits = 0;
+    let anyStageBUsed = false;
+    let anyHydeCacheHit = false;
+    let anyUsedVector = false;
 
     for (const stepRadius of localSteps) {
       if (aborted()) return;
@@ -193,6 +198,11 @@ export async function runDishSearchStream(
         maxRestaurants: config.localIndexMaxHydrate,
       });
       totalLocalMs += res.elapsedMs;
+      totalStageBOmissions += res.stageBOmissions ?? 0;
+      totalStageBCacheHits += res.stageBCacheHits ?? 0;
+      if (res.stageBUsed) anyStageBUsed = true;
+      if (res.hydeCacheHit) anyHydeCacheHit = true;
+      if (res.usedVector) anyUsedVector = true;
       if (res.usedBedrock) stats.bedrockCalls += 1;
       if (res.hydeCacheHit) stats.cacheHits += 1;
       if (res.stageBCacheHits > 0) stats.cacheHits += res.stageBCacheHits;
@@ -214,9 +224,17 @@ export async function runDishSearchStream(
 
     if (aborted()) return;
 
+    if (bestLocal) {
+      stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
+      stats.stageBUsed = anyStageBUsed;
+      stats.stageBCacheHits = totalStageBCacheHits;
+      stats.stageBOmissions = totalStageBOmissions;
+      stats.hydeCacheHit = anyHydeCacheHit;
+      stats.usedVector = anyUsedVector;
+    }
+
     if (bestLocal && bestLocal.confirmedRestaurantCount >= minMatches) {
       stats.searchSource = 'local_index';
-      stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
 
       const chipLabels = bestLocal.chips.map((c) => c.label);
       const expansion: DishExpansion = {
@@ -286,11 +304,6 @@ export async function runDishSearchStream(
       stats.totalCandidatesInRadius = hydrated.restaurants.length;
       stats.checkedCount = hydrated.restaurants.length;
       stats.remainingUnchecked = 0;
-      stats.stageBUsed = bestLocal.stageBUsed;
-      stats.stageBCacheHits = bestLocal.stageBCacheHits;
-      stats.stageBOmissions = bestLocal.stageBOmissions;
-      stats.hydeCacheHit = bestLocal.hydeCacheHit;
-      stats.usedVector = bestLocal.usedVector;
 
       // Remap C3 chip placeIds to hydrated Google Place IDs and emit chips before cards
       const remappedChips = remapGroundedChipPlaceIds(
