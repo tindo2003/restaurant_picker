@@ -1963,8 +1963,8 @@ export function assessPageGeoFit(params: {
     if (!matchedCity) continue;
     // Ignore Popmenu SaaS platform HQ footer (`Atlanta, GA`)
     if (isPopmenuHosted && matchedCity === 'atlanta' && st === 'GA') continue;
-    // Guard against random words followed by `, OR` / `, IN` / `, ME` / `, DE` / `, LA` unless the city is a known city in that state
-    const noisyState = new Set(['OR', 'IN', 'ME', 'DE', 'LA', 'HI', 'OK', 'ID', 'PA', 'CO']);
+    // Guard against random words followed by `, OR` / `, IN` / `, ME` / `, DE` / `, LA` / `, NV` (wine Non-Vintage: "France, NV") unless the city is a known city in that state
+    const noisyState = new Set(['OR', 'IN', 'ME', 'DE', 'LA', 'HI', 'OK', 'ID', 'PA', 'CO', 'NV']);
     if (noisyState.has(st) && OUT_OF_STATE_CITY_TO_STATE[matchedCity] !== st) {
       continue;
     }
