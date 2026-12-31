@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { Router } from 'express';
 import type {
   ExpandResponse,
@@ -5,7 +6,11 @@ import type {
   SearchStats,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
-import { getCacheDb } from '../db/cache.js';
+import { getCacheDb, type TelemetryDishSnapshot } from '../db/cache.js';
+import {
+  getActiveBedrockUsage,
+  runWithBedrockUsageScope,
+} from '../services/bedrock.js';
 import { expandDishQuery } from '../services/dishExpander.js';
 import { getLocalMenuIndex } from '../services/localMenuIndex.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
@@ -137,6 +142,36 @@ function resolveNonCollidingSearchId(
   return resolved;
 }
 
+// Lightweight in-memory per-IP rate limiter for click beacons (IPs are NEVER persisted to SQLite)
+const CLICK_RATE_WINDOW_MS = 60_000;
+const CLICK_RATE_MAX_PER_WINDOW = 60;
+const clickRateBuckets = new Map<string, { count: number; resetAt: number }>();
+
+function allowClickBeacon(ipKey: string): boolean {
+  const now = Date.now();
+  if (clickRateBuckets.size > 4096) {
+    for (const [k, b] of clickRateBuckets.entries()) {
+      if (now >= b.resetAt) clickRateBuckets.delete(k);
+    }
+  }
+  const existing = clickRateBuckets.get(ipKey);
+  if (!existing || now >= existing.resetAt) {
+    clickRateBuckets.set(ipKey, { count: 1, resetAt: now + CLICK_RATE_WINDOW_MS });
+    return true;
+  }
+  if (existing.count >= CLICK_RATE_MAX_PER_WINDOW) {
+    return false;
+  }
+  existing.count += 1;
+  return true;
+}
+
+function hashEphemeralTabSession(raw: string): string | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  return crypto.createHash('sha256').update(cleaned).digest('hex').slice(0, 24);
+}
+
 function parseDishesParam(raw: unknown): string[] {
   if (!raw) return [];
   const list = Array.isArray(raw) ? raw : [raw];
@@ -246,9 +281,14 @@ searchRouter.get('/search', async (req, res) => {
     0,
     Number.parseInt(String(req.query.offset ?? '0'), 10) || 0,
   );
-  const incomingSearchId = sanitizeId(req.query.searchId);
+  const incomingSearchId =
+    sanitizeId(req.query.searchId) ?? sanitizeId(req.query.sid);
   const sessionId = sanitizeId(req.query.sessionId);
   const presetId = sanitizeId(req.query.presetId, 48);
+  const tabSessionHash = hashEphemeralTabSession(String(req.query.tsid ?? ''));
+  const skipTelemetry =
+    req.get('x-dishmap-canary') === '1' ||
+    String(req.query.telemetry ?? '').trim() === '0';
 
   if (!query && dishes.length === 0) {
     res.status(400).json({ error: 'Missing dish or cuisine query (`q`).' });
@@ -285,182 +325,301 @@ searchRouter.get('/search', async (req, res) => {
     res.flushHeaders?.();
 
     incrementActiveSseStreams();
-  const abortController = new AbortController();
-  let aborted = false;
-  res.on('close', () => {
-    if (!res.writableEnded) {
-      aborted = true;
-      abortController.abort();
-    }
-  });
-
-  let observedQueryType: string | null = null;
-  let observedSearchSource: TelemetrySearchSource = config.useMockData
-    ? 'mock'
-    : 'live_pipeline';
-  let observedEffectiveRadius = normalizedRadius;
-  let observedWidened = false;
-  let observedChipCount = 0;
-  let observedStats: SearchStats | null = null;
-  let observedConfirmed = 0;
-  let observedMentioned = 0;
-  let observedSimilar = 0;
-  let observedCuisineOnly = 0;
-  let errorCode: string | null = null;
-  let errorMessage: string | null = null;
-
-  const emit = (event: SearchSSEEvent) => {
-    if (aborted) return;
-
-    let outbound: SearchSSEEvent = event;
-    if (event.type === 'expansion') {
-      observedQueryType = event.expansion.queryType;
-      if (event.searchSource) {
-        observedSearchSource = event.searchSource;
+    const abortController = new AbortController();
+    let aborted = false;
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        aborted = true;
+        abortController.abort();
       }
-      outbound = { ...event, searchId: telemetryCtx.searchId };
-    } else if (event.type === 'chips') {
-      observedChipCount = event.chips.length;
-    } else if (event.type === 'restaurant') {
-      const tier = event.restaurant.evidence.tier;
-      if (tier === 'confirmed_menu') observedConfirmed += 1;
-      else if (tier === 'mentioned') observedMentioned += 1;
-      else if (tier === 'similar_dish') observedSimilar += 1;
-      else observedCuisineOnly += 1;
-    } else if (event.type === 'done') {
-      observedEffectiveRadius = event.effectiveRadiusMiles;
-      observedWidened = event.widened;
-      observedStats = event.stats;
-      if (event.stats.searchSource) {
-        observedSearchSource = event.stats.searchSource;
+    });
+
+    const tStart = performance.now();
+    const topDishes: TelemetryDishSnapshot[] = [];
+    let donePayload: {
+      effectiveRadiusMiles: number;
+      requestedRadiusMiles: number;
+      widened: boolean;
+      stats: SearchStats;
+    } | null = null;
+    let observedQueryType: string | null = null;
+    let observedSearchSource: TelemetrySearchSource = config.useMockData
+      ? 'mock'
+      : 'live_pipeline';
+    let observedEffectiveRadius = normalizedRadius;
+    let observedWidened = false;
+    let observedChipCount = 0;
+    let observedStats: SearchStats | null = null;
+    let observedConfirmed = 0;
+    let observedMentioned = 0;
+    let observedSimilar = 0;
+    let observedCuisineOnly = 0;
+    let errorCode: string | null = null;
+    let errorMessage: string | null = null;
+
+    const emit = (event: SearchSSEEvent) => {
+      if (aborted) return;
+
+      let outbound: SearchSSEEvent = event;
+      if (event.type === 'expansion') {
+        observedQueryType = event.expansion.queryType;
+        if (event.searchSource) {
+          observedSearchSource = event.searchSource;
+        }
+        outbound = { ...event, searchId: telemetryCtx.searchId };
+      } else if (event.type === 'chips') {
+        observedChipCount = event.chips.length;
+      } else if (event.type === 'restaurant') {
+        const tier = event.restaurant.evidence.tier;
+        if (tier === 'confirmed_menu') observedConfirmed += 1;
+        else if (tier === 'mentioned') observedMentioned += 1;
+        else if (tier === 'similar_dish') observedSimilar += 1;
+        else observedCuisineOnly += 1;
+
+        if (topDishes.length < 3) {
+          const primaryDish =
+            event.restaurant.matchedDishes?.[0]?.name ||
+            event.restaurant.evidence.matchedItemName ||
+            event.restaurant.cuisineLabel;
+          topDishes.push({
+            restaurant: event.restaurant.name,
+            dish: primaryDish,
+            tier,
+          });
+        }
+      } else if (event.type === 'done') {
+        const activeUsage = getActiveBedrockUsage();
+        const enrichedStats: SearchStats = {
+          ...event.stats,
+          estimatedBedrockCostUsd: activeUsage?.estimatedCostUsd ?? 0,
+        };
+        donePayload = {
+          effectiveRadiusMiles: event.effectiveRadiusMiles,
+          requestedRadiusMiles: event.requestedRadiusMiles,
+          widened: event.widened,
+          stats: enrichedStats,
+        };
+        observedEffectiveRadius = event.effectiveRadiusMiles;
+        observedWidened = event.widened;
+        observedStats = enrichedStats;
+        if (enrichedStats.searchSource) {
+          observedSearchSource = enrichedStats.searchSource;
+        }
+        outbound = {
+          ...event,
+          stats: enrichedStats,
+          searchId: telemetryCtx.searchId,
+        };
+      } else if (event.type === 'error') {
+        errorCode = 'stream_error';
+        errorMessage = event.message.slice(0, 240);
       }
-      outbound = { ...event, searchId: telemetryCtx.searchId };
-    } else if (event.type === 'error') {
-      errorCode = 'stream_error';
-      errorMessage = event.message.slice(0, 240);
-    }
 
-    res.write(`data: ${JSON.stringify(outbound)}\n\n`);
-  };
+      res.write(`data: ${JSON.stringify(outbound)}\n\n`);
+    };
 
-  const queryRaw = query || dishes.join(', ');
+    const queryRaw = query || dishes.join(', ');
 
-  await runWithTelemetryContext(telemetryCtx, async () => {
-    try {
-      await runDishSearchStream(
-        {
-          query: queryRaw,
-          dishes: dishes.length > 0 ? dishes : undefined,
-          literal,
-          lat,
-          lng,
-          radiusMiles: normalizedRadius,
-          refresh,
-          offset,
-        },
-        getCacheDb(),
-        emit,
-        () => aborted,
-        abortController.signal,
-      );
-    } catch (error) {
-      if (!aborted) {
-        errorCode = error instanceof Error ? error.name || 'error' : 'error';
-        errorMessage = (
-          error instanceof Error
-            ? error.message
-            : 'Unexpected error while searching restaurants.'
-        ).slice(0, 240);
-        console.error('[search] Stream error:', error);
-        emit({
-          type: 'error',
-          message: errorMessage,
+    await runWithTelemetryContext(telemetryCtx, async () => {
+      try {
+        const cache = getCacheDb();
+        const { usage } = await runWithBedrockUsageScope(async () => {
+          await runDishSearchStream(
+            {
+              query: queryRaw,
+              dishes: dishes.length > 0 ? dishes : undefined,
+              literal,
+              lat,
+              lng,
+              radiusMiles: normalizedRadius,
+              refresh,
+              offset,
+            },
+            cache,
+            emit,
+            () => aborted,
+            abortController.signal,
+          );
         });
-      }
-    } finally {
-      decrementActiveSseStreams();
-      if (!aborted) {
-        res.end();
-      }
 
-      const finalSource: TelemetrySearchSource = config.useMockData
-        ? 'mock'
-        : telemetryCtx.usedHybridBackfill
-          ? 'hybrid_backfill'
-          : observedSearchSource;
+        const completed = donePayload as {
+          effectiveRadiusMiles: number;
+          requestedRadiusMiles: number;
+          widened: boolean;
+          stats: SearchStats;
+        } | null;
 
-      const totalMs = Math.max(0, Date.now() - telemetryCtx.startedAtMs);
-      const sink = getTelemetrySink();
+        if (!aborted && !skipTelemetry && offset === 0 && completed) {
+          try {
+            cache.recordSearchTelemetry({
+              searchId: telemetryCtx.searchId,
+              tabSessionHash,
+              query: queryRaw,
+              lat,
+              lng,
+              requestedRadiusMiles: completed.requestedRadiusMiles,
+              effectiveRadiusMiles: completed.effectiveRadiusMiles,
+              widened: completed.widened,
+              searchSource: completed.stats.searchSource ?? 'live_pipeline',
+              confirmedCount: completed.stats.confirmedCount,
+              mentionedCount: completed.stats.mentionedCount,
+              similarCount: completed.stats.similarCount,
+              stageBOmissions: completed.stats.stageBOmissions ?? 0,
+              elapsedMs: Math.round((performance.now() - tStart) * 100) / 100,
+              bedrockCalls: Math.max(completed.stats.bedrockCalls, usage.calls),
+              placesCalls: completed.stats.placesApiCalls,
+              estimatedCostUsd: usage.estimatedCostUsd,
+              topDishes,
+            });
+          } catch (telemetryErr) {
+            console.warn(
+              '[telemetry] Failed to record search telemetry:',
+              telemetryErr,
+            );
+          }
+        }
+      } catch (error) {
+        if (!aborted) {
+          errorCode = error instanceof Error ? error.name || 'error' : 'error';
+          errorMessage = (
+            error instanceof Error
+              ? error.message
+              : 'Unexpected error while searching restaurants.'
+          ).slice(0, 240);
+          console.error('[search] Stream error:', error);
+          emit({
+            type: 'error',
+            message: errorMessage,
+          });
+        }
+      } finally {
+        decrementActiveSseStreams();
+        if (!aborted) {
+          res.end();
+        }
 
-      for (const span of telemetryCtx.spans) {
-        sink.recordSpan(span);
+        if (!skipTelemetry) {
+          const finalSource: TelemetrySearchSource = config.useMockData
+            ? 'mock'
+            : telemetryCtx.usedHybridBackfill
+              ? 'hybrid_backfill'
+              : observedSearchSource;
+
+          const totalMs = Math.max(0, Date.now() - telemetryCtx.startedAtMs);
+          const sink = getTelemetrySink();
+
+          for (const span of telemetryCtx.spans) {
+            sink.recordSpan(span);
+          }
+          for (const usage of telemetryCtx.apiUsage) {
+            sink.recordApiUsage(usage);
+          }
+
+          sink.recordSearchRun({
+            searchId: telemetryCtx.searchId,
+            sessionId: telemetryCtx.sessionId,
+            sourceApp: telemetryCtx.sourceApp,
+            createdAt: telemetryCtx.startedAtMs,
+            queryRaw,
+            queryNorm: normalizeText(queryRaw),
+            queryType: observedQueryType,
+            selectedDishes: dishes,
+            literal,
+            refresh,
+            offset,
+            latRound: roundCoarseCoord(lat),
+            lngRound: roundCoarseCoord(lng),
+            presetId,
+            requestedRadiusMi: normalizedRadius,
+            effectiveRadiusMi: observedEffectiveRadius,
+            widened: observedWidened,
+            inIndexedCoverage: telemetryCtx.inIndexedCoverage,
+            searchSource: finalSource,
+            mockMode: observedStats?.mockMode ?? config.useMockData,
+            confirmedCount: observedStats?.confirmedCount ?? observedConfirmed,
+            mentionedCount: observedStats?.mentionedCount ?? observedMentioned,
+            similarCount: observedStats?.similarCount ?? observedSimilar,
+            cuisineOnlyCount:
+              observedStats?.cuisineOnlyCount ?? observedCuisineOnly,
+            chipCount: observedChipCount,
+            stageB: telemetryCtx.stageB,
+            hydeUsed: telemetryCtx.hydeUsed,
+            hydeCacheHit: telemetryCtx.hydeCacheHit,
+            vectorUsed: telemetryCtx.vectorUsed,
+            ttfrMs: telemetryCtx.ttfrMs,
+            totalMs,
+            localIndexMs:
+              observedStats?.localIndexMs ?? telemetryCtx.localIndexMs,
+            hydrationMs: telemetryCtx.hydrationMs,
+            estCostUsd: telemetryCtx.estCostUsd,
+            bedrockCalls: Math.max(
+              telemetryCtx.bedrockCalls,
+              observedStats?.bedrockCalls ?? 0,
+            ),
+            bedrockInputTokens: telemetryCtx.bedrockInputTokens,
+            bedrockOutputTokens: telemetryCtx.bedrockOutputTokens,
+            cohereEmbedTokens: telemetryCtx.cohereEmbedTokens,
+            groundingCalls: telemetryCtx.groundingCalls,
+            placesTextSearchCalls: telemetryCtx.placesTextSearchCalls,
+            placesReconcileCalls: telemetryCtx.placesReconcileCalls,
+            placesDetailsCalls: telemetryCtx.placesDetailsCalls,
+            geminiCalls: Math.max(
+              telemetryCtx.geminiCalls,
+              observedStats?.geminiGroundingCalls ?? 0,
+            ),
+            cacheHits: telemetryCtx.cacheHits,
+            cacheMisses: telemetryCtx.cacheMisses,
+            cacheBreakdown: telemetryCtx.cacheBreakdown,
+            aborted,
+            errorCode,
+            errorMessage,
+          });
+        }
       }
-      for (const usage of telemetryCtx.apiUsage) {
-        sink.recordApiUsage(usage);
-      }
-
-      sink.recordSearchRun({
-        searchId: telemetryCtx.searchId,
-        sessionId: telemetryCtx.sessionId,
-        sourceApp: telemetryCtx.sourceApp,
-        createdAt: telemetryCtx.startedAtMs,
-        queryRaw,
-        queryNorm: normalizeText(queryRaw),
-        queryType: observedQueryType,
-        selectedDishes: dishes,
-        literal,
-        refresh,
-        offset,
-        latRound: roundCoarseCoord(lat),
-        lngRound: roundCoarseCoord(lng),
-        presetId,
-        requestedRadiusMi: normalizedRadius,
-        effectiveRadiusMi: observedEffectiveRadius,
-        widened: observedWidened,
-        inIndexedCoverage: telemetryCtx.inIndexedCoverage,
-        searchSource: finalSource,
-        mockMode: observedStats?.mockMode ?? config.useMockData,
-        confirmedCount: observedStats?.confirmedCount ?? observedConfirmed,
-        mentionedCount: observedStats?.mentionedCount ?? observedMentioned,
-        similarCount: observedStats?.similarCount ?? observedSimilar,
-        cuisineOnlyCount:
-          observedStats?.cuisineOnlyCount ?? observedCuisineOnly,
-        chipCount: observedChipCount,
-        stageB: telemetryCtx.stageB,
-        hydeUsed: telemetryCtx.hydeUsed,
-        hydeCacheHit: telemetryCtx.hydeCacheHit,
-        vectorUsed: telemetryCtx.vectorUsed,
-        ttfrMs: telemetryCtx.ttfrMs,
-        totalMs,
-        localIndexMs:
-          observedStats?.localIndexMs ?? telemetryCtx.localIndexMs,
-        hydrationMs: telemetryCtx.hydrationMs,
-        estCostUsd: telemetryCtx.estCostUsd,
-        bedrockCalls: Math.max(
-          telemetryCtx.bedrockCalls,
-          observedStats?.bedrockCalls ?? 0,
-        ),
-        bedrockInputTokens: telemetryCtx.bedrockInputTokens,
-        bedrockOutputTokens: telemetryCtx.bedrockOutputTokens,
-        cohereEmbedTokens: telemetryCtx.cohereEmbedTokens,
-        groundingCalls: telemetryCtx.groundingCalls,
-        placesTextSearchCalls: telemetryCtx.placesTextSearchCalls,
-        placesReconcileCalls: telemetryCtx.placesReconcileCalls,
-        placesDetailsCalls: telemetryCtx.placesDetailsCalls,
-        geminiCalls: Math.max(
-          telemetryCtx.geminiCalls,
-          observedStats?.geminiGroundingCalls ?? 0,
-        ),
-        cacheHits: telemetryCtx.cacheHits,
-        cacheMisses: telemetryCtx.cacheMisses,
-        cacheBreakdown: telemetryCtx.cacheBreakdown,
-        aborted,
-        errorCode,
-        errorMessage,
-      });
-    }
-  });
+    });
   } finally {
     inFlightSearchIds.delete(telemetryCtx.searchId);
   }
+});
+
+/**
+ * Privacy-safe outbound click beacon (`Menu` / `Google Maps`) linked only by ephemeral `searchId`.
+ * Rate-limited in memory without persisting any IP address or user identifier.
+ */
+searchRouter.post('/telemetry/click', (req, res) => {
+  const ipKey = req.ip || 'unknown';
+  if (!allowClickBeacon(ipKey)) {
+    res.status(429).json({ ok: false, error: 'Rate limit exceeded' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const searchId = String(body.searchId ?? '').trim();
+  const targetType = String(body.targetType ?? '').trim();
+  const placeId = String(body.placeId ?? '').trim();
+
+  if (
+    !searchId ||
+    !placeId ||
+    (targetType !== 'menu' && targetType !== 'maps' && targetType !== 'card')
+  ) {
+    res.status(400).json({ ok: false, error: 'Invalid telemetry click payload' });
+    return;
+  }
+
+  try {
+    getCacheDb().recordTelemetryClick({
+      searchId,
+      targetType,
+      placeId,
+      restaurantName:
+        typeof body.restaurantName === 'string' ? body.restaurantName : null,
+      dishName: typeof body.dishName === 'string' ? body.dishName : null,
+      tier: typeof body.tier === 'string' ? body.tier : null,
+    });
+  } catch (err) {
+    console.warn('[telemetry] Failed to record click beacon:', err);
+  }
+
+  res.status(204).end();
 });

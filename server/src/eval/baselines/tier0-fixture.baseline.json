@@ -1,0 +1,414 @@
+{
+  "schemaVersion": 1,
+  "suite": "tier0-fixture",
+  "label": "tier0-fixture",
+  "timestamp": "2026-12-31T02:54:36.649Z",
+  "gitSha": "674394906cfe",
+  "gitBranch": "feat/continuous-eval-system",
+  "dbFingerprint": "fixture-v2",
+  "mode": "fixture",
+  "metrics": {
+    "totalCases": 23,
+    "totalConfirmedRestaurants": 42,
+    "totalSimilarRestaurants": 5,
+    "totalConfirmedTrapHits": 0,
+    "confirmedFalsePositiveRatePct": 0,
+    "zeroTrapCasesPct": 100,
+    "expectedSignalRecallPct": 100,
+    "mrrAt5": 1,
+    "ndcgAt5": 1,
+    "tierOrderViolations": 0,
+    "abstentionViolations": 0,
+    "stageBOmissionsTotal": 0,
+    "stageBOmissionRatePct": 0,
+    "coldLatencyP50Ms": 6.9,
+    "coldLatencyP95Ms": 18.82,
+    "warmLatencyP50Ms": 2.97,
+    "warmLatencyP95Ms": 10.02,
+    "warmStageBCacheHitRatePct": 100
+  },
+  "estimatedCostUsd": 0,
+  "passed": true,
+  "failures": [],
+  "warnings": [],
+  "cases": [
+    {
+      "id": "tier0-sup-cua",
+      "query": "súp cua",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 2,
+        "similarCount": 1,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 31.09,
+        "warmLatencyMs": 12.08
+      }
+    },
+    {
+      "id": "tier0-banh-canh-cua",
+      "query": "bánh canh cua",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 7.5,
+        "warmLatencyMs": 3.33
+      }
+    },
+    {
+      "id": "tier0-bun-bo-hue",
+      "query": "bún bò huế",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 8.86,
+        "warmLatencyMs": 4.66
+      }
+    },
+    {
+      "id": "tier0-banh-beo",
+      "query": "bánh bèo",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 2,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 3.44,
+        "warmLatencyMs": 2.1
+      }
+    },
+    {
+      "id": "tier0-xiao-long-bao",
+      "query": "xiao long bao",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 1,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 8.58,
+        "warmLatencyMs": 5
+      }
+    },
+    {
+      "id": "tier0-tacos-al-pastor",
+      "query": "tacos al pastor",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 6.29,
+        "warmLatencyMs": 2.74
+      }
+    },
+    {
+      "id": "tier0-mapo-tofu",
+      "query": "mapo tofu",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 1,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 6.9,
+        "warmLatencyMs": 3.2
+      }
+    },
+    {
+      "id": "tier0-khao-soi",
+      "query": "khao soi",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 1,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 8.36,
+        "warmLatencyMs": 4.16
+      }
+    },
+    {
+      "id": "tier0-luosifen",
+      "query": "luosifen",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 5.57,
+        "warmLatencyMs": 2.18
+      }
+    },
+    {
+      "id": "tier0-mi-quang",
+      "query": "mì quảng",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 6.02,
+        "warmLatencyMs": 2.53
+      }
+    },
+    {
+      "id": "tier0-hainanese-chicken-rice",
+      "query": "hainanese chicken rice",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 2,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 10.64,
+        "warmLatencyMs": 5.62
+      }
+    },
+    {
+      "id": "tier0-pho",
+      "query": "pho",
+      "category": "exact_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 4.32,
+        "warmLatencyMs": 1.94
+      }
+    },
+    {
+      "id": "tier0-sup-cua-quail-egg",
+      "query": "sup cua with quail egg",
+      "category": "modifier_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 2,
+        "similarCount": 1,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 11.76,
+        "warmLatencyMs": 10.02
+      }
+    },
+    {
+      "id": "tier0-bbh-open-late",
+      "query": "bún bò huế open late",
+      "category": "modifier_dish",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 7.83,
+        "warmLatencyMs": 7.77
+      }
+    },
+    {
+      "id": "tier0-vibe-stinky",
+      "query": "i want something stinky",
+      "category": "vibe",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 2,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 8.02,
+        "warmLatencyMs": 2.79
+      }
+    },
+    {
+      "id": "tier0-vibe-rainy-comfort-broth",
+      "query": "warm rainy day comforting broth",
+      "category": "vibe",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 9,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 18.82,
+        "warmLatencyMs": 2.97
+      }
+    },
+    {
+      "id": "tier0-vibe-crispy-street-food",
+      "query": "crispy savory street food",
+      "category": "vibe",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 8,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 12.74,
+        "warmLatencyMs": 3.16
+      }
+    },
+    {
+      "id": "tier0-vibe-sweet-icy-tropical",
+      "query": "something sweet, icy, and tropical for dessert",
+      "category": "vibe",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 6.04,
+        "warmLatencyMs": 2.44
+      }
+    },
+    {
+      "id": "tier0-punct-general-tsos",
+      "query": "general tso's chicken",
+      "category": "punctuation_edge",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 6.14,
+        "warmLatencyMs": 3.27
+      }
+    },
+    {
+      "id": "tier0-punct-tom-yum",
+      "query": "tom-yum",
+      "category": "punctuation_edge",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 3.6,
+        "warmLatencyMs": 2.36
+      }
+    },
+    {
+      "id": "tier0-punct-banh-mi",
+      "query": "banh-mi",
+      "category": "punctuation_edge",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 4.52,
+        "warmLatencyMs": 2.93
+      }
+    },
+    {
+      "id": "tier0-punct-crab-asparagus",
+      "query": "crab&asparagus",
+      "category": "punctuation_edge",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 4.39,
+        "warmLatencyMs": 2.58
+      }
+    },
+    {
+      "id": "tier0-abstention-absent-dish",
+      "query": "zanzibari urojo mix",
+      "category": "abstention",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 0,
+        "similarCount": 0,
+        "falsePositiveHits": 0,
+        "mrrAt5": 1,
+        "ndcgAt5": 1,
+        "stageBOmissions": 0,
+        "coldLatencyMs": 2.65,
+        "warmLatencyMs": 2.03
+      }
+    }
+  ],
+  "metadata": {
+    "dbPath": "/tmp/dishmap-tier0-eval-D81lH9/scc-menus-compact.db",
+    "casesByCategory": {
+      "exact_dish": 12,
+      "modifier_dish": 2,
+      "vibe": 4,
+      "punctuation_edge": 4,
+      "abstention": 1
+    }
+  }
+}

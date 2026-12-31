@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   BedrockRuntimeClient,
   ConverseCommand,
@@ -22,6 +23,172 @@ import {
 } from '../telemetry/pricing.js';
 
 export type { StageBMode, StageBVerdict };
+
+export interface BedrockModelPricing {
+  inputPerMillionUsd: number;
+  outputPerMillionUsd: number;
+}
+
+/**
+ * Reference USD pricing per 1M tokens for AWS Bedrock models used by DishMap
+ * (prod inference, embeddings, and evaluation judges).
+ */
+export const BEDROCK_MODEL_PRICING: Record<string, BedrockModelPricing> = {
+  'us.anthropic.claude-haiku-4-5-20251001-v1:0': { inputPerMillionUsd: 1.0, outputPerMillionUsd: 5.0 },
+  'us.anthropic.claude-sonnet-4-6': { inputPerMillionUsd: 3.0, outputPerMillionUsd: 15.0 },
+  'us.amazon.nova-2-lite-v1:0': { inputPerMillionUsd: 0.3, outputPerMillionUsd: 2.5 },
+  'us.amazon.nova-pro-v1:0': { inputPerMillionUsd: 0.8, outputPerMillionUsd: 3.2 },
+  'us.amazon.nova-micro-v1:0': { inputPerMillionUsd: 0.035, outputPerMillionUsd: 0.14 },
+  'deepseek.v3.2': { inputPerMillionUsd: 0.62, outputPerMillionUsd: 1.85 },
+  'cohere.embed-multilingual-v3': { inputPerMillionUsd: 0.1, outputPerMillionUsd: 0.0 },
+};
+
+const DEFAULT_MODEL_PRICING: BedrockModelPricing = {
+  inputPerMillionUsd: 1.0,
+  outputPerMillionUsd: 4.0,
+};
+
+export function estimateBedrockCostUsd(
+  modelId: string,
+  inputTokens: number,
+  outputTokens: number,
+): number {
+  const exact = BEDROCK_MODEL_PRICING[modelId];
+  let pricing = exact;
+  if (!pricing) {
+    const lower = modelId.toLowerCase();
+    if (lower.includes('cohere.embed')) pricing = BEDROCK_MODEL_PRICING['cohere.embed-multilingual-v3'];
+    else if (lower.includes('haiku')) pricing = BEDROCK_MODEL_PRICING['us.anthropic.claude-haiku-4-5-20251001-v1:0'];
+    else if (lower.includes('sonnet')) pricing = BEDROCK_MODEL_PRICING['us.anthropic.claude-sonnet-4-6'];
+    else if (lower.includes('deepseek')) pricing = BEDROCK_MODEL_PRICING['deepseek.v3.2'];
+    else if (lower.includes('nova-micro')) pricing = BEDROCK_MODEL_PRICING['us.amazon.nova-micro-v1:0'];
+    else if (lower.includes('nova-pro')) pricing = BEDROCK_MODEL_PRICING['us.amazon.nova-pro-v1:0'];
+    else if (lower.includes('nova')) pricing = BEDROCK_MODEL_PRICING['us.amazon.nova-2-lite-v1:0'];
+    else pricing = DEFAULT_MODEL_PRICING;
+  }
+  const usd =
+    (Math.max(0, inputTokens) / 1_000_000) * pricing.inputPerMillionUsd +
+    (Math.max(0, outputTokens) / 1_000_000) * pricing.outputPerMillionUsd;
+  return Math.round(usd * 1_000_000) / 1_000_000;
+}
+
+export interface BedrockUsageByModel {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+}
+
+export interface BedrockUsageSummary {
+  calls: number;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  byModel: Record<string, BedrockUsageByModel>;
+}
+
+interface BedrockUsageScopeState {
+  summary: BedrockUsageSummary;
+  maxBudgetUsd?: number;
+}
+
+export class BedrockBudgetExceededError extends Error {
+  public readonly spentUsd: number;
+  public readonly maxBudgetUsd: number;
+
+  constructor(spentUsd: number, maxBudgetUsd: number) {
+    super(
+      `Bedrock budget cap exceeded: spent $${spentUsd.toFixed(4)} >= max $${maxBudgetUsd.toFixed(4)}`,
+    );
+    this.name = 'BedrockBudgetExceededError';
+    this.spentUsd = spentUsd;
+    this.maxBudgetUsd = maxBudgetUsd;
+  }
+}
+
+const usageScopeStorage = new AsyncLocalStorage<BedrockUsageScopeState>();
+
+function createEmptyUsageSummary(): BedrockUsageSummary {
+  return {
+    calls: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    estimatedCostUsd: 0,
+    byModel: {},
+  };
+}
+
+export function assertWithinBedrockBudget(): void {
+  const scope = usageScopeStorage.getStore();
+  if (
+    scope &&
+    scope.maxBudgetUsd !== undefined &&
+    scope.maxBudgetUsd >= 0 &&
+    scope.summary.estimatedCostUsd >= scope.maxBudgetUsd
+  ) {
+    throw new BedrockBudgetExceededError(
+      scope.summary.estimatedCostUsd,
+      scope.maxBudgetUsd,
+    );
+  }
+}
+
+const assertWithinBudget = assertWithinBedrockBudget;
+
+export function recordBedrockUsage(
+  modelId: string,
+  inputTokens: number,
+  outputTokens: number,
+): number {
+  const cost = estimateBedrockCostUsd(modelId, inputTokens, outputTokens);
+  const scope = usageScopeStorage.getStore();
+  if (scope) {
+    scope.summary.calls += 1;
+    scope.summary.inputTokens += Math.max(0, inputTokens);
+    scope.summary.outputTokens += Math.max(0, outputTokens);
+    scope.summary.estimatedCostUsd =
+      Math.round((scope.summary.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
+
+    const cur = scope.summary.byModel[modelId] ?? {
+      calls: 0,
+      inputTokens: 0,
+      outputTokens: 0,
+      estimatedCostUsd: 0,
+    };
+    cur.calls += 1;
+    cur.inputTokens += Math.max(0, inputTokens);
+    cur.outputTokens += Math.max(0, outputTokens);
+    cur.estimatedCostUsd =
+      Math.round((cur.estimatedCostUsd + cost) * 1_000_000) / 1_000_000;
+    scope.summary.byModel[modelId] = cur;
+  }
+  return cost;
+}
+
+export function getActiveBedrockUsage(): BedrockUsageSummary | null {
+  const scope = usageScopeStorage.getStore();
+  if (!scope) return null;
+  const byModelCopy: Record<string, BedrockUsageByModel> = {};
+  for (const [modelId, stats] of Object.entries(scope.summary.byModel)) {
+    byModelCopy[modelId] = { ...stats };
+  }
+  return {
+    ...scope.summary,
+    byModel: byModelCopy,
+  };
+}
+
+export async function runWithBedrockUsageScope<T>(
+  fn: () => Promise<T>,
+  options: { maxBudgetUsd?: number } = {},
+): Promise<{ result: T; usage: BedrockUsageSummary }> {
+  const state: BedrockUsageScopeState = {
+    summary: createEmptyUsageSummary(),
+    maxBudgetUsd: options.maxBudgetUsd,
+  };
+  const result = await usageScopeStorage.run(state, fn);
+  return { result, usage: state.summary };
+}
 
 let bedrockClient: BedrockRuntimeClient | null = null;
 
@@ -69,16 +236,25 @@ export interface InvokeBedrockJsonOptions {
   operation?: string;
 }
 
+export interface InvokeBedrockJsonMetaResult<T> {
+  data: T;
+  modelId: string;
+  inputTokens: number;
+  outputTokens: number;
+  estimatedCostUsd: number;
+  latencyMs: number;
+}
+
 /**
- * Structured JSON invocation via AWS Bedrock Converse API with hard timeout,
- * AbortSignal propagation, and ordered model fallback.
+ * Structured JSON invocation via AWS Bedrock Converse API returning both parsed
+ * payload and measured token/cost/latency metadata.
  */
-export async function invokeBedrockJson<T>(
+export async function invokeBedrockJsonWithMeta<T>(
   systemPrompt: string,
   userPrompt: string,
   maxTokens = 900,
   options: InvokeBedrockJsonOptions = {},
-): Promise<T | null> {
+): Promise<InvokeBedrockJsonMetaResult<T> | null> {
   if (!isBedrockConfigured() || options.signal?.aborted) return null;
 
   const modelOrder = Array.from(
@@ -94,6 +270,7 @@ export async function invokeBedrockJson<T>(
 
   for (const modelId of modelOrder) {
     if (options.signal?.aborted) return null;
+    assertWithinBudget();
     const { signal, cleanup } = createTimedSignal(timeoutMs, options.signal);
     const startedAt = performance.now();
     try {
@@ -115,11 +292,14 @@ export async function invokeBedrockJson<T>(
       const response = await getClient().send(command, { abortSignal: signal });
       const inputTokens = response.usage?.inputTokens ?? 0;
       const outputTokens = response.usage?.outputTokens ?? 0;
+      const estimatedCostUsd = recordBedrockUsage(modelId, inputTokens, outputTokens);
+
       const text = (response.output?.message?.content ?? [])
         .map((block) => ('text' in block && block.text ? block.text : ''))
         .join('\n');
 
       const parsed = extractJsonFromText<T>(text);
+      const latencyMs = Math.round((performance.now() - startedAt) * 100) / 100;
       recordApiUsage({
         provider: 'bedrock',
         operation,
@@ -132,12 +312,22 @@ export async function invokeBedrockJson<T>(
           inputTokens,
           outputTokens,
         }),
-        latencyMs: performance.now() - startedAt,
+        latencyMs,
         status: parsed !== null ? 'ok' : 'error',
         errorMessage: parsed !== null ? null : 'invalid_json_output',
       });
-      if (parsed !== null) return parsed;
+      if (parsed !== null) {
+        return {
+          data: parsed,
+          modelId,
+          inputTokens,
+          outputTokens,
+          estimatedCostUsd,
+          latencyMs,
+        };
+      }
     } catch (error) {
+      if (error instanceof BedrockBudgetExceededError) throw error;
       const isExternalAbort = Boolean(options.signal?.aborted);
       recordApiUsage({
         provider: 'bedrock',
@@ -164,6 +354,25 @@ export async function invokeBedrockJson<T>(
   }
 
   return null;
+}
+
+/**
+ * Structured JSON invocation via AWS Bedrock Converse API with hard timeout,
+ * AbortSignal propagation, and ordered model fallback.
+ */
+export async function invokeBedrockJson<T>(
+  systemPrompt: string,
+  userPrompt: string,
+  maxTokens = 900,
+  options: InvokeBedrockJsonOptions = {},
+): Promise<T | null> {
+  const res = await invokeBedrockJsonWithMeta<T>(
+    systemPrompt,
+    userPrompt,
+    maxTokens,
+    options,
+  );
+  return res ? res.data : null;
 }
 
 export interface BedrockMenuOcrResult {
@@ -244,9 +453,11 @@ export async function extractDishFromMenuMedia(params: {
       },
     });
 
+    assertWithinBudget();
     const response = await getClient().send(command, { abortSignal: signal });
     const inputTokens = response.usage?.inputTokens ?? 0;
     const outputTokens = response.usage?.outputTokens ?? 0;
+    recordBedrockUsage(config.bedrockModelId, inputTokens, outputTokens);
     const text = (response.output?.message?.content ?? [])
       .map((block) => ('text' in block && block.text ? block.text : ''))
       .join('\n');
@@ -270,6 +481,7 @@ export async function extractDishFromMenuMedia(params: {
 
     return parsed;
   } catch (error) {
+    if (error instanceof BedrockBudgetExceededError) throw error;
     recordApiUsage({
       provider: 'bedrock',
       operation: 'menu_ocr',
@@ -459,9 +671,16 @@ export async function verifyBatchWithBedrockGrounding(params: {
     let response;
     for (let attempt = 0; attempt < 2; attempt++) {
       try {
+        assertWithinBudget();
         response = await getClient().send(command, { abortSignal: signal });
+        recordBedrockUsage(
+          config.bedrockModelId,
+          response.usage?.inputTokens ?? 0,
+          response.usage?.outputTokens ?? 0,
+        );
         break;
       } catch (err) {
+        if (err instanceof BedrockBudgetExceededError) throw err;
         const msg = String((err as Error)?.message ?? '');
         const isThrottle =
           msg.includes('Too many requests') ||
@@ -576,6 +795,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
 
     return { matches, respondedPlaceIds, succeeded: true };
   } catch (error) {
+    if (error instanceof BedrockBudgetExceededError) throw error;
     recordApiUsage({
       provider: 'bedrock',
       operation: 'nova_grounding',
@@ -630,6 +850,7 @@ export async function embedQueryCohereInt8(
   const estTokens = estimateCohereEmbedTokens(truncated);
 
   try {
+    assertWithinBudget();
     const body = JSON.stringify({
       texts: [truncated],
       input_type: 'search_query',
@@ -645,6 +866,7 @@ export async function embedQueryCohereInt8(
     });
 
     const response = await getClient().send(command, { abortSignal: signal });
+    recordBedrockUsage(modelId, Math.max(1, estTokens), 0);
     const rawJson = new TextDecoder().decode(response.body);
     const parsed = JSON.parse(rawJson) as {
       embeddings?: { int8?: number[][] } | number[][];
@@ -696,6 +918,7 @@ export async function embedQueryCohereInt8(
       l2Norm: Math.sqrt(sumSq),
     };
   } catch (error) {
+    if (error instanceof BedrockBudgetExceededError) throw error;
     recordApiUsage({
       provider: 'bedrock',
       operation: 'cohere_embed',

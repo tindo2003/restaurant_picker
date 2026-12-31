@@ -11,6 +11,7 @@ import { isBedrockConfigured } from './services/bedrock.js';
 import { isGeminiConfigured } from './services/gemini.js';
 import { syncLocalMenuDbFromS3 } from './services/localMenuDbSync.js';
 import { getLocalMenuIndex } from './services/localMenuIndex.js';
+import { startInProcessTelemetryExporter } from './services/telemetryExporter.js';
 import {
   getLastBackupResult,
   initTelemetry,
@@ -20,6 +21,7 @@ import {
 
 async function startServer(): Promise<void> {
   const app = express();
+  // Trust configured proxy hops (defaults to 1 for reverse proxy on EC2) so req.ip is per-client
   app.set('trust proxy', config.trustProxy);
 
   app.use(cors());
@@ -38,6 +40,11 @@ async function startServer(): Promise<void> {
 
   // Initialize dedicated SQLite telemetry store (data/telemetry.db) & daily S3 snapshot timer
   initTelemetry();
+
+  // In-process daily + startup catch-up telemetry JSONL exporter to S3 + 30-day rolling cache prune
+  if (!config.useMockData) {
+    startInProcessTelemetryExporter(cache);
+  }
 
   app.get('/api/health', (_req, res) => {
     res.json({

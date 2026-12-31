@@ -1,10 +1,13 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { config } from '../config.js';
 import { DishCacheDb } from '../db/cache.js';
+import { runWithBedrockUsageScope } from '../services/bedrock.js';
 import {
+  computeDishSignatureHash,
   computeL2NormInt8,
   LocalMenuIndex,
   type LocalMatchedRestaurant,
@@ -16,18 +19,33 @@ import {
 } from '../services/localMenuIndex.js';
 import { normalizeText } from '../utils/text.js';
 import {
+  compareAgainstBaseline,
+  formatComparisonMarkdown,
+  loadBaselineRecord,
+  saveBaselineRecord,
+  type BaselineComparisonResult,
+} from './compare.js';
+import {
   TIER0_EVAL_CASES,
   type Tier0EvalCase,
   type Tier0QueryCategory,
 } from './tier0Dataset.js';
+import {
+  appendGithubStepSummary,
+  appendHistoryJsonl,
+  computeFileFingerprint,
+  resolveGitInfo,
+  type EvalCaseRecord,
+  type EvalRunRecord,
+} from './types.js';
 
-interface TrapHit {
+export interface TrapHit {
   restaurant: string;
   dish: string;
   trap: string;
 }
 
-interface Tier0CaseEvalResult {
+export interface Tier0CaseEvalResult {
   caseId: string;
   query: string;
   category: Tier0QueryCategory;
@@ -40,6 +58,11 @@ interface Tier0CaseEvalResult {
   expectedSignalHit: boolean;
   matchedSignals: string[];
   expectedRestaurantHits: string[];
+  mrrAt5: number;
+  ndcgAt5: number;
+  tierOrderViolation: boolean;
+  abstentionViolation: boolean;
+  stageBOmissions: number;
   coldLatencyMs: number;
   warmLatencyMs: number;
   coldStageBUsed: boolean;
@@ -49,11 +72,18 @@ interface Tier0CaseEvalResult {
   coldStageBCacheHits: number;
   warmStageBCacheHits: number;
   hydeCacheHitWarm: boolean;
+  topConfirmedDishes: Array<{
+    restaurant: string;
+    dishName: string;
+    canonicalName: string;
+    description: string | null;
+    signatureHash: string;
+  }>;
   sampleConfirmed: Array<{ restaurant: string; dishes: string[]; distanceMiles: number }>;
   sampleSimilar: Array<{ restaurant: string; dishes: string[]; distanceMiles: number }>;
 }
 
-interface Tier0AggregateSummary {
+export interface Tier0AggregateSummary {
   mode: 'fixture' | 'db';
   dbPath: string;
   totalCases: number;
@@ -66,6 +96,12 @@ interface Tier0AggregateSummary {
   confirmedFalsePositiveRatePct: number;
   zeroTrapCasesPct: number;
   expectedSignalRecallPct: number;
+  mrrAt5: number;
+  ndcgAt5: number;
+  tierOrderViolations: number;
+  abstentionViolations: number;
+  stageBOmissionsTotal: number;
+  stageBOmissionRatePct: number;
   coldLatencyAvgMs: number;
   coldLatencyP50Ms: number;
   coldLatencyP95Ms: number;
@@ -288,6 +324,17 @@ const FIXTURE_RESTAURANTS: FixtureRestaurantSeed[] = [
         cents: 1550,
         flavors: ['sweet', 'crispy'],
         vec: makeVec({ 8: 45, 10: 35 }),
+      },
+      {
+        raw: "General Tso's Chicken",
+        canonical: "General Tso's Chicken",
+        native: '左宗棠鸡',
+        category: 'Entrees',
+        desc: 'Crispy sweet and spicy wok-tossed chicken with dried red chilies',
+        price: '$16.50',
+        cents: 1650,
+        flavors: ['sweet', 'spicy', 'crispy'],
+        vec: makeVec({ 8: 85, 10: 70, 12: 65 }),
       },
     ],
   },
@@ -647,6 +694,17 @@ const FIXTURE_RESTAURANTS: FixtureRestaurantSeed[] = [
         flavors: ['spicy', 'creamy', 'brothy'],
         vec: makeVec({ 6: 95, 12: 75, 14: 75, 15: 70 }),
       },
+      {
+        raw: 'Tom Yum Goong Soup',
+        canonical: 'Tom Yum',
+        native: 'ต้มยำกุ้ง',
+        category: 'Soups',
+        desc: 'Hot and sour Thai lemongrass shrimp soup with galangal and kaffir lime',
+        price: '$16.50',
+        cents: 1650,
+        flavors: ['spicy', 'sour', 'brothy'],
+        vec: makeVec({ 6: 90, 12: 80, 13: 65, 15: 90 }),
+      },
     ],
   },
   {
@@ -797,7 +855,7 @@ const FIXTURE_RESTAURANTS: FixtureRestaurantSeed[] = [
   },
 ];
 
-function createFixtureMenuIndexDb(): { dbPath: string; cleanup: () => void } {
+export function createFixtureMenuIndexDb(): { dbPath: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-tier0-eval-'));
   const dbPath = path.join(dir, 'scc-menus-compact.db');
   const db = new DatabaseSync(dbPath);
@@ -939,9 +997,13 @@ function createFixtureMenuIndexDb(): { dbPath: string; cleanup: () => void } {
   };
 }
 
-function buildFixtureQueryVector(text: string): Int8Array {
-  const norm = normalizeText(text);
-  if (norm.includes('sup cua') || norm.includes('crab soup')) {
+function normalizeFixtureLookup(text: string): string {
+  return normalizeText(text).replace(/&/g, ' ').replace(/\s+/g, ' ').trim();
+}
+
+export function buildFixtureQueryVector(text: string): Int8Array {
+  const norm = normalizeFixtureLookup(text);
+  if (norm.includes('sup cua') || norm.includes('crab soup') || norm.includes('crab asparagus')) {
     return new Int8Array(makeVec({ 0: 120, 13: 50, 15: 65 }));
   }
   if (norm.includes('banh canh')) {
@@ -953,6 +1015,9 @@ function buildFixtureQueryVector(text: string): Int8Array {
   if (norm.includes('banh beo')) {
     return new Int8Array(makeVec({ 2: 120 }));
   }
+  if (norm.includes('banh mi')) {
+    return new Int8Array(makeVec({ 2: 40, 10: 75 }));
+  }
   if (norm.includes('xiao long bao') || norm.includes('soup dumpling')) {
     return new Int8Array(makeVec({ 3: 120, 9: 30 }));
   }
@@ -962,6 +1027,9 @@ function buildFixtureQueryVector(text: string): Int8Array {
   if (norm.includes('mapo tofu')) {
     return new Int8Array(makeVec({ 5: 120, 12: 90 }));
   }
+  if (norm.includes('tom yum')) {
+    return new Int8Array(makeVec({ 6: 90, 12: 80, 13: 65, 15: 90 }));
+  }
   if (norm.includes('khao soi')) {
     return new Int8Array(makeVec({ 6: 120, 12: 75, 14: 75, 15: 65 }));
   }
@@ -970,6 +1038,9 @@ function buildFixtureQueryVector(text: string): Int8Array {
   }
   if (norm.includes('mi quang')) {
     return new Int8Array(makeVec({ 1: 105, 14: 85 }));
+  }
+  if (norm.includes('general tso')) {
+    return new Int8Array(makeVec({ 8: 85, 10: 70, 12: 65 }));
   }
   if (norm.includes('hainanese') || norm.includes('chicken rice')) {
     return new Int8Array(makeVec({ 8: 120 }));
@@ -982,6 +1053,9 @@ function buildFixtureQueryVector(text: string): Int8Array {
   }
   if (norm.includes('icy') || norm.includes('tropical') || norm.includes('dessert')) {
     return new Int8Array(makeVec({ 11: 125 }));
+  }
+  if (norm.includes('zanzibari') || norm.includes('urojo')) {
+    return new Int8Array(makeVec({ 13: 15 }));
   }
   return new Int8Array(makeVec({ 9: 60, 15: 60 }));
 }
@@ -996,17 +1070,17 @@ const FIXTURE_SIMILAR_SIGNALS_BY_CASE: Record<string, string[]> = {
   'tier0-vibe-crispy-street-food': ['banh mi'],
 };
 
-function createFixtureStageBClassifier(): (
+export function createFixtureStageBClassifier(): (
   params: StageBClassifyParams,
 ) => Promise<StageBClassifyResult> {
   return async (params) => {
-    const normQuery = normalizeText(params.rawQuery);
+    const normQuery = normalizeFixtureLookup(params.rawQuery);
     const matchedCase =
-      TIER0_EVAL_CASES.find((c) => normalizeText(c.query) === normQuery) ??
+      TIER0_EVAL_CASES.find((c) => normalizeFixtureLookup(c.query) === normQuery) ??
       TIER0_EVAL_CASES.find(
         (c) =>
           params.baseQuery &&
-          normalizeText(c.query) === normalizeText(params.baseQuery),
+          normalizeFixtureLookup(c.query) === normalizeFixtureLookup(params.baseQuery),
       );
 
     const verdicts = new Map<string, StageBVerdict>();
@@ -1015,7 +1089,12 @@ function createFixtureStageBClassifier(): (
       const fullBag = `${nameBag} ${cand.description ?? ''}`;
 
       if (!matchedCase) {
-        verdicts.set(cand.signatureHash, 'similar');
+        verdicts.set(cand.signatureHash, 'reject');
+        continue;
+      }
+
+      if (matchedCase.expectZeroConfirmed) {
+        verdicts.set(cand.signatureHash, 'reject');
         continue;
       }
 
@@ -1047,7 +1126,96 @@ function createFixtureStageBClassifier(): (
 // Evaluation Core
 // ============================================================================
 
-function evaluateCaseOutput(
+function restaurantMatchesSignals(
+  r: LocalMatchedRestaurant,
+  signals: string[],
+  includeDescription: boolean,
+): boolean {
+  if (signals.length === 0) return false;
+  for (const d of r.matchedDishes) {
+    const bag = includeDescription
+      ? `${d.name} ${d.canonicalName} ${d.nativeName ?? ''} ${d.description ?? ''}`
+      : `${d.name} ${d.canonicalName} ${d.nativeName ?? ''}`;
+    if (signals.some((sig) => matchesSignalOrTrap(bag, sig))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function computeCaseMrrAt5(
+  tc: Tier0EvalCase,
+  confirmed: LocalMatchedRestaurant[],
+): number {
+  if (tc.expectZeroConfirmed) {
+    return confirmed.length === 0 ? 1 : 0;
+  }
+  const topSignals =
+    tc.expectedTopSignals && tc.expectedTopSignals.length > 0
+      ? tc.expectedTopSignals
+      : tc.expectedDishSignals;
+  const includeDesc = tc.category === 'vibe';
+  const top5 = confirmed.slice(0, 5);
+  for (let i = 0; i < top5.length; i++) {
+    if (restaurantMatchesSignals(top5[i], topSignals, includeDesc)) {
+      return Math.round((1 / (i + 1)) * 10000) / 10000;
+    }
+  }
+  return 0;
+}
+
+export function computeCaseNdcgAt5(
+  tc: Tier0EvalCase,
+  confirmed: LocalMatchedRestaurant[],
+): number {
+  if (tc.expectZeroConfirmed) {
+    return confirmed.length === 0 ? 1 : 0;
+  }
+  const top5 = confirmed.slice(0, 5);
+  if (top5.length === 0) return 0;
+
+  const topSignals =
+    tc.expectedTopSignals && tc.expectedTopSignals.length > 0
+      ? tc.expectedTopSignals
+      : tc.expectedDishSignals;
+  const includeDesc = tc.category === 'vibe';
+
+  const grades: number[] = top5.map((r) => {
+    const matchesTop = restaurantMatchesSignals(r, topSignals, includeDesc);
+    if (matchesTop) return 2;
+    const matchesAny = restaurantMatchesSignals(r, tc.expectedDishSignals, true);
+    return matchesAny ? 1 : 0;
+  });
+
+  const dcg = grades.reduce<number>(
+    (sum, g, idx) => sum + (Math.pow(2, g) - 1) / Math.log2(idx + 2),
+    0,
+  );
+  // Ideal DCG for the returned top-k depth assumes the best achievable grades (all 2s up to top5.length)
+  const idealGrades = [...grades].sort((a, b) => b - a);
+  const maxPossibleGrade = Math.max(2, idealGrades[0] ?? 0);
+  const idealDcg = top5.reduce(
+    (sum, _, idx) => sum + (Math.pow(2, maxPossibleGrade) - 1) / Math.log2(idx + 2),
+    0,
+  );
+  if (idealDcg <= 0) return 0;
+  return Math.round((dcg / idealDcg) * 10000) / 10000;
+}
+
+export function hasTierOrderViolation(restaurants: LocalMatchedRestaurant[]): boolean {
+  let seenSimilar = false;
+  for (const r of restaurants) {
+    const tier = getMatchTier(r);
+    if (tier === 'similar_dish') {
+      seenSimilar = true;
+    } else if (tier === 'confirmed_menu' && seenSimilar) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function evaluateCaseOutput(
   tc: Tier0EvalCase,
   cold: LocalSearchResult,
   warm: LocalSearchResult,
@@ -1064,6 +1232,7 @@ function evaluateCaseOutput(
       // Skip trap if dish name explicitly matches an expected dish signal for exact queries
       const matchesExpectedName =
         tc.category !== 'vibe' &&
+        !tc.expectZeroConfirmed &&
         tc.expectedDishSignals.some((sig) => matchesSignalOrTrap(dishNameBag, sig));
       if (matchesExpectedName) continue;
 
@@ -1107,6 +1276,32 @@ function evaluateCaseOutput(
       ? Math.round((falsePositiveHits.length / confirmed.length) * 1000) / 10
       : 0;
 
+  const abstentionViolation = Boolean(tc.expectZeroConfirmed && confirmedCount > 0);
+  const expectedSignalHit = tc.expectZeroConfirmed
+    ? confirmedCount === 0
+    : matchedSignals.size > 0;
+  const mrrAt5 = computeCaseMrrAt5(tc, confirmed);
+  const ndcgAt5 = computeCaseNdcgAt5(tc, confirmed);
+  const tierOrderViolation = hasTierOrderViolation(cold.restaurants);
+  const stageBOmissions = cold.stageBOmissions ?? 0;
+
+  const topConfirmedDishes = confirmed.slice(0, 10).map((r) => {
+    const primary = r.matchedDishes[0];
+    return {
+      restaurant: r.name,
+      dishName: primary?.name ?? '',
+      canonicalName: primary?.canonicalName ?? '',
+      description: primary?.description ?? null,
+      signatureHash: primary
+        ? computeDishSignatureHash({
+            rawName: primary.name,
+            canonicalName: primary.canonicalName,
+            description: primary.description,
+          })
+        : '',
+    };
+  });
+
   return {
     caseId: tc.id,
     query: tc.query,
@@ -1117,9 +1312,14 @@ function evaluateCaseOutput(
     similarCount,
     falsePositiveHits,
     falsePositiveRatePct,
-    expectedSignalHit: matchedSignals.size > 0,
+    expectedSignalHit,
     matchedSignals: Array.from(matchedSignals),
     expectedRestaurantHits: Array.from(expectedRestaurantHits),
+    mrrAt5,
+    ndcgAt5,
+    tierOrderViolation,
+    abstentionViolation,
+    stageBOmissions,
     coldLatencyMs,
     warmLatencyMs,
     coldStageBUsed: Boolean(cold.stageBUsed),
@@ -1129,6 +1329,7 @@ function evaluateCaseOutput(
     coldStageBCacheHits: cold.stageBCacheHits ?? 0,
     warmStageBCacheHits: warm.stageBCacheHits ?? 0,
     hydeCacheHitWarm: warm.hydeCacheHit,
+    topConfirmedDishes,
     sampleConfirmed: confirmed.slice(0, 4).map((r) => ({
       restaurant: r.name,
       dishes: r.matchedDishes.map((d) => d.name),
@@ -1142,7 +1343,7 @@ function evaluateCaseOutput(
   };
 }
 
-function summarizeResults(
+export function summarizeResults(
   mode: 'fixture' | 'db',
   dbPath: string,
   results: Tier0CaseEvalResult[],
@@ -1152,9 +1353,11 @@ function summarizeResults(
     exact_dish: 0,
     modifier_dish: 0,
     vibe: 0,
+    punctuation_edge: 0,
+    abstention: 0,
   };
   for (const r of results) {
-    casesByCategory[r.category] += 1;
+    casesByCategory[r.category] = (casesByCategory[r.category] ?? 0) + 1;
   }
 
   const totalConfirmedRestaurants = results.reduce((s, r) => s + r.confirmedCount, 0);
@@ -1176,6 +1379,14 @@ function summarizeResults(
     Math.round(
       (results.filter((r) => r.expectedSignalHit).length / n) * 1000,
     ) / 10;
+
+  const mrrAt5 = Math.round(average(results.map((r) => r.mrrAt5)) * 1000) / 1000;
+  const ndcgAt5 = Math.round(average(results.map((r) => r.ndcgAt5)) * 1000) / 1000;
+  const tierOrderViolations = results.filter((r) => r.tierOrderViolation).length;
+  const abstentionViolations = results.filter((r) => r.abstentionViolation).length;
+  const stageBOmissionsTotal = results.reduce((s, r) => s + r.stageBOmissions, 0);
+  const stageBOmissionRatePct =
+    Math.round((results.filter((r) => r.stageBOmissions > 0).length / n) * 1000) / 10;
 
   const coldLatencies = results.map((r) => r.coldLatencyMs);
   const warmLatencies = results.map((r) => r.warmLatencyMs);
@@ -1199,7 +1410,7 @@ function summarizeResults(
             warmCasesWithStageB.length) *
             1000,
         ) / 10
-      : 0;
+      : 100;
 
   return {
     mode,
@@ -1214,6 +1425,12 @@ function summarizeResults(
     confirmedFalsePositiveRatePct,
     zeroTrapCasesPct,
     expectedSignalRecallPct,
+    mrrAt5,
+    ndcgAt5,
+    tierOrderViolations,
+    abstentionViolations,
+    stageBOmissionsTotal,
+    stageBOmissionRatePct,
     coldLatencyAvgMs: average(coldLatencies),
     coldLatencyP50Ms: percentile(coldLatencies, 50),
     coldLatencyP95Ms: percentile(coldLatencies, 95),
@@ -1227,11 +1444,117 @@ function summarizeResults(
   };
 }
 
+export function buildTier0EvalRunRecord(params: {
+  label: string;
+  timestamp: string;
+  summary: Tier0AggregateSummary;
+  results: Tier0CaseEvalResult[];
+  estimatedCostUsd: number;
+  extraMetrics?: Record<string, number>;
+}): EvalRunRecord {
+  const { gitSha, gitBranch } = resolveGitInfo(config.repoRoot);
+  const suite = params.summary.mode === 'fixture' ? 'tier0-fixture' : 'tier0-real-db';
+
+  const cases: EvalCaseRecord[] = params.results.map((r) => {
+    const caseFailures: string[] = [];
+    if (r.falsePositiveHits.length > 0) {
+      caseFailures.push(
+        `FP trap(s): ${r.falsePositiveHits.map((h) => `${h.restaurant} ("${h.dish}" -> ${h.trap})`).join(', ')}`,
+      );
+    }
+    if (!r.expectedSignalHit) {
+      caseFailures.push('Missed expected dish signal');
+    }
+    if (r.tierOrderViolation) {
+      caseFailures.push('Tier ordering violation (similar_dish ranked before confirmed_menu)');
+    }
+    if (r.abstentionViolation) {
+      caseFailures.push(`Abstention violation (${r.confirmedCount} confirmed_menu returned)`);
+    }
+    return {
+      id: r.caseId,
+      query: r.query,
+      category: r.category,
+      passed: caseFailures.length === 0,
+      metrics: {
+        confirmedCount: r.confirmedCount,
+        similarCount: r.similarCount,
+        falsePositiveHits: r.falsePositiveHits.length,
+        mrrAt5: r.mrrAt5,
+        ndcgAt5: r.ndcgAt5,
+        stageBOmissions: r.stageBOmissions,
+        coldLatencyMs: r.coldLatencyMs,
+        warmLatencyMs: r.warmLatencyMs,
+      },
+      failures: caseFailures.length > 0 ? caseFailures : undefined,
+    };
+  });
+
+  const hardFailures: string[] = [];
+  if (params.summary.totalConfirmedTrapHits > 0) {
+    hardFailures.push(
+      `${params.summary.totalConfirmedTrapHits} false-positive trap(s) found in confirmed_menu`,
+    );
+  }
+  if (params.summary.tierOrderViolations > 0) {
+    hardFailures.push(`${params.summary.tierOrderViolations} tier ordering violation(s)`);
+  }
+  if (params.summary.abstentionViolations > 0) {
+    hardFailures.push(`${params.summary.abstentionViolations} abstention violation(s)`);
+  }
+
+  return {
+    schemaVersion: 1,
+    suite,
+    label: params.label,
+    timestamp: params.timestamp,
+    gitSha,
+    gitBranch,
+    dbFingerprint:
+      params.summary.mode === 'db'
+        ? computeFileFingerprint(params.summary.dbPath)
+        : 'fixture-v2',
+    mode: params.summary.mode,
+    metrics: {
+      totalCases: params.summary.totalCases,
+      totalConfirmedRestaurants: params.summary.totalConfirmedRestaurants,
+      totalSimilarRestaurants: params.summary.totalSimilarRestaurants,
+      totalConfirmedTrapHits: params.summary.totalConfirmedTrapHits,
+      confirmedFalsePositiveRatePct: params.summary.confirmedFalsePositiveRatePct,
+      zeroTrapCasesPct: params.summary.zeroTrapCasesPct,
+      expectedSignalRecallPct: params.summary.expectedSignalRecallPct,
+      mrrAt5: params.summary.mrrAt5,
+      ndcgAt5: params.summary.ndcgAt5,
+      tierOrderViolations: params.summary.tierOrderViolations,
+      abstentionViolations: params.summary.abstentionViolations,
+      stageBOmissionsTotal: params.summary.stageBOmissionsTotal,
+      stageBOmissionRatePct: params.summary.stageBOmissionRatePct,
+      coldLatencyP50Ms: params.summary.coldLatencyP50Ms,
+      coldLatencyP95Ms: params.summary.coldLatencyP95Ms,
+      warmLatencyP50Ms: params.summary.warmLatencyP50Ms,
+      warmLatencyP95Ms: params.summary.warmLatencyP95Ms,
+      warmStageBCacheHitRatePct: params.summary.warmStageBCacheHitRatePct,
+      ...(params.extraMetrics ?? {}),
+    },
+    estimatedCostUsd: Math.round(params.estimatedCostUsd * 1_000_000) / 1_000_000,
+    passed: hardFailures.length === 0,
+    failures: hardFailures,
+    warnings: [],
+    cases,
+    metadata: {
+      dbPath: params.summary.dbPath,
+      casesByCategory: params.summary.casesByCategory,
+    },
+  };
+}
+
 function buildMarkdownReport(
   label: string,
   timestamp: string,
   summary: Tier0AggregateSummary,
   results: Tier0CaseEvalResult[],
+  comparison?: BaselineComparisonResult | null,
+  record?: EvalRunRecord | null,
 ): string {
   const lines: string[] = [];
   lines.push(`# DishMap Tier 0 Precision/Recall Eval — ${label}`);
@@ -1239,8 +1562,11 @@ function buildMarkdownReport(
   lines.push(`- **Mode:** \`${summary.mode}\``);
   lines.push(`- **SQLite DB:** \`${summary.dbPath}\``);
   lines.push(
-    `- **Cases:** ${summary.totalCases} (exact=${summary.casesByCategory.exact_dish}, modifier=${summary.casesByCategory.modifier_dish}, vibe=${summary.casesByCategory.vibe})`,
+    `- **Cases:** ${summary.totalCases} (exact=${summary.casesByCategory.exact_dish}, modifier=${summary.casesByCategory.modifier_dish}, vibe=${summary.casesByCategory.vibe}, punct=${summary.casesByCategory.punctuation_edge}, abstention=${summary.casesByCategory.abstention})`,
   );
+  if (record) {
+    lines.push(`- **Estimated Bedrock Cost:** \`$${record.estimatedCostUsd.toFixed(4)}\``);
+  }
   lines.push('');
 
   lines.push('## Aggregate Metrics');
@@ -1254,6 +1580,13 @@ function buildMarkdownReport(
   );
   lines.push(
     `| Expected-Signal Recall | **${summary.expectedSignalRecallPct}%** (${results.filter((r) => r.expectedSignalHit).length}/${summary.totalCases}) | >= 85% |`,
+  );
+  lines.push(`| MRR@5 / NDCG@5 | **${summary.mrrAt5}** / **${summary.ndcgAt5}** | >= baseline |`);
+  lines.push(
+    `| Tier Ordering / Abstention Violations | ${summary.tierOrderViolations} / ${summary.abstentionViolations} | 0 / 0 |`,
+  );
+  lines.push(
+    `| Stage B Omission Rate | ${summary.stageBOmissionRatePct}% (${summary.stageBOmissionsTotal} total) | 0% (fixture) / <= 5% (db) |`,
   );
   lines.push(
     `| Confirmed / Similar Total | ${summary.totalConfirmedRestaurants} confirmed (${summary.casesWithConfirmed} queries) / ${summary.totalSimilarRestaurants} similar (${summary.casesWithSimilar} queries) | — |`,
@@ -1269,22 +1602,28 @@ function buildMarkdownReport(
   );
   lines.push('');
 
+  if (comparison && record) {
+    lines.push(formatComparisonMarkdown(record, comparison));
+  }
+
   lines.push('## Per-Query Breakdown');
   lines.push(
-    '| ID | Query | Cat | Confirmed | Similar | FP Traps | Recall | Cold / Warm ms | Stage B (cold→warm / cacheHits) |',
+    '| ID | Query | Cat | Confirmed | Similar | FP Traps | Recall | MRR@5 | NDCG@5 | Omissions | Cold / Warm ms |',
   );
-  lines.push('| :--- | :--- | :--- | ---: | ---: | ---: | :---: | ---: | :--- |');
+  lines.push('| :--- | :--- | :--- | ---: | ---: | ---: | :---: | ---: | ---: | ---: | ---: |');
   for (const r of results) {
-    const coldTag = r.coldUsedBedrock ? 'LLM' : r.coldStageBUsed ? 'cache' : 'none';
-    const warmTag = r.warmUsedBedrock ? 'LLM' : r.warmStageBUsed ? 'cache' : 'none';
     lines.push(
-      `| ${r.caseId} | \`${r.query}\` | ${r.category} | ${r.confirmedCount} | ${r.similarCount} | ${r.falsePositiveHits.length} | ${r.expectedSignalHit ? 'PASS' : 'MISS'} | ${r.coldLatencyMs} / ${r.warmLatencyMs} | ${coldTag}→${warmTag} (${r.warmStageBCacheHits}) |`,
+      `| ${r.caseId} | \`${r.query}\` | ${r.category} | ${r.confirmedCount} | ${r.similarCount} | ${r.falsePositiveHits.length} | ${r.expectedSignalHit ? 'PASS' : 'MISS'} | ${r.mrrAt5} | ${r.ndcgAt5} | ${r.stageBOmissions} | ${r.coldLatencyMs} / ${r.warmLatencyMs} |`,
     );
   }
   lines.push('');
 
   const failures = results.filter(
-    (r) => r.falsePositiveHits.length > 0 || !r.expectedSignalHit,
+    (r) =>
+      r.falsePositiveHits.length > 0 ||
+      !r.expectedSignalHit ||
+      r.tierOrderViolation ||
+      r.abstentionViolation,
   );
   if (failures.length > 0) {
     lines.push('## Failures & Trap Details');
@@ -1292,6 +1631,12 @@ function buildMarkdownReport(
       lines.push(`- **${r.caseId}** (\`${r.query}\`):`);
       if (!r.expectedSignalHit) {
         lines.push(`  - Missed expected dish signals (confirmed=${r.confirmedCount}, similar=${r.similarCount})`);
+      }
+      if (r.tierOrderViolation) {
+        lines.push('  - Tier ordering violation: similar_dish ranked ahead of confirmed_menu');
+      }
+      if (r.abstentionViolation) {
+        lines.push(`  - Abstention violation: expected 0 confirmed_menu, got ${r.confirmedCount}`);
       }
       for (const hit of r.falsePositiveHits) {
         lines.push(
@@ -1323,32 +1668,81 @@ function buildMarkdownReport(
   return lines.join('\n');
 }
 
-function parseCliArgs(argv: string[]) {
+export interface Tier0CliOptions {
+  fixture: boolean;
+  skipLlm: boolean;
+  strict: boolean;
+  save: boolean;
+  jsonOnly: boolean;
+  recordJson: boolean;
+  recordOutPath: string | null;
+  dbPath: string | null;
+  onlyFilter: string | null;
+  label: string;
+  compareBaselinePath: string | null;
+  updateBaselinePath: string | null;
+  appendHistoryPath: string | null;
+  stepSummary: boolean;
+  maxBudgetUsd: number | undefined;
+  qrelsPath: string | null;
+  judgeQrels: boolean;
+}
+
+function parseCliArgs(argv: string[]): Tier0CliOptions {
   const fixture = argv.includes('--fixture');
   const skipLlm = argv.includes('--skip-llm');
   const strict = argv.includes('--strict');
   const noSave = argv.includes('--no-save') || fixture;
   const saveExplicit = argv.includes('--save');
   const jsonOnly = argv.includes('--json');
+  const recordJson = argv.includes('--record-json');
+  const stepSummary = argv.includes('--step-summary');
+  const judgeQrels = argv.includes('--judge-qrels');
 
   let dbPath: string | null = null;
   let onlyFilter: string | null = null;
   let label = fixture ? 'tier0-fixture' : 'tier0-local-db';
+  let compareBaselinePath: string | null = null;
+  let updateBaselinePath: string | null = null;
+  let appendHistoryPath: string | null = null;
+  let maxBudgetUsd: number | undefined;
+  let qrelsPath: string | null = null;
+  let recordOutPath: string | null = null;
+
+  const readOpt = (idx: number, flag: string): { value: string | null; nextIdx: number } => {
+    const arg = argv[idx];
+    if (arg === flag && argv[idx + 1]) {
+      return { value: argv[idx + 1], nextIdx: idx + 1 };
+    }
+    if (arg.startsWith(`${flag}=`)) {
+      return { value: arg.slice(flag.length + 1), nextIdx: idx };
+    }
+    return { value: null, nextIdx: idx };
+  };
 
   for (let i = 0; i < argv.length; i++) {
-    const arg = argv[i];
-    if (arg === '--db' && argv[i + 1]) {
-      dbPath = argv[++i];
-    } else if (arg.startsWith('--db=')) {
-      dbPath = arg.slice('--db='.length);
-    } else if (arg === '--only' && argv[i + 1]) {
-      onlyFilter = argv[++i];
-    } else if (arg.startsWith('--only=')) {
-      onlyFilter = arg.slice('--only='.length);
-    } else if (arg === '--label' && argv[i + 1]) {
-      label = argv[++i];
-    } else if (arg.startsWith('--label=')) {
-      label = arg.slice('--label='.length);
+    let r = readOpt(i, '--db');
+    if (r.value !== null) { dbPath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--only');
+    if (r.value !== null) { onlyFilter = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--label');
+    if (r.value !== null) { label = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--compare-baseline');
+    if (r.value !== null) { compareBaselinePath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--update-baseline');
+    if (r.value !== null) { updateBaselinePath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--append-history');
+    if (r.value !== null) { appendHistoryPath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--qrels');
+    if (r.value !== null) { qrelsPath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--record-out');
+    if (r.value !== null) { recordOutPath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--max-budget-usd');
+    if (r.value !== null) {
+      const parsed = Number(r.value);
+      if (Number.isFinite(parsed) && parsed >= 0) maxBudgetUsd = parsed;
+      i = r.nextIdx;
+      continue;
     }
   }
 
@@ -1356,17 +1750,30 @@ function parseCliArgs(argv: string[]) {
     fixture,
     skipLlm,
     strict,
-    save: saveExplicit || !noSave,
+    save: saveExplicit || (!noSave && !recordJson && !recordOutPath),
     jsonOnly,
+    recordJson,
+    recordOutPath,
     dbPath: dbPath ?? process.env.LOCAL_MENU_DB_PATH ?? config.localMenuDbPath ?? null,
     onlyFilter,
     label,
+    compareBaselinePath,
+    updateBaselinePath,
+    appendHistoryPath,
+    stepSummary,
+    maxBudgetUsd,
+    qrelsPath,
+    judgeQrels,
   };
 }
 
-async function main(): Promise<void> {
-  const opts = parseCliArgs(process.argv.slice(2));
-
+export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
+  summary: Tier0AggregateSummary;
+  results: Tier0CaseEvalResult[];
+  record: EvalRunRecord;
+  comparison: BaselineComparisonResult | null;
+  markdown: string;
+}> {
   let fixtureCleanup: (() => void) | null = null;
   let effectiveDbPath = opts.dbPath;
   let indexOptions: LocalMenuIndexOptions;
@@ -1391,13 +1798,9 @@ async function main(): Promise<void> {
     };
   } else {
     if (!effectiveDbPath || !fs.existsSync(effectiveDbPath)) {
-      console.error(
-        `[eval:tier0] Local menu SQLite DB not found at "${effectiveDbPath ?? '(unset)'}".`,
+      throw new Error(
+        `Local menu SQLite DB not found at "${effectiveDbPath ?? '(unset)'}". Pass --db <path>, set LOCAL_MENU_DB_PATH, or use --fixture.`,
       );
-      console.error(
-        'Pass --db <path/to/scc-menus-compact.db>, set LOCAL_MENU_DB_PATH, or run with --fixture for offline smoke testing.',
-      );
-      process.exit(1);
     }
     indexOptions = {
       dbPath: effectiveDbPath,
@@ -1425,76 +1828,129 @@ async function main(): Promise<void> {
       throw new Error(`No Tier 0 eval cases matched filter "${opts.onlyFilter}"`);
     }
 
-    const results: Tier0CaseEvalResult[] = [];
-    for (const tc of cases) {
-      const tCold0 = performance.now();
-      const coldRes = await index.searchLocalIndex({
-        query: tc.query,
-        lat: tc.lat,
-        lng: tc.lng,
-        radiusMiles: tc.radiusMiles,
-        cache,
-        refresh: false,
-        skipLlm: opts.skipLlm,
-      });
-      const coldLatencyMs = Math.round((performance.now() - tCold0) * 100) / 100;
+    const { result: results, usage } = await runWithBedrockUsageScope(
+      async () => {
+        const caseResults: Tier0CaseEvalResult[] = [];
+        for (const tc of cases) {
+          const tCold0 = performance.now();
+          const coldRes = await index.searchLocalIndex({
+            query: tc.query,
+            lat: tc.lat,
+            lng: tc.lng,
+            radiusMiles: tc.radiusMiles,
+            cache,
+            refresh: false,
+            skipLlm: opts.skipLlm,
+          });
+          const coldLatencyMs = Math.round((performance.now() - tCold0) * 100) / 100;
 
-      const tWarm0 = performance.now();
-      const warmRes = await index.searchLocalIndex({
-        query: tc.query,
-        lat: tc.lat,
-        lng: tc.lng,
-        radiusMiles: tc.radiusMiles,
-        cache,
-        refresh: false,
-        skipLlm: opts.skipLlm,
-      });
-      const warmLatencyMs = Math.round((performance.now() - tWarm0) * 100) / 100;
+          const tWarm0 = performance.now();
+          const warmRes = await index.searchLocalIndex({
+            query: tc.query,
+            lat: tc.lat,
+            lng: tc.lng,
+            radiusMiles: tc.radiusMiles,
+            cache,
+            refresh: false,
+            skipLlm: opts.skipLlm,
+          });
+          const warmLatencyMs = Math.round((performance.now() - tWarm0) * 100) / 100;
 
-      results.push(
-        evaluateCaseOutput(tc, coldRes, warmRes, coldLatencyMs, warmLatencyMs),
-      );
-    }
+          caseResults.push(
+            evaluateCaseOutput(tc, coldRes, warmRes, coldLatencyMs, warmLatencyMs),
+          );
+        }
+        return caseResults;
+      },
+      { maxBudgetUsd: opts.maxBudgetUsd },
+    );
 
-    const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
+    const timestamp = new Date().toISOString();
     const summary = summarizeResults(
       opts.fixture ? 'fixture' : 'db',
       effectiveDbPath ?? '(fixture)',
       results,
     );
-    const markdown = buildMarkdownReport(opts.label, timestamp, summary, results);
 
-    if (opts.jsonOnly) {
-      console.log(JSON.stringify({ label: opts.label, timestamp, summary, results }, null, 2));
-    } else {
-      console.log('\n' + '='.repeat(80));
-      console.log(markdown);
-      console.log('='.repeat(80));
-    }
-
-    if (opts.save) {
-      const outDir = path.join(config.repoRoot, 'eval-results');
-      fs.mkdirSync(outDir, { recursive: true });
-      const jsonPath = path.join(outDir, `${opts.label}-${timestamp}.json`);
-      const mdPath = path.join(outDir, `${opts.label}-${timestamp}.md`);
-      fs.writeFileSync(
-        jsonPath,
-        JSON.stringify({ label: opts.label, timestamp, summary, results }, null, 2),
-        'utf8',
-      );
-      fs.writeFileSync(mdPath, markdown, 'utf8');
-      if (!opts.jsonOnly) {
-        console.log(`[eval:tier0] Saved JSON: ${jsonPath}`);
-        console.log(`[eval:tier0] Saved Markdown: ${mdPath}`);
+    const extraMetrics: Record<string, number> = {};
+    if (opts.qrelsPath) {
+      const { scoreTier0WithQrels } = await import('./qrelsJudge.js');
+      const remainingBudgetUsd =
+        opts.maxBudgetUsd !== undefined
+          ? Math.max(
+              0,
+              Math.round((opts.maxBudgetUsd - usage.estimatedCostUsd) * 1_000_000) /
+                1_000_000,
+            )
+          : undefined;
+      const qrelsScore = await scoreTier0WithQrels({
+        qrelsPath: opts.qrelsPath,
+        cases: results.map((r) => ({
+          caseId: r.caseId,
+          query: r.query,
+          category: r.category,
+          topDishes: r.topConfirmedDishes,
+        })),
+        judgeMissing: opts.judgeQrels,
+        maxBudgetUsd: remainingBudgetUsd,
+      });
+      if (qrelsScore.judgedPairs > 0) {
+        extraMetrics.qrelsPrecisionAt5 = qrelsScore.precisionAt5;
+        extraMetrics.qrelsNdcgAt10 = qrelsScore.ndcgAt10;
       }
+      extraMetrics.qrelsJudgedPairs = qrelsScore.judgedPairs;
+      extraMetrics.qrelsNewPairs = qrelsScore.newlyJudgedPairs;
+      usage.estimatedCostUsd =
+        Math.round((usage.estimatedCostUsd + qrelsScore.judgeCostUsd) * 1_000_000) /
+        1_000_000;
     }
 
-    if (opts.strict && summary.totalConfirmedTrapHits > 0) {
-      console.error(
-        `[eval:tier0] STRICT FAILURE: ${summary.totalConfirmedTrapHits} false-positive trap(s) found in confirmed_menu.`,
-      );
-      process.exitCode = 1;
+    const record = buildTier0EvalRunRecord({
+      label: opts.label,
+      timestamp,
+      summary,
+      results,
+      estimatedCostUsd: usage.estimatedCostUsd,
+      extraMetrics,
+    });
+
+    let comparison: BaselineComparisonResult | null = null;
+    if (opts.compareBaselinePath) {
+      const baseline = loadBaselineRecord(opts.compareBaselinePath);
+      comparison = compareAgainstBaseline(record, baseline);
+      record.passed = record.passed && comparison.passed;
+      record.failures = Array.from(new Set([...record.failures, ...comparison.failures]));
+      record.warnings = Array.from(new Set([...record.warnings, ...comparison.warnings]));
+    } else {
+      comparison = compareAgainstBaseline(record, null);
+      record.passed = record.passed && comparison.passed;
+      record.failures = Array.from(new Set([...record.failures, ...comparison.failures]));
+      record.warnings = Array.from(new Set([...record.warnings, ...comparison.warnings]));
     }
+
+    if (opts.updateBaselinePath) {
+      saveBaselineRecord(opts.updateBaselinePath, record);
+    }
+    if (opts.appendHistoryPath) {
+      appendHistoryJsonl(opts.appendHistoryPath, record);
+    }
+
+    const markdown = buildMarkdownReport(
+      opts.label,
+      timestamp,
+      summary,
+      results,
+      comparison,
+      record,
+    );
+
+    if (opts.stepSummary) {
+      appendGithubStepSummary(
+        comparison ? formatComparisonMarkdown(record, comparison) : markdown,
+      );
+    }
+
+    return { summary, results, record, comparison, markdown };
   } finally {
     index.close();
     cache.close();
@@ -1502,7 +1958,64 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((err) => {
-  console.error('[eval:tier0] Fatal error:', err);
-  process.exit(1);
-});
+async function main(): Promise<void> {
+  const opts = parseCliArgs(process.argv.slice(2));
+  const { summary, results, record, markdown } = await runTier0Evaluation(opts);
+
+  if (opts.recordOutPath) {
+    fs.mkdirSync(path.dirname(opts.recordOutPath), { recursive: true });
+    fs.writeFileSync(opts.recordOutPath, JSON.stringify(record, null, 2) + '\n', 'utf8');
+  }
+
+  if (opts.recordJson) {
+    console.log(JSON.stringify(record, null, 2));
+  } else if (opts.jsonOnly) {
+    console.log(
+      JSON.stringify(
+        { label: opts.label, timestamp: record.timestamp, summary, results, record },
+        null,
+        2,
+      ),
+    );
+  } else if (!opts.recordOutPath) {
+    console.log('\n' + '='.repeat(80));
+    console.log(markdown);
+    console.log('='.repeat(80));
+  }
+
+  if (opts.save) {
+    const outDir = path.join(config.repoRoot, 'eval-results');
+    fs.mkdirSync(outDir, { recursive: true });
+    const fileTs = record.timestamp.replace(/[:.]/g, '-');
+    const jsonPath = path.join(outDir, `${opts.label}-${fileTs}.json`);
+    const mdPath = path.join(outDir, `${opts.label}-${fileTs}.md`);
+    fs.writeFileSync(
+      jsonPath,
+      JSON.stringify({ label: opts.label, timestamp: record.timestamp, summary, results, record }, null, 2),
+      'utf8',
+    );
+    fs.writeFileSync(mdPath, markdown, 'utf8');
+    if (!opts.jsonOnly && !opts.recordJson) {
+      console.log(`[eval:tier0] Saved JSON: ${jsonPath}`);
+      console.log(`[eval:tier0] Saved Markdown: ${mdPath}`);
+    }
+  }
+
+  if (opts.strict && !record.passed) {
+    console.error(
+      `[eval:tier0] STRICT FAILURE:\n${record.failures.map((f) => `  - ${f}`).join('\n')}`,
+    );
+    process.exitCode = 1;
+  }
+}
+
+const isMainModule =
+  process.argv[1] &&
+  path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+
+if (isMainModule) {
+  main().catch((err) => {
+    console.error('[eval:tier0] Fatal error:', err);
+    process.exit(1);
+  });
+}

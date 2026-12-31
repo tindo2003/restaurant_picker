@@ -13,6 +13,32 @@ interface RestaurantCardProps {
   onSelect: (placeId: string) => void;
 }
 
+function sendClickBeacon(payload: {
+  searchId: string;
+  targetType: 'menu' | 'maps';
+  placeId: string;
+  restaurantName: string;
+  dishName: string;
+  tier: string;
+}): void {
+  try {
+    const body = JSON.stringify(payload);
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon('/api/telemetry/click', blob);
+      return;
+    }
+    void fetch('/api/telemetry/click', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // telemetry is strictly best-effort
+  }
+}
+
 function normalizeDishLabel(text: string): string {
   return text
     .normalize('NFD')
@@ -116,6 +142,16 @@ export function RestaurantCard({
       },
       searchId,
     );
+    if (searchId) {
+      sendClickBeacon({
+        searchId,
+        targetType: target,
+        placeId: restaurant.placeId,
+        restaurantName: restaurant.name,
+        dishName: bandTitle,
+        tier: evidence.tier,
+      });
+    }
   };
 
   return (

@@ -245,6 +245,7 @@ export interface LocalSearchResult {
   similarRestaurantCount: number;
   stageBCacheHits: number;
   stageBUsed: boolean;
+  stageBOmissions: number;
   elapsedMs: number;
 }
 
@@ -805,6 +806,7 @@ export class LocalMenuIndex {
         similarRestaurantCount: 0,
         stageBCacheHits: 0,
         stageBUsed: false,
+        stageBOmissions: 0,
         elapsedMs: 0,
       };
     }
@@ -1231,7 +1233,7 @@ export class LocalMenuIndex {
     const verdictBySig = new Map<string, StageBVerdict>();
     let stageBCacheHits = 0;
     let stageBUsed = false;
-    let stageBOmitted = 0;
+    let stageBOmissions = 0;
     let stageBFailedClosed = false;
 
     const allSigHashes = Array.from(signatureCandidates.keys());
@@ -1334,9 +1336,9 @@ export class LocalMenuIndex {
             });
           }
           if (appliedCount < uncachedCandidates.length) {
-            stageBOmitted = uncachedCandidates.length - appliedCount;
+            stageBOmissions = uncachedCandidates.length - appliedCount;
             console.warn(
-              `[local-menu-index] Stage B omitted ${stageBOmitted}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+              `[local-menu-index] Stage B omitted ${stageBOmissions}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
             );
           }
           if (toPersist.length > 0) {
@@ -1353,7 +1355,7 @@ export class LocalMenuIndex {
             {
               candidates: allSigHashes.length,
               uncached: uncachedCandidates.length,
-              omitted: stageBOmitted,
+              omitted: stageBOmissions,
               modelId: stageBRes.modelId,
             },
             stageBWallStart,
@@ -1393,7 +1395,7 @@ export class LocalMenuIndex {
         exact: exactVerdicts,
         similar: similarVerdicts,
         reject: rejectVerdicts,
-        omitted: stageBOmitted,
+        omitted: stageBOmissions,
         failedClosed: stageBFailedClosed,
       });
     }
@@ -1571,6 +1573,7 @@ export class LocalMenuIndex {
       similarRestaurantCount,
       stageBCacheHits,
       stageBUsed,
+      stageBOmissions,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
     };
   }

@@ -89,6 +89,16 @@ const INITIAL_STATE: DishSearchState = {
 
 const MAX_SELECTED_DISHES = 3;
 
+function createEphemeralId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+// Ephemeral in-memory per-tab session ID for 15s reformulation detection (never stored in cookies/localStorage)
+const EPHEMERAL_TAB_SESSION_ID = createEphemeralId();
+
 function isWithinLocalIndexBounds(
   lat: number,
   lng: number,
@@ -142,7 +152,11 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       const refresh = Boolean(options.refresh);
       const offset = options.offset ?? 0;
       const append = Boolean(options.append);
-      const searchId = options.searchId ?? createClientSearchId();
+      const searchId =
+        options.searchId ??
+        (append
+          ? activeSearchIdRef.current ?? createClientSearchId()
+          : createClientSearchId());
       activeSearchIdRef.current = searchId;
       pendingVibeSearchIdRef.current = null;
 
@@ -186,6 +200,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       url.searchParams.set('radius', String(params.radiusMiles));
       url.searchParams.set('searchId', searchId);
       url.searchParams.set('sessionId', getTelemetrySessionId());
+      url.searchParams.set('sid', searchId);
+      url.searchParams.set('tsid', EPHEMERAL_TAB_SESSION_ID);
       if (params.presetId) url.searchParams.set('presetId', params.presetId);
       if (params.dishes && params.dishes.length > 0) {
         url.searchParams.set('dishes', params.dishes.join('|'));
