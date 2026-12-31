@@ -11,7 +11,10 @@
       "Condition": {
         "StringEquals": {
           "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
-          "token.actions.githubusercontent.com:sub": "repo:tuenghile/restaurant_picker:ref:refs/heads/main"
+          "token.actions.githubusercontent.com:sub": [
+            "repo:tuenghile@115675350/restaurant_picker@1514488501:ref:refs/heads/main",
+            "repo:tuenghile/restaurant_picker:ref:refs/heads/main"
+          ]
         }
       }
     }
