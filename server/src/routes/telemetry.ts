@@ -183,7 +183,13 @@ export function createTelemetryRouter(
 
       const sink = getTelemetrySink();
       const nowMs = Date.now();
-      let accepted = 0;
+      const validated: Array<{
+        createdAt: number;
+        sessionId: string;
+        searchId: string | null;
+        eventType: TelemetryClientEventType;
+        payload: Record<string, unknown>;
+      }> = [];
 
       for (const rawEv of body.events) {
         if (!rawEv || typeof rawEv !== 'object') {
@@ -229,17 +235,21 @@ export function createTelemetryRouter(
         const clampedTs =
           Math.abs(rawTs - nowMs) <= 24 * 60 * 60 * 1000 ? rawTs : nowMs;
 
-        sink.recordClientEvent({
+        validated.push({
           createdAt: clampedTs,
           sessionId,
           searchId,
           eventType: ev.eventType as TelemetryClientEventType,
           payload,
         });
-        accepted += 1;
       }
 
-      res.status(202).json({ ok: true, accepted });
+      // Only enqueue after every event in the batch has passed validation (atomic batch semantics)
+      for (const record of validated) {
+        sink.recordClientEvent(record);
+      }
+
+      res.status(202).json({ ok: true, accepted: validated.length });
     },
   );
 
@@ -288,6 +298,8 @@ export function createTelemetryRouter(
   router.get('/admin/telemetry/ui', requireAdminConfigured, (_req, res) => {
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
     res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Referrer-Policy', 'no-referrer');
+    res.setHeader('X-Frame-Options', 'DENY');
     res.send(renderTelemetryAdminHtml());
   });
 
@@ -305,7 +317,8 @@ export function createTelemetryRouter(
     requireSqliteSink,
     (req, res) => {
       const days = Number.parseInt(String(req.query.days ?? '7'), 10) || 7;
-      res.json(getSqliteTelemetrySink()!.getOverview(days));
+      const includeMock = String(req.query.includeMock ?? 'false') === 'true';
+      res.json(getSqliteTelemetrySink()!.getOverview(days, includeMock));
     },
   );
 
@@ -349,11 +362,13 @@ export function createTelemetryRouter(
       const offset = Number.parseInt(String(req.query.offset ?? '0'), 10) || 0;
       const problem = String(req.query.problem ?? 'all') as SearchFilterOptions['problem'];
       const query = String(req.query.q ?? '');
+      const includeMock = String(req.query.includeMock ?? 'true') !== 'false';
       res.json(
         getSqliteTelemetrySink()!.getSearches({
           days,
           limit,
           offset,
+          includeMock,
           problem,
           query,
         }),

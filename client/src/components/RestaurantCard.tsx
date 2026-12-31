@@ -169,20 +169,18 @@ export function RestaurantCard({
               aria-expanded={showExtraDishes}
               onClick={(e) => {
                 e.stopPropagation();
-                setShowExtraDishes((open) => {
-                  const next = !open;
-                  trackClientEvent(
-                    'extra_dishes_expand',
-                    {
-                      expanded: next,
-                      extraCount: extraDishes.length,
-                      placeId: restaurant.placeId,
-                      rank: rank ?? null,
-                    },
-                    searchId,
-                  );
-                  return next;
-                });
+                const next = !showExtraDishes;
+                setShowExtraDishes(next);
+                trackClientEvent(
+                  'extra_dishes_expand',
+                  {
+                    expanded: next,
+                    extraCount: extraDishes.length,
+                    placeId: restaurant.placeId,
+                    rank: rank ?? null,
+                  },
+                  searchId,
+                );
               }}
             >
               <span>

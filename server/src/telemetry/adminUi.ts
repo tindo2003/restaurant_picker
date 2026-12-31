@@ -135,12 +135,16 @@ export function renderTelemetryAdminHtml(): string {
     <span class="pill">1st-Party SQLite + S3</span>
   </div>
   <div id="top-controls" class="controls hidden">
+    <label style="display:flex;align-items:center;gap:4px;font-size:12px;color:var(--muted)">
+      <input id="include-mock" type="checkbox" /> Include mock
+    </label>
     <select id="days-select" aria-label="Time window">
       <option value="1">Last 24h</option>
       <option value="7" selected>Last 7d</option>
       <option value="14">Last 14d</option>
       <option value="30">Last 30d</option>
       <option value="90">Last 90d</option>
+      <option value="365">Last 365d</option>
     </select>
     <button id="btn-refresh" type="button">Refresh</button>
     <button id="btn-export-eval" type="button" class="primary">Export Eval JSON</button>
@@ -149,6 +153,7 @@ export function renderTelemetryAdminHtml(): string {
 </header>
 
 <main>
+  <div id="action-banner" class="card hidden" style="margin-bottom:12px;border-color:rgba(239,68,68,0.5);color:#fca5a5"></div>
   <section id="auth-view" class="auth-box">
     <h2>Admin Telemetry Access</h2>
     <p>Enter your <code>TELEMETRY_ADMIN_TOKEN</code> bearer secret. Stored only in browser <code>sessionStorage</code>.</p>
@@ -304,6 +309,13 @@ export function renderTelemetryAdminHtml(): string {
   function ms(n) { return n === null || n === undefined ? '-' : Math.round(Number(n)) + ' ms'; }
   function fmtTime(ts) { return new Date(ts).toLocaleString([], { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit' }); }
 
+  function showError(msg) {
+    const b = $('action-banner');
+    if (!msg) { b.classList.add('hidden'); b.textContent = ''; return; }
+    b.textContent = msg;
+    b.classList.remove('hidden');
+  }
+
   async function api(path, opts = {}) {
     const res = await fetch(path, {
       ...opts,
@@ -312,12 +324,14 @@ export function renderTelemetryAdminHtml(): string {
         ...(opts.headers || {}),
       },
     });
+    const body = await res.json().catch(() => ({}));
     if (res.status === 401 || res.status === 503) {
-      const body = await res.json().catch(() => ({}));
       throw new Error(body.error || ('Auth error (' + res.status + ')'));
     }
-    if (!res.ok) throw new Error('HTTP ' + res.status);
-    return res.json();
+    if (!res.ok) {
+      throw new Error(body.error || ('HTTP ' + res.status));
+    }
+    return body;
   }
 
   function renderDailyChart(series) {
@@ -359,8 +373,9 @@ export function renderTelemetryAdminHtml(): string {
 
   function renderOverview(ov) {
     const q = ov.quality, l = ov.latency, c = ov.cost;
+    const mockNote = ov.mockSearchesExcluded > 0 ? ' (' + ov.mockSearchesExcluded + ' mock hidden)' : '';
     const cards = [
-      ['Searches', ov.totalSearches, 'Local ' + ov.sourceBreakdown.local_index + ' · Live ' + ov.sourceBreakdown.live_pipeline + ' · Backfill ' + ov.sourceBreakdown.hybrid_backfill],
+      ['Searches', ov.totalSearches, 'Local ' + ov.sourceBreakdown.local_index + ' · Live ' + ov.sourceBreakdown.live_pipeline + ' · Backfill ' + ov.sourceBreakdown.hybrid_backfill + mockNote],
       ['Zero-Result Rate', pct(q.zeroResultRate), q.zeroResultCount + ' zero-hit · ' + pct(q.refreshLiveRate) + ' live-refresh'],
       ['Outbound CTR', pct(q.outboundCtr), 'Click@1 ' + pct(q.clickAt1Rate) + ' · Click@3 ' + pct(q.clickAt3Rate) + ' · MRR ' + Number(q.mrr).toFixed(2)],
       ['Latency (p50 / p95)', ms(l.totalP50Ms) + ' / ' + ms(l.totalP95Ms), 'TTFR p50 ' + ms(l.ttfrP50Ms) + ' · p95 ' + ms(l.ttfrP95Ms)],
@@ -385,54 +400,63 @@ export function renderTelemetryAdminHtml(): string {
   }
 
   async function loadSearches() {
-    const days = $('days-select').value;
-    const problem = $('problem-filter').value;
-    const q = $('query-filter').value.trim();
-    const data = await api('/api/admin/telemetry/searches?days=' + days + '&problem=' + encodeURIComponent(problem) + '&q=' + encodeURIComponent(q) + '&limit=50');
-    $('search-count').textContent = data.items.length + ' of ' + data.total + ' searches';
-    $('searches-tbody').innerHTML = data.items.length === 0
-      ? '<tr><td colspan="9" class="muted">No matching searches.</td></tr>'
-      : data.items.map((r) => {
-          const status = r.error_code ? '<span class="badge b-err">' + esc(r.error_code) + '</span>'
-            : r.aborted ? '<span class="badge b-warn">aborted</span>'
-            : '<span class="badge b-ok">ok</span>';
-          const sb = r.stage_b_failed_closed ? '<span class="badge b-err">fail-closed</span>'
-            : r.stage_b_omitted > 0 ? '<span class="badge b-warn">omit:' + r.stage_b_omitted + '</span>'
-            : r.stage_b_candidates > 0 ? '<span class="mono">' + r.stage_b_candidates + '</span>' : '-';
-          return '<tr class="clickable" data-sid="' + esc(r.search_id) + '">' +
-            '<td class="mono">' + esc(fmtTime(r.created_at)) + '</td>' +
-            '<td><strong>' + esc(r.query_raw) + '</strong><div class="muted mono" style="font-size:11px">' + esc(r.preset_id || ((r.lat_round ?? '') + ',' + (r.lng_round ?? ''))) + ' · ' + r.requested_radius_mi + '→' + r.effective_radius_mi + 'mi</div></td>' +
-            '<td><span class="badge b-info">' + esc(r.search_source) + '</span></td>' +
-            '<td class="mono">' + r.confirmed_count + ' / ' + r.mentioned_count + ' / ' + r.similar_count + '</td>' +
-            '<td>' + sb + '</td>' +
-            '<td class="mono">' + ms(r.ttfr_ms) + ' / ' + ms(r.total_ms) + '</td>' +
-            '<td class="mono">' + usd(r.est_cost_usd) + '</td>' +
-            '<td class="mono">' + (r.outbound_clicks || 0) + ' / ' + (r.refresh_clicks || 0) + '</td>' +
-            '<td>' + status + '</td>' +
-          '</tr>';
-        }).join('');
+    try {
+      const days = $('days-select').value;
+      const includeMock = $('include-mock').checked ? 'true' : 'false';
+      const problem = $('problem-filter').value;
+      const q = $('query-filter').value.trim();
+      const data = await api('/api/admin/telemetry/searches?days=' + days + '&includeMock=' + includeMock + '&problem=' + encodeURIComponent(problem) + '&q=' + encodeURIComponent(q) + '&limit=50');
+      $('search-count').textContent = data.items.length + ' of ' + data.total + ' searches';
+      $('searches-tbody').innerHTML = data.items.length === 0
+        ? '<tr><td colspan="9" class="muted">No matching searches.</td></tr>'
+        : data.items.map((r) => {
+            const status = r.error_code ? '<span class="badge b-err">' + esc(r.error_code) + '</span>'
+              : r.aborted ? '<span class="badge b-warn">aborted</span>'
+              : '<span class="badge b-ok">ok</span>';
+            const sb = r.stage_b_failed_closed ? '<span class="badge b-err">fail-closed</span>'
+              : r.stage_b_omitted > 0 ? '<span class="badge b-warn">omit:' + r.stage_b_omitted + '</span>'
+              : r.stage_b_candidates > 0 ? '<span class="mono">' + r.stage_b_candidates + '</span>' : '-';
+            return '<tr class="clickable" data-sid="' + esc(r.search_id) + '">' +
+              '<td class="mono">' + esc(fmtTime(r.created_at)) + '</td>' +
+              '<td><strong>' + esc(r.query_raw) + '</strong><div class="muted mono" style="font-size:11px">' + esc(r.preset_id || ((r.lat_round ?? '') + ',' + (r.lng_round ?? ''))) + ' · ' + r.requested_radius_mi + '→' + r.effective_radius_mi + 'mi</div></td>' +
+              '<td><span class="badge b-info">' + esc(r.search_source) + '</span></td>' +
+              '<td class="mono">' + r.confirmed_count + ' / ' + r.mentioned_count + ' / ' + r.similar_count + '</td>' +
+              '<td>' + sb + '</td>' +
+              '<td class="mono">' + ms(r.ttfr_ms) + ' / ' + ms(r.total_ms) + '</td>' +
+              '<td class="mono">' + usd(r.est_cost_usd) + '</td>' +
+              '<td class="mono">' + (r.outbound_clicks || 0) + ' / ' + (r.refresh_clicks || 0) + '</td>' +
+              '<td>' + status + '</td>' +
+            '</tr>';
+          }).join('');
+    } catch (err) {
+      showError('Failed to load searches: ' + (err.message || err));
+    }
   }
 
   async function inspectSearch(searchId) {
-    const d = await api('/api/admin/telemetry/searches/' + encodeURIComponent(searchId));
-    const el = $('search-detail');
-    el.classList.remove('hidden');
-    const spansHtml = (d.spans || []).map((s) =>
-      '<tr><td class="mono">' + esc(s.stage) + '</td><td class="mono">' + ms(s.duration_ms) + '</td><td><span class="badge ' + (s.status === 'ok' || s.status === 'cache_hit' ? 'b-ok' : 'b-err') + '">' + esc(s.status) + '</span></td><td class="mono muted">' + esc(s.meta_json || '') + '</td></tr>'
-    ).join('') || '<tr><td colspan="4" class="muted">No spans recorded.</td></tr>';
-    const apiHtml = (d.apiUsage || []).map((a) =>
-      '<tr><td class="mono">' + esc(a.provider + '.' + a.operation) + '</td><td class="mono">' + esc(a.model_or_sku) + '</td><td class="mono">' + a.input_tokens + '/' + a.output_tokens + '</td><td class="mono">' + usd(a.est_cost_usd) + '</td><td class="mono">' + ms(a.latency_ms) + '</td><td>' + esc(a.status) + '</td></tr>'
-    ).join('') || '<tr><td colspan="6" class="muted">No external API calls.</td></tr>';
-    const cliHtml = (d.clientEvents || []).map((c) =>
-      '<tr><td class="mono">' + esc(fmtTime(c.created_at)) + '</td><td class="mono">' + esc(c.event_type) + '</td><td class="mono muted">' + esc(c.payload_json) + '</td></tr>'
-    ).join('') || '<tr><td colspan="3" class="muted">No correlated client events yet.</td></tr>';
+    try {
+      const d = await api('/api/admin/telemetry/searches/' + encodeURIComponent(searchId));
+      const el = $('search-detail');
+      el.classList.remove('hidden');
+      const spansHtml = (d.spans || []).map((s) =>
+        '<tr><td class="mono">' + esc(s.stage) + '</td><td class="mono">' + ms(s.duration_ms) + '</td><td><span class="badge ' + (s.status === 'ok' || s.status === 'cache_hit' ? 'b-ok' : 'b-err') + '">' + esc(s.status) + '</span></td><td class="mono muted">' + esc(s.meta_json || '') + '</td></tr>'
+      ).join('') || '<tr><td colspan="4" class="muted">No spans recorded.</td></tr>';
+      const apiHtml = (d.apiUsage || []).map((a) =>
+        '<tr><td class="mono">' + esc(a.provider + '.' + a.operation) + '</td><td class="mono">' + esc(a.model_or_sku) + '</td><td class="mono">' + a.input_tokens + '/' + a.output_tokens + '</td><td class="mono">' + usd(a.est_cost_usd) + '</td><td class="mono">' + ms(a.latency_ms) + '</td><td>' + esc(a.status) + '</td></tr>'
+      ).join('') || '<tr><td colspan="6" class="muted">No external API calls.</td></tr>';
+      const cliHtml = (d.clientEvents || []).map((c) =>
+        '<tr><td class="mono">' + esc(fmtTime(c.created_at)) + '</td><td class="mono">' + esc(c.event_type) + '</td><td class="mono muted">' + esc(c.payload_json) + '</td></tr>'
+      ).join('') || '<tr><td colspan="3" class="muted">No correlated client events yet.</td></tr>';
 
-    el.innerHTML =
-      '<div class="section-title"><span>Trace Detail: <span class="mono">' + esc(searchId) + '</span> — "' + esc(d.run.query_raw) + '"</span><button type="button" id="close-detail">Close</button></div>' +
-      '<div class="grid-2"><div><h4>Pipeline Spans</h4><table><thead><tr><th>Stage</th><th>Duration</th><th>Status</th><th>Meta</th></tr></thead><tbody>' + spansHtml + '</tbody></table></div>' +
-      '<div><h4>External API Calls</h4><table><thead><tr><th>Op</th><th>Model/SKU</th><th>Tokens</th><th>USD</th><th>ms</th><th>Status</th></tr></thead><tbody>' + apiHtml + '</tbody></table></div></div>' +
-      '<h4>Correlated Client Events</h4><table><thead><tr><th>Time</th><th>Event</th><th>Payload</th></tr></thead><tbody>' + cliHtml + '</tbody></table>';
-    $('close-detail').onclick = () => el.classList.add('hidden');
+      el.innerHTML =
+        '<div class="section-title"><span>Trace Detail: <span class="mono">' + esc(searchId) + '</span> — "' + esc(d.run.query_raw) + '"</span><button type="button" id="close-detail">Close</button></div>' +
+        '<div class="grid-2"><div><h4>Pipeline Spans</h4><table><thead><tr><th>Stage</th><th>Duration</th><th>Status</th><th>Meta</th></tr></thead><tbody>' + spansHtml + '</tbody></table></div>' +
+        '<div><h4>External API Calls</h4><table><thead><tr><th>Op</th><th>Model/SKU</th><th>Tokens</th><th>USD</th><th>ms</th><th>Status</th></tr></thead><tbody>' + apiHtml + '</tbody></table></div></div>' +
+        '<h4>Correlated Client Events</h4><table><thead><tr><th>Time</th><th>Event</th><th>Payload</th></tr></thead><tbody>' + cliHtml + '</tbody></table>';
+      $('close-detail').onclick = () => el.classList.add('hidden');
+    } catch (err) {
+      showError('Failed to inspect trace: ' + (err.message || err));
+    }
   }
 
   function renderCosts(c) {
@@ -469,20 +493,23 @@ export function renderTelemetryAdminHtml(): string {
   function renderHealth(h) {
     const tc = h.tableCounts || {};
     $('health-summary').innerHTML =
-      '<div class="mono" style="font-size:12px">DB: ' + esc(h.dbPath) + '<br/>Storage: <strong>' + h.storageMb + ' MB</strong> / ' + h.maxDbMb + ' MB cap<br/>Buffered: ' + h.bufferedEvents + ' · Dropped: ' + h.droppedEventsTotal + '<br/>Rows: runs=' + tc.search_runs + ' spans=' + tc.pipeline_spans + ' api=' + tc.api_usage_events + ' client=' + tc.client_events + ' rollups=' + tc.daily_rollups + '</div>';
+      '<div class="mono" style="font-size:12px">DB: ' + esc(h.dbPath) + '<br/>Storage: <strong>' + h.storageMb + ' MB</strong> (active ' + (h.activeDbMb ?? h.storageMb) + ' MB) / ' + h.maxDbMb + ' MB cap<br/>Buffered: ' + h.bufferedEvents + ' · Dropped: ' + h.droppedEventsTotal + '<br/>Rows: runs=' + tc.search_runs + ' spans=' + tc.pipeline_spans + ' api=' + tc.api_usage_events + ' client=' + tc.client_events + ' rollups=' + tc.daily_rollups + '</div>';
     const b = h.backup;
+    const persistedTs = h.lastBackupAt ? ' (last persisted upload: ' + esc(fmtTime(h.lastBackupAt)) + ')' : '';
     $('backup-status').innerHTML = b
-      ? '<div class="mono" style="font-size:12px">S3 Target: ' + esc(h.s3BackupUri || 'disabled') + '<br/>Last Backup: <span class="badge ' + (b.status === 'uploaded' ? 'b-ok' : b.status === 'disabled' ? 'b-warn' : 'b-err') + '">' + esc(b.status) + '</span> ' + (b.key ? esc(b.key) + ' (' + (b.bytesUploaded / 1024).toFixed(1) + ' KB)' : esc(b.error || '')) + '</div>'
-      : '<div class="mono muted" style="font-size:12px">S3 Target: ' + esc(h.s3BackupUri || 'disabled (set TELEMETRY_S3_BACKUP_URI)') + ' · No backup run yet in this process.</div>';
+      ? '<div class="mono" style="font-size:12px">S3 Target: ' + esc(h.s3BackupUri || 'disabled') + '<br/>Last Backup: <span class="badge ' + (b.status === 'uploaded' ? 'b-ok' : b.status === 'disabled' ? 'b-warn' : 'b-err') + '">' + esc(b.status) + '</span> ' + (b.key ? esc(b.key) + ' (' + (b.bytesUploaded / 1024).toFixed(1) + ' KB)' : esc(b.error || '')) + persistedTs + '</div>'
+      : '<div class="mono muted" style="font-size:12px">S3 Target: ' + esc(h.s3BackupUri || 'disabled (set TELEMETRY_S3_BACKUP_URI)') + persistedTs + '</div>';
     $('snapshots-tbody').innerHTML = (h.snapshots || []).slice(0, 20).map((s) =>
       '<tr><td class="mono">' + esc(fmtTime(s.created_at)) + '</td><td class="mono">' + s.rss_mb + '</td><td class="mono">' + s.heap_used_mb + '</td><td class="mono">' + s.cache_db_mb + ' / ' + s.menu_db_mb + ' / ' + s.telemetry_storage_mb + '</td><td class="mono">' + s.active_sse_streams + '</td><td class="mono">' + s.dropped_events_total + '</td></tr>'
     ).join('') || '<tr><td colspan="6" class="muted">No snapshots yet.</td></tr>';
   }
 
   async function refreshAll() {
+    showError('');
     const days = $('days-select').value;
+    const includeMock = $('include-mock').checked ? 'true' : 'false';
     const [ov, costs, lat, funnel, health] = await Promise.all([
-      api('/api/admin/telemetry/overview?days=' + days),
+      api('/api/admin/telemetry/overview?days=' + days + '&includeMock=' + includeMock),
       api('/api/admin/telemetry/costs?days=' + days),
       api('/api/admin/telemetry/latency?days=' + days),
       api('/api/admin/telemetry/funnel?days=' + days),
@@ -519,43 +546,75 @@ export function renderTelemetryAdminHtml(): string {
   $('btn-logout').addEventListener('click', () => {
     clearToken();
     $('token-input').value = '';
+    showError('');
     $('auth-view').classList.remove('hidden');
     $('dash-view').classList.add('hidden');
     $('top-controls').classList.add('hidden');
   });
-  $('btn-refresh').addEventListener('click', () => { void refreshAll(); });
-  $('days-select').addEventListener('change', () => { void refreshAll(); });
+  $('btn-refresh').addEventListener('click', async () => {
+    try { await refreshAll(); } catch (err) { showError('Refresh failed: ' + (err.message || err)); }
+  });
+  $('days-select').addEventListener('change', async () => {
+    try { await refreshAll(); } catch (err) { showError('Refresh failed: ' + (err.message || err)); }
+  });
+  $('include-mock').addEventListener('change', async () => {
+    try { await refreshAll(); } catch (err) { showError('Refresh failed: ' + (err.message || err)); }
+  });
   $('btn-apply-filter').addEventListener('click', () => { void loadSearches(); });
   $('problem-filter').addEventListener('change', () => { void loadSearches(); });
+  $('query-filter').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); void loadSearches(); }
+  });
   $('searches-tbody').addEventListener('click', (e) => {
     const tr = e.target.closest('tr[data-sid]');
     if (tr) void inspectSearch(tr.getAttribute('data-sid'));
   });
   $('btn-export-eval').addEventListener('click', async () => {
-    const days = $('days-select').value;
-    const data = await api('/api/admin/telemetry/export/evals?days=' + days + '&limit=100');
-    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = 'dishmap-eval-candidates.json';
-    a.click();
-    URL.revokeObjectURL(a.href);
+    try {
+      showError('');
+      const days = $('days-select').value;
+      const data = await api('/api/admin/telemetry/export/evals?days=' + days + '&limit=100');
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'dishmap-eval-candidates.json';
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } catch (err) {
+      showError('Export failed: ' + (err.message || err));
+    }
   });
   $('btn-backup-now').addEventListener('click', async () => {
     const btn = $('btn-backup-now');
     btn.disabled = true;
     btn.textContent = 'Backing up...';
+    showError('');
     try {
-      await api('/api/admin/telemetry/backup', { method: 'POST' });
+      const res = await fetch('/api/admin/telemetry/backup', {
+        method: 'POST',
+        headers: { 'Authorization': 'Bearer ' + getToken() },
+      });
+      const body = await res.json().catch(() => ({}));
+      if (!res.ok || body.status === 'failed') {
+        showError('S3 backup failed: ' + (body.error || ('HTTP ' + res.status)));
+      }
       await refreshAll();
+    } catch (err) {
+      showError('S3 backup failed: ' + (err.message || err));
     } finally {
       btn.disabled = false;
       btn.textContent = 'Run S3 Backup Now';
     }
   });
   $('btn-prune-now').addEventListener('click', async () => {
-    await api('/api/admin/telemetry/prune', { method: 'POST' });
-    await refreshAll();
+    try {
+      showError('');
+      await api('/api/admin/telemetry/prune', { method: 'POST' });
+      await refreshAll();
+    } catch (err) {
+      showError('Prune failed: ' + (err.message || err));
+    }
   });
 
   document.querySelectorAll('.tab').forEach((btn) => {

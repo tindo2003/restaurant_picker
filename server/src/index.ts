@@ -15,10 +15,12 @@ import {
   getLastBackupResult,
   initTelemetry,
   shutdownTelemetry,
+  waitForInFlightBackup,
 } from './telemetry/sink.js';
 
 async function startServer(): Promise<void> {
   const app = express();
+  app.set('trust proxy', config.trustProxy);
 
   app.use(cors());
   app.use(express.json({ limit: '64kb' }));
@@ -89,13 +91,34 @@ async function startServer(): Promise<void> {
     );
   });
 
-  const gracefulShutdown = (signal: string) => {
-    console.log(`[dish-finder] Received ${signal} — flushing telemetry and closing server…`);
+  let shuttingDown = false;
+  let telemetryClosed = false;
+  const closeTelemetryOnce = () => {
+    if (telemetryClosed) return;
+    telemetryClosed = true;
     shutdownTelemetry();
-    server.close(() => {
+  };
+
+  const gracefulShutdown = (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(
+      `[dish-finder] Received ${signal} — draining active requests before closing telemetry…`,
+    );
+
+    const forceTimer = setTimeout(() => {
+      closeTelemetryOnce();
       process.exit(0);
+    }, 5000);
+    forceTimer.unref();
+
+    server.close(() => {
+      void waitForInFlightBackup(2500).finally(() => {
+        clearTimeout(forceTimer);
+        closeTelemetryOnce();
+        process.exit(0);
+      });
     });
-    setTimeout(() => process.exit(0), 5000).unref();
   };
 
   process.once('SIGINT', () => gracefulShutdown('SIGINT'));

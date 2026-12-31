@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
+import { Worker } from 'node:worker_threads';
 import { config } from '../config.js';
 import { emitStructuredLog } from './logger.js';
 import type {
@@ -36,6 +37,7 @@ export interface SearchFilterOptions {
   days?: number;
   limit?: number;
   offset?: number;
+  includeMock?: boolean;
   problem?:
     | 'all'
     | 'zero_results'
@@ -81,9 +83,22 @@ function dayKeyUtc(tsMs: number): string {
 }
 
 /**
+ * Aligns a retention cutoff strictly to the UTC midnight (`00:00:00.000Z`) boundary
+ * so pruning never slices a UTC day in half and corrupts `daily_rollups`.
+ */
+function utcDayBoundaryCutoffMs(nowMs: number, retentionDays: number): number {
+  const todayUtcMidnight = Date.parse(`${dayKeyUtc(nowMs)}T00:00:00.000Z`);
+  return todayUtcMidnight - retentionDays * DAY_MS;
+}
+
+/**
  * Dedicated WAL-mode SQLite telemetry store (`data/telemetry.db`, isolated from `data/cache.db`).
- * Implements fail-open batched ring-buffer ingestion, 6-hour rolling retention + daily rollups,
- * `VACUUM INTO` consistent snapshots for S3 backup, and analytical queries for the Admin UI.
+ * Implements:
+ * - Fail-open batched ring-buffer ingestion with cached prepared statements
+ * - `PRAGMA auto_vacuum = INCREMENTAL` + active-page disk cap enforcement
+ * - Transactional UTC-day-aligned retention pruning that preserves `daily_rollups`
+ * - Non-blocking worker-thread `VACUUM INTO` snapshots for file-backed S3 backups
+ * - SQL-aggregated analytics queries merging live `search_runs` with historical `daily_rollups`
  */
 export class SqliteTelemetrySink implements TelemetrySink {
   readonly dbPath: string;
@@ -95,6 +110,13 @@ export class SqliteTelemetrySink implements TelemetrySink {
   private readonly eventRetentionDays: number;
   private readonly rollupRetentionDays: number;
   private readonly now: () => number;
+
+  private insertSearchStmt!: StatementSync;
+  private insertSpanStmt!: StatementSync;
+  private insertApiStmt!: StatementSync;
+  private insertClientStmt!: StatementSync;
+  private insertSnapshotStmt!: StatementSync;
+  private hasSearchStmt!: StatementSync;
 
   private buffer: BufferedEvent[] = [];
   private droppedEventsTotal = 0;
@@ -120,11 +142,14 @@ export class SqliteTelemetrySink implements TelemetrySink {
     }
     this.db = new DatabaseSync(this.dbPath);
     if (this.dbPath !== ':memory:') {
+      // Must run before tables are created on a fresh DB so freed pages can be reclaimed incrementally
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
       this.db.exec('PRAGMA journal_mode = WAL;');
       this.db.exec('PRAGMA synchronous = NORMAL;');
       this.db.exec('PRAGMA busy_timeout = 3000;');
     }
     this.initSchema();
+    this.prepareStatements();
 
     const enableTimers = options.enableTimers ?? this.dbPath !== ':memory:';
     if (enableTimers) {
@@ -139,6 +164,11 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
   private initSchema(): void {
     this.db.exec(`
+      CREATE TABLE IF NOT EXISTS telemetry_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS search_runs (
         search_id TEXT PRIMARY KEY,
         session_id TEXT,
@@ -287,10 +317,113 @@ export class SqliteTelemetrySink implements TelemetrySink {
     `);
   }
 
+  private prepareStatements(): void {
+    // INSERT OR IGNORE prevents crafted/retried client searchIds from overwriting historical search runs
+    this.insertSearchStmt = this.db.prepare(`
+      INSERT OR IGNORE INTO search_runs (
+        search_id, session_id, source_app, created_at, day_utc,
+        query_raw, query_norm, query_type, selected_dishes_json,
+        literal, refresh, offset_val, lat_round, lng_round, preset_id,
+        requested_radius_mi, effective_radius_mi, widened, in_indexed_coverage,
+        search_source, mock_mode, confirmed_count, mentioned_count, similar_count,
+        cuisine_only_count, chip_count, stage_b_candidates, stage_b_cache_hits,
+        stage_b_exact, stage_b_similar, stage_b_reject, stage_b_omitted,
+        stage_b_failed_closed, hyde_used, hyde_cache_hit, vector_used,
+        ttfr_ms, total_ms, local_index_ms, hydration_ms, est_cost_usd,
+        bedrock_calls, bedrock_input_tokens, bedrock_output_tokens,
+        cohere_embed_tokens, grounding_calls, places_text_search_calls,
+        places_reconcile_calls, places_details_calls, gemini_calls,
+        cache_hits, cache_misses, cache_breakdown_json, aborted,
+        error_code, error_message
+      ) VALUES (
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
+        ?, ?, ?, ?, ?, ?, ?, ?
+      )
+    `);
+
+    this.insertSpanStmt = this.db.prepare(`
+      INSERT INTO pipeline_spans (
+        search_id, source_app, stage, started_at, duration_ms, status, meta_json
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    this.insertApiStmt = this.db.prepare(`
+      INSERT INTO api_usage_events (
+        search_id, source_app, created_at, provider, operation, model_or_sku,
+        input_tokens, output_tokens, request_units, est_cost_usd, latency_ms,
+        status, http_status, retries, error_message
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    this.insertClientStmt = this.db.prepare(`
+      INSERT INTO client_events (
+        created_at, session_id, search_id, event_type, payload_json
+      ) VALUES (?, ?, ?, ?, ?)
+    `);
+
+    this.insertSnapshotStmt = this.db.prepare(`
+      INSERT INTO system_snapshots (
+        created_at, rss_mb, heap_used_mb, cache_db_mb, menu_db_mb,
+        telemetry_storage_mb, active_sse_streams, dropped_events_total, uptime_sec
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+
+    this.hasSearchStmt = this.db.prepare(
+      'SELECT 1 AS ok FROM search_runs WHERE search_id = ? LIMIT 1',
+    );
+  }
+
+  getMeta(key: string): string | null {
+    if (this.closed) return null;
+    try {
+      const row = this.db
+        .prepare('SELECT value FROM telemetry_meta WHERE key = ?')
+        .get(key) as { value: string } | undefined;
+      return row?.value ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  setMeta(key: string, value: string): void {
+    if (this.closed) return;
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO telemetry_meta (key, value) VALUES (?, ?)
+           ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+        )
+        .run(key, value);
+    } catch {
+      // Fail-open
+    }
+  }
+
+  /**
+   * Checks whether `searchId` is already persisted or buffered in `search_runs`
+   * so incoming requests cannot collide with or overwrite historical traces.
+   */
+  hasSearchRun(searchId: string): boolean {
+    if (this.closed || !searchId) return false;
+    if (
+      this.buffer.some(
+        (ev) => ev.kind === 'search_run' && ev.data.searchId === searchId,
+      )
+    ) {
+      return true;
+    }
+    try {
+      const row = this.hasSearchStmt.get(searchId) as { ok: number } | undefined;
+      return Boolean(row?.ok);
+    } catch {
+      return false;
+    }
+  }
+
   private enqueue(item: BufferedEvent): void {
     if (this.closed) return;
     if (this.buffer.length >= this.maxBufferSize) {
-      // Fail-open ring buffer: drop oldest event so new traffic stays observable without unbounded RAM
       this.buffer.shift();
       this.droppedEventsTotal += 1;
     }
@@ -362,67 +495,41 @@ export class SqliteTelemetrySink implements TelemetrySink {
     return Math.round((total / (1024 * 1024)) * 100) / 100;
   }
 
+  private getActiveDbBytes(): number {
+    try {
+      const pageCount = Number(
+        (this.db.prepare('PRAGMA page_count;').get() as { page_count?: number })
+          ?.page_count ?? 0,
+      );
+      const freelistCount = Number(
+        (
+          this.db.prepare('PRAGMA freelist_count;').get() as {
+            freelist_count?: number;
+          }
+        )?.freelist_count ?? 0,
+      );
+      const pageSize = Number(
+        (this.db.prepare('PRAGMA page_size;').get() as { page_size?: number })
+          ?.page_size ?? 4096,
+      );
+      return Math.max(0, (pageCount - freelistCount) * pageSize);
+    } catch {
+      return this.getStorageSizeMb() * 1024 * 1024;
+    }
+  }
+
   flush(): void {
     if (this.closed || this.buffer.length === 0) return;
     const batch = this.buffer.splice(0, this.buffer.length);
 
     try {
       this.db.exec('BEGIN IMMEDIATE');
-      const insertSearch = this.db.prepare(`
-        INSERT OR REPLACE INTO search_runs (
-          search_id, session_id, source_app, created_at, day_utc,
-          query_raw, query_norm, query_type, selected_dishes_json,
-          literal, refresh, offset_val, lat_round, lng_round, preset_id,
-          requested_radius_mi, effective_radius_mi, widened, in_indexed_coverage,
-          search_source, mock_mode, confirmed_count, mentioned_count, similar_count,
-          cuisine_only_count, chip_count, stage_b_candidates, stage_b_cache_hits,
-          stage_b_exact, stage_b_similar, stage_b_reject, stage_b_omitted,
-          stage_b_failed_closed, hyde_used, hyde_cache_hit, vector_used,
-          ttfr_ms, total_ms, local_index_ms, hydration_ms, est_cost_usd,
-          bedrock_calls, bedrock_input_tokens, bedrock_output_tokens,
-          cohere_embed_tokens, grounding_calls, places_text_search_calls,
-          places_reconcile_calls, places_details_calls, gemini_calls,
-          cache_hits, cache_misses, cache_breakdown_json, aborted,
-          error_code, error_message
-        ) VALUES (
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?, ?, ?, ?
-        )
-      `);
-
-      const insertSpan = this.db.prepare(`
-        INSERT INTO pipeline_spans (
-          search_id, source_app, stage, started_at, duration_ms, status, meta_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      const insertApi = this.db.prepare(`
-        INSERT INTO api_usage_events (
-          search_id, source_app, created_at, provider, operation, model_or_sku,
-          input_tokens, output_tokens, request_units, est_cost_usd, latency_ms,
-          status, http_status, retries, error_message
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-
-      const insertClient = this.db.prepare(`
-        INSERT INTO client_events (
-          created_at, session_id, search_id, event_type, payload_json
-        ) VALUES (?, ?, ?, ?, ?)
-      `);
-
-      const insertSnapshot = this.db.prepare(`
-        INSERT INTO system_snapshots (
-          created_at, rss_mb, heap_used_mb, cache_db_mb, menu_db_mb,
-          telemetry_storage_mb, active_sse_streams, dropped_events_total, uptime_sec
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
 
       for (const item of batch) {
         switch (item.kind) {
           case 'search_run': {
             const e = item.data;
-            insertSearch.run(
+            this.insertSearchStmt.run(
               e.searchId,
               e.sessionId,
               e.sourceApp,
@@ -484,7 +591,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           }
           case 'pipeline_span': {
             const s = item.data;
-            insertSpan.run(
+            this.insertSpanStmt.run(
               s.searchId,
               s.sourceApp,
               s.stage,
@@ -497,7 +604,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           }
           case 'api_usage': {
             const a = item.data;
-            insertApi.run(
+            this.insertApiStmt.run(
               a.searchId,
               a.sourceApp,
               a.createdAt,
@@ -518,7 +625,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           }
           case 'client_event': {
             const c = item.data;
-            insertClient.run(
+            this.insertClientStmt.run(
               c.createdAt,
               c.sessionId,
               c.searchId,
@@ -529,7 +636,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
           }
           case 'system_snapshot': {
             const snap = item.data;
-            insertSnapshot.run(
+            this.insertSnapshotStmt.run(
               snap.createdAt,
               snap.rssMb,
               snap.heapUsedMb,
@@ -561,124 +668,180 @@ export class SqliteTelemetrySink implements TelemetrySink {
   }
 
   /**
-   * Computes/updates `daily_rollups`, prunes rows older than configured retention windows,
-   * and enforces the hard DB file-size cap (`maxDbBytes`).
+   * Computes/updates `daily_rollups` atomically, prunes rows on strict UTC-day boundaries
+   * without overwriting historical click totals for days older than `eventRetentionDays`,
+   * and reclaims freed pages via `PRAGMA incremental_vacuum` when over the hard DB cap.
    */
   pruneAndRollup(): void {
     if (this.closed) return;
     this.flush();
 
+    let deletedForCap = false;
     try {
       const nowMs = this.now();
-      const searchCutoff = nowMs - this.searchRetentionDays * DAY_MS;
-      const eventCutoff = nowMs - this.eventRetentionDays * DAY_MS;
-      const rollupCutoffDay = dayKeyUtc(nowMs - this.rollupRetentionDays * DAY_MS);
+      // Align all cutoffs strictly to 00:00:00Z UTC day boundaries so no day is ever partially truncated
+      const searchCutoff = utcDayBoundaryCutoffMs(nowMs, this.searchRetentionDays);
+      const eventCutoff = utcDayBoundaryCutoffMs(nowMs, this.eventRetentionDays);
+      const eventCutoffDay = dayKeyUtc(eventCutoff);
+      const rollupCutoffDay = dayKeyUtc(
+        utcDayBoundaryCutoffMs(nowMs, this.rollupRetentionDays),
+      );
 
-      // 1. Refresh daily_rollups from current search_runs + client_events before pruning
-      const days = this.db
-        .prepare('SELECT DISTINCT day_utc FROM search_runs ORDER BY day_utc ASC')
-        .all() as Array<{ day_utc: string }>;
+      this.db.exec('BEGIN IMMEDIATE');
+      try {
+        const days = this.db
+          .prepare('SELECT DISTINCT day_utc FROM search_runs WHERE mock_mode = 0 ORDER BY day_utc ASC')
+          .all() as Array<{ day_utc: string }>;
 
-      const upsertRollup = this.db.prepare(`
-        INSERT INTO daily_rollups (
-          day_utc, total_searches, zero_result_searches, backfill_searches,
-          stage_b_fail_closed, aborted_searches, error_searches,
-          total_cost_usd, avg_total_ms, avg_ttfr_ms, outbound_clicks,
-          refresh_live_clicks, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(day_utc) DO UPDATE SET
-          total_searches = excluded.total_searches,
-          zero_result_searches = excluded.zero_result_searches,
-          backfill_searches = excluded.backfill_searches,
-          stage_b_fail_closed = excluded.stage_b_fail_closed,
-          aborted_searches = excluded.aborted_searches,
-          error_searches = excluded.error_searches,
-          total_cost_usd = excluded.total_cost_usd,
-          avg_total_ms = excluded.avg_total_ms,
-          avg_ttfr_ms = excluded.avg_ttfr_ms,
-          outbound_clicks = excluded.outbound_clicks,
-          refresh_live_clicks = excluded.refresh_live_clicks,
-          updated_at = excluded.updated_at
-      `);
+        // Preserve existing outbound_clicks / refresh_live_clicks for days whose client_events
+        // have already aged past eventRetentionDays so rollups are never wiped to 0.
+        const upsertRollupWithClicks = this.db.prepare(`
+          INSERT INTO daily_rollups (
+            day_utc, total_searches, zero_result_searches, backfill_searches,
+            stage_b_fail_closed, aborted_searches, error_searches,
+            total_cost_usd, avg_total_ms, avg_ttfr_ms, outbound_clicks,
+            refresh_live_clicks, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(day_utc) DO UPDATE SET
+            total_searches = excluded.total_searches,
+            zero_result_searches = excluded.zero_result_searches,
+            backfill_searches = excluded.backfill_searches,
+            stage_b_fail_closed = excluded.stage_b_fail_closed,
+            aborted_searches = excluded.aborted_searches,
+            error_searches = excluded.error_searches,
+            total_cost_usd = excluded.total_cost_usd,
+            avg_total_ms = excluded.avg_total_ms,
+            avg_ttfr_ms = excluded.avg_ttfr_ms,
+            outbound_clicks = excluded.outbound_clicks,
+            refresh_live_clicks = excluded.refresh_live_clicks,
+            updated_at = excluded.updated_at
+        `);
 
-      for (const { day_utc } of days) {
-        const agg = this.db
-          .prepare(
-            `SELECT
-              COUNT(*) AS total_searches,
-              SUM(CASE WHEN confirmed_count = 0 AND mentioned_count = 0 AND similar_count = 0 THEN 1 ELSE 0 END) AS zero_res,
-              SUM(CASE WHEN search_source = 'hybrid_backfill' THEN 1 ELSE 0 END) AS backfill,
-              SUM(CASE WHEN stage_b_failed_closed = 1 THEN 1 ELSE 0 END) AS sb_fail,
-              SUM(CASE WHEN aborted = 1 THEN 1 ELSE 0 END) AS aborted_cnt,
-              SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt,
-              COALESCE(SUM(est_cost_usd), 0) AS cost_sum,
-              COALESCE(AVG(total_ms), 0) AS avg_total,
-              AVG(ttfr_ms) AS avg_ttfr
-            FROM search_runs WHERE day_utc = ?`,
-          )
-          .get(day_utc) as {
-          total_searches: number;
-          zero_res: number;
-          backfill: number;
-          sb_fail: number;
-          aborted_cnt: number;
-          err_cnt: number;
-          cost_sum: number;
-          avg_total: number;
-          avg_ttfr: number | null;
-        };
+        const upsertRollupPreserveClicks = this.db.prepare(`
+          INSERT INTO daily_rollups (
+            day_utc, total_searches, zero_result_searches, backfill_searches,
+            stage_b_fail_closed, aborted_searches, error_searches,
+            total_cost_usd, avg_total_ms, avg_ttfr_ms, outbound_clicks,
+            refresh_live_clicks, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(day_utc) DO UPDATE SET
+            total_searches = excluded.total_searches,
+            zero_result_searches = excluded.zero_result_searches,
+            backfill_searches = excluded.backfill_searches,
+            stage_b_fail_closed = excluded.stage_b_fail_closed,
+            aborted_searches = excluded.aborted_searches,
+            error_searches = excluded.error_searches,
+            total_cost_usd = excluded.total_cost_usd,
+            avg_total_ms = excluded.avg_total_ms,
+            avg_ttfr_ms = excluded.avg_ttfr_ms,
+            updated_at = excluded.updated_at
+        `);
 
-        const dayStart = Date.parse(`${day_utc}T00:00:00.000Z`);
-        const dayEnd = dayStart + DAY_MS;
-        const clickAgg = this.db
-          .prepare(
-            `SELECT
-              SUM(CASE WHEN event_type = 'outbound_click' THEN 1 ELSE 0 END) AS outbound_clicks,
-              SUM(CASE WHEN event_type = 'refresh_live_click' THEN 1 ELSE 0 END) AS refresh_clicks
-            FROM client_events WHERE created_at >= ? AND created_at < ?`,
-          )
-          .get(dayStart, dayEnd) as {
-          outbound_clicks: number | null;
-          refresh_clicks: number | null;
-        };
-
-        upsertRollup.run(
-          day_utc,
-          agg.total_searches ?? 0,
-          agg.zero_res ?? 0,
-          agg.backfill ?? 0,
-          agg.sb_fail ?? 0,
-          agg.aborted_cnt ?? 0,
-          agg.err_cnt ?? 0,
-          Math.round((agg.cost_sum ?? 0) * 1_000_000) / 1_000_000,
-          Math.round((agg.avg_total ?? 0) * 100) / 100,
-          agg.avg_ttfr !== null ? Math.round(agg.avg_ttfr * 100) / 100 : null,
-          clickAgg.outbound_clicks ?? 0,
-          clickAgg.refresh_clicks ?? 0,
-          nowMs,
+        const searchDayAggStmt = this.db.prepare(
+          `SELECT
+            COUNT(*) AS total_searches,
+            SUM(CASE WHEN confirmed_count = 0 AND mentioned_count = 0 AND similar_count = 0 THEN 1 ELSE 0 END) AS zero_res,
+            SUM(CASE WHEN search_source = 'hybrid_backfill' THEN 1 ELSE 0 END) AS backfill,
+            SUM(CASE WHEN stage_b_failed_closed = 1 THEN 1 ELSE 0 END) AS sb_fail,
+            SUM(CASE WHEN aborted = 1 THEN 1 ELSE 0 END) AS aborted_cnt,
+            SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt,
+            COALESCE(SUM(est_cost_usd), 0) AS cost_sum,
+            COALESCE(AVG(total_ms), 0) AS avg_total,
+            AVG(ttfr_ms) AS avg_ttfr
+          FROM search_runs WHERE day_utc = ? AND mock_mode = 0`,
         );
-      }
 
-      // 2. Prune expired rows
-      this.db.prepare('DELETE FROM search_runs WHERE created_at < ?').run(searchCutoff);
-      this.db.prepare('DELETE FROM pipeline_spans WHERE started_at < ?').run(eventCutoff);
-      this.db.prepare('DELETE FROM api_usage_events WHERE created_at < ?').run(eventCutoff);
-      this.db.prepare('DELETE FROM client_events WHERE created_at < ?').run(eventCutoff);
-      this.db.prepare('DELETE FROM system_snapshots WHERE created_at < ?').run(eventCutoff);
-      this.db.prepare('DELETE FROM daily_rollups WHERE day_utc < ?').run(rollupCutoffDay);
+        const clickDayAggStmt = this.db.prepare(
+          `SELECT
+            SUM(CASE WHEN event_type = 'outbound_click' THEN 1 ELSE 0 END) AS outbound_clicks,
+            SUM(CASE WHEN event_type = 'refresh_live_click' THEN 1 ELSE 0 END) AS refresh_clicks
+          FROM client_events WHERE created_at >= ? AND created_at < ?`,
+        );
 
-      // 3. Hard disk cap enforcement (256 MB default)
-      if (this.dbPath !== ':memory:') {
-        const sizeBytes = this.getStorageSizeMb() * 1024 * 1024;
-        if (sizeBytes > this.maxDbBytes) {
+        for (const { day_utc } of days) {
+          const agg = searchDayAggStmt.get(day_utc) as {
+            total_searches: number;
+            zero_res: number;
+            backfill: number;
+            sb_fail: number;
+            aborted_cnt: number;
+            err_cnt: number;
+            cost_sum: number;
+            avg_total: number;
+            avg_ttfr: number | null;
+          };
+
+          const hasLiveClientEvents = day_utc >= eventCutoffDay;
+          let outboundClicks = 0;
+          let refreshClicks = 0;
+
+          if (hasLiveClientEvents) {
+            const dayStart = Date.parse(`${day_utc}T00:00:00.000Z`);
+            const dayEnd = dayStart + DAY_MS;
+            const clickAgg = clickDayAggStmt.get(dayStart, dayEnd) as {
+              outbound_clicks: number | null;
+              refresh_clicks: number | null;
+            };
+            outboundClicks = clickAgg.outbound_clicks ?? 0;
+            refreshClicks = clickAgg.refresh_clicks ?? 0;
+          }
+
+          const targetStmt = hasLiveClientEvents
+            ? upsertRollupWithClicks
+            : upsertRollupPreserveClicks;
+
+          targetStmt.run(
+            day_utc,
+            agg.total_searches ?? 0,
+            agg.zero_res ?? 0,
+            agg.backfill ?? 0,
+            agg.sb_fail ?? 0,
+            agg.aborted_cnt ?? 0,
+            agg.err_cnt ?? 0,
+            Math.round((agg.cost_sum ?? 0) * 1_000_000) / 1_000_000,
+            Math.round((agg.avg_total ?? 0) * 100) / 100,
+            agg.avg_ttfr !== null ? Math.round(agg.avg_ttfr * 100) / 100 : null,
+            outboundClicks,
+            refreshClicks,
+            nowMs,
+          );
+        }
+
+        // 2. Prune expired rows strictly at UTC-day boundaries
+        this.db.prepare('DELETE FROM search_runs WHERE created_at < ?').run(searchCutoff);
+        this.db.prepare('DELETE FROM pipeline_spans WHERE started_at < ?').run(eventCutoff);
+        this.db.prepare('DELETE FROM api_usage_events WHERE created_at < ?').run(eventCutoff);
+        this.db.prepare('DELETE FROM client_events WHERE created_at < ?').run(eventCutoff);
+        this.db.prepare('DELETE FROM system_snapshots WHERE created_at < ?').run(eventCutoff);
+        this.db.prepare('DELETE FROM daily_rollups WHERE day_utc < ?').run(rollupCutoffDay);
+
+        // 3. Hard disk-cap enforcement gated on active pages (not stale file size with freelist)
+        if (this.dbPath !== ':memory:' && this.getActiveDbBytes() > this.maxDbBytes) {
           this.db.exec(`
             DELETE FROM pipeline_spans WHERE id IN (SELECT id FROM pipeline_spans ORDER BY started_at ASC LIMIT 25000);
             DELETE FROM api_usage_events WHERE id IN (SELECT id FROM api_usage_events ORDER BY created_at ASC LIMIT 25000);
             DELETE FROM client_events WHERE id IN (SELECT id FROM client_events ORDER BY created_at ASC LIMIT 25000);
             DELETE FROM system_snapshots WHERE id IN (SELECT id FROM system_snapshots ORDER BY created_at ASC LIMIT 5000);
           `);
-          this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+          deletedForCap = true;
         }
+
+        this.db.exec('COMMIT');
+      } catch (innerErr) {
+        try {
+          this.db.exec('ROLLBACK');
+        } catch {
+          // ignore rollback error
+        }
+        throw innerErr;
+      }
+
+      // Reclaim freed pages back to the OS outside the transaction
+      if (this.dbPath !== ':memory:') {
+        this.db.exec(
+          deletedForCap ? 'PRAGMA incremental_vacuum;' : 'PRAGMA incremental_vacuum(512);',
+        );
+        this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
       }
     } catch (err) {
       console.warn(
@@ -689,63 +852,161 @@ export class SqliteTelemetrySink implements TelemetrySink {
   }
 
   /**
-   * Flushes pending writes and creates a standalone compacted SQLite snapshot at `targetPath`
-   * using `VACUUM INTO` (safe while WAL readers/writers are active).
+   * Flushes pending writes and creates a standalone compacted SQLite snapshot at `targetPath`.
+   * For file-backed DBs, runs `VACUUM INTO` on a short-lived worker thread so active SSE streams
+   * on the main event loop are never stalled while snapshotting.
    */
-  createConsistentSnapshot(targetPath: string): void {
+  async createConsistentSnapshot(targetPath: string): Promise<void> {
     if (this.closed) {
       throw new Error('Telemetry database is closed');
     }
     this.flush();
-    const escaped = targetPath.replace(/'/g, "''");
-    this.db.exec(`VACUUM INTO '${escaped}'`);
+
+    if (this.dbPath === ':memory:') {
+      const escaped = targetPath.replace(/'/g, "''");
+      this.db.exec(`VACUUM INTO '${escaped}'`);
+      return;
+    }
+
+    const dbPath = this.dbPath;
+    await new Promise<void>((resolve, reject) => {
+      const workerCode = `
+        const { workerData } = require('node:worker_threads');
+        const { DatabaseSync } = require('node:sqlite');
+        const db = new DatabaseSync(workerData.dbPath, { readOnly: true });
+        try {
+          const escaped = workerData.targetPath.replace(/'/g, "''");
+          db.exec("VACUUM INTO '" + escaped + "'");
+        } finally {
+          db.close();
+        }
+      `;
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { dbPath, targetPath },
+      });
+      worker.once('error', reject);
+      worker.once('exit', (code) => {
+        if (code === 0) resolve();
+        else reject(new Error(`Snapshot worker exited with code ${code}`));
+      });
+    });
   }
 
   // ===========================================================================
   // Analytical Queries for Admin API & Web Dashboard
   // ===========================================================================
 
-  getOverview(days = 7) {
+  getOverview(days = 7, includeMock = false) {
     this.flush();
     const clampedDays = Math.max(1, Math.min(365, Math.round(days)));
-    const cutoff = this.now() - clampedDays * DAY_MS;
+    const nowMs = this.now();
+    const cutoff = nowMs - clampedDays * DAY_MS;
+    const cutoffDay = dayKeyUtc(cutoff);
+    const mockFilter = includeMock ? '' : 'AND mock_mode = 0';
 
-    const rows = this.db
+    // Aggregate scalar metrics directly in SQL rather than materializing full rows in JS
+    const agg = this.db
       .prepare(
         `SELECT
-          search_id, day_utc, search_source, mock_mode,
-          confirmed_count, mentioned_count, similar_count, cuisine_only_count,
-          stage_b_candidates, stage_b_omitted, stage_b_failed_closed,
-          ttfr_ms, total_ms, est_cost_usd,
-          bedrock_calls, bedrock_input_tokens, bedrock_output_tokens,
-          cohere_embed_tokens, grounding_calls,
-          places_text_search_calls, places_reconcile_calls, places_details_calls,
-          gemini_calls, cache_hits, cache_misses, cache_breakdown_json,
-          aborted, error_code, widened
+          COUNT(*) AS total_searches,
+          SUM(CASE WHEN search_source = 'local_index' THEN 1 ELSE 0 END) AS local_cnt,
+          SUM(CASE WHEN search_source = 'live_pipeline' THEN 1 ELSE 0 END) AS live_cnt,
+          SUM(CASE WHEN search_source = 'hybrid_backfill' THEN 1 ELSE 0 END) AS backfill_cnt,
+          SUM(CASE WHEN search_source = 'mock' THEN 1 ELSE 0 END) AS mock_cnt,
+          SUM(CASE WHEN confirmed_count = 0 AND mentioned_count = 0 AND similar_count = 0 THEN 1 ELSE 0 END) AS zero_res,
+          SUM(CASE WHEN stage_b_failed_closed = 1 THEN 1 ELSE 0 END) AS sb_fail,
+          SUM(CASE WHEN stage_b_omitted > 0 THEN 1 ELSE 0 END) AS sb_omit,
+          SUM(CASE WHEN aborted = 1 THEN 1 ELSE 0 END) AS aborted_cnt,
+          SUM(CASE WHEN error_code IS NOT NULL THEN 1 ELSE 0 END) AS err_cnt,
+          SUM(CASE WHEN widened = 1 THEN 1 ELSE 0 END) AS widened_cnt,
+          COALESCE(SUM(est_cost_usd), 0) AS cost_sum,
+          COALESCE(SUM(cache_hits), 0) AS cache_hits,
+          COALESCE(SUM(cache_misses), 0) AS cache_misses,
+          MIN(day_utc) AS min_live_day
         FROM search_runs
-        WHERE created_at >= ?`,
+        WHERE created_at >= ? ${mockFilter}`,
       )
-      .all(cutoff) as Array<Record<string, unknown>>;
+      .get(cutoff) as Record<string, unknown>;
 
-    const totalSearches = rows.length;
-    let zeroResults = 0;
-    let backfillCount = 0;
-    let localIndexCount = 0;
-    let livePipelineCount = 0;
-    let mockCount = 0;
-    let stageBFailClosed = 0;
-    let stageBOmittedRuns = 0;
-    let abortedCount = 0;
-    let errorCount = 0;
-    let widenedCount = 0;
-    let totalCostUsd = 0;
-    let totalCacheHits = 0;
-    let totalCacheMisses = 0;
+    const mockCountRow = this.db
+      .prepare(
+        `SELECT COUNT(*) AS cnt FROM search_runs WHERE created_at >= ? AND mock_mode = 1`,
+      )
+      .get(cutoff) as { cnt: number };
 
-    const totalMsArr: number[] = [];
-    const ttfrMsArr: number[] = [];
-    const searchIdSet = new Set<string>();
+    let totalSearches = Number(agg.total_searches ?? 0);
+    let zeroResults = Number(agg.zero_res ?? 0);
+    let backfillCount = Number(agg.backfill_cnt ?? 0);
+    const localIndexCount = Number(agg.local_cnt ?? 0);
+    const livePipelineCount = Number(agg.live_cnt ?? 0);
+    const mockCount = includeMock
+      ? Number(agg.mock_cnt ?? 0)
+      : Number(mockCountRow.cnt ?? 0);
+    let stageBFailClosed = Number(agg.sb_fail ?? 0);
+    const stageBOmittedRuns = Number(agg.sb_omit ?? 0);
+    let abortedCount = Number(agg.aborted_cnt ?? 0);
+    let errorCount = Number(agg.err_cnt ?? 0);
+    const widenedCount = Number(agg.widened_cnt ?? 0);
+    let totalCostUsd = Number(agg.cost_sum ?? 0);
+    const totalCacheHits = Number(agg.cache_hits ?? 0);
+    const totalCacheMisses = Number(agg.cache_misses ?? 0);
+
+    // Percentiles via lightweight single-column ordered scans
+    const totalMsArr = (
+      this.db
+        .prepare(
+          `SELECT total_ms FROM search_runs WHERE created_at >= ? ${mockFilter} ORDER BY total_ms ASC`,
+        )
+        .all(cutoff) as Array<{ total_ms: number }>
+    ).map((r) => r.total_ms);
+
+    const ttfrMsArr = (
+      this.db
+        .prepare(
+          `SELECT ttfr_ms FROM search_runs WHERE created_at >= ? ${mockFilter} AND ttfr_ms IS NOT NULL ORDER BY ttfr_ms ASC`,
+        )
+        .all(cutoff) as Array<{ ttfr_ms: number }>
+    ).map((r) => r.ttfr_ms);
+
+    // Per-table cache hit breakdown (bounded to cache_breakdown_json only)
     const tableCacheTotals: Record<string, { hits: number; misses: number }> = {};
+    const breakdownRows = this.db
+      .prepare(
+        `SELECT cache_breakdown_json FROM search_runs WHERE created_at >= ? ${mockFilter} AND cache_breakdown_json != '{}'`,
+      )
+      .all(cutoff) as Array<{ cache_breakdown_json: string }>;
+    for (const row of breakdownRows) {
+      const breakdown = safeJsonParse<
+        Record<string, { hits?: number; misses?: number }>
+      >(row.cache_breakdown_json, {});
+      for (const [tbl, val] of Object.entries(breakdown)) {
+        const acc = tableCacheTotals[tbl] ?? { hits: 0, misses: 0 };
+        acc.hits += Number(val.hits ?? 0);
+        acc.misses += Number(val.misses ?? 0);
+        tableCacheTotals[tbl] = acc;
+      }
+    }
+
+    // Daily series from live search_runs
+    const liveDailyRows = this.db
+      .prepare(
+        `SELECT
+          day_utc AS day,
+          COUNT(*) AS searches,
+          SUM(CASE WHEN confirmed_count = 0 AND mentioned_count = 0 AND similar_count = 0 THEN 1 ELSE 0 END) AS zero_results,
+          ROUND(COALESCE(SUM(est_cost_usd), 0), 6) AS cost_usd
+        FROM search_runs
+        WHERE created_at >= ? ${mockFilter}
+        GROUP BY day_utc
+        ORDER BY day_utc ASC`,
+      )
+      .all(cutoff) as Array<{
+      day: string;
+      searches: number;
+      zero_results: number;
+      cost_usd: number;
+    }>;
 
     const dailyMap = new Map<
       string,
@@ -758,76 +1019,29 @@ export class SqliteTelemetrySink implements TelemetrySink {
       }
     >();
 
-    for (const r of rows) {
-      const sid = String(r.search_id);
-      searchIdSet.add(sid);
-      const day = String(r.day_utc);
-      const confirmed = Number(r.confirmed_count ?? 0);
-      const mentioned = Number(r.mentioned_count ?? 0);
-      const similar = Number(r.similar_count ?? 0);
-      const isZero = confirmed === 0 && mentioned === 0 && similar === 0;
-      if (isZero) zeroResults += 1;
-
-      const src = String(r.search_source);
-      if (src === 'hybrid_backfill') backfillCount += 1;
-      else if (src === 'local_index') localIndexCount += 1;
-      else if (src === 'mock') mockCount += 1;
-      else livePipelineCount += 1;
-
-      if (Number(r.stage_b_failed_closed) === 1) stageBFailClosed += 1;
-      if (Number(r.stage_b_omitted) > 0) stageBOmittedRuns += 1;
-      if (Number(r.aborted) === 1) abortedCount += 1;
-      if (r.error_code) errorCount += 1;
-      if (Number(r.widened) === 1) widenedCount += 1;
-
-      const cost = Number(r.est_cost_usd ?? 0);
-      totalCostUsd += cost;
-      totalCacheHits += Number(r.cache_hits ?? 0);
-      totalCacheMisses += Number(r.cache_misses ?? 0);
-
-      const tot = Number(r.total_ms ?? 0);
-      if (Number.isFinite(tot)) totalMsArr.push(tot);
-      if (r.ttfr_ms !== null && r.ttfr_ms !== undefined) {
-        const ttfr = Number(r.ttfr_ms);
-        if (Number.isFinite(ttfr)) ttfrMsArr.push(ttfr);
-      }
-
-      const breakdown = safeJsonParse<
-        Record<string, { hits?: number; misses?: number }>
-      >(String(r.cache_breakdown_json ?? '{}'), {});
-      for (const [tbl, val] of Object.entries(breakdown)) {
-        const acc = tableCacheTotals[tbl] ?? { hits: 0, misses: 0 };
-        acc.hits += Number(val.hits ?? 0);
-        acc.misses += Number(val.misses ?? 0);
-        tableCacheTotals[tbl] = acc;
-      }
-
-      const dEntry = dailyMap.get(day) ?? {
-        day,
-        searches: 0,
-        zeroResults: 0,
-        costUsd: 0,
+    for (const r of liveDailyRows) {
+      dailyMap.set(r.day, {
+        day: r.day,
+        searches: r.searches,
+        zeroResults: r.zero_results,
+        costUsd: r.cost_usd,
         outboundClicks: 0,
-      };
-      dEntry.searches += 1;
-      if (isZero) dEntry.zeroResults += 1;
-      dEntry.costUsd = Math.round((dEntry.costUsd + cost) * 1_000_000) / 1_000_000;
-      dailyMap.set(day, dEntry);
+      });
     }
 
-    totalMsArr.sort((a, b) => a - b);
-    ttfrMsArr.sort((a, b) => a - b);
-
-    // Outbound CTR, Click@1, Click@3, MRR, refresh-live rate from client_events
-    const clientRows = this.db
+    // Outbound clicks & refresh_live clicks joined directly against in-window search_runs
+    // (guarantees refreshLiveRate <= 100% and outboundCtr <= 100%)
+    const clickRows = this.db
       .prepare(
-        `SELECT created_at, search_id, event_type, payload_json
-         FROM client_events
-         WHERE created_at >= ?`,
+        `SELECT c.created_at, c.search_id, c.event_type, c.payload_json
+         FROM client_events c
+         INNER JOIN search_runs s ON s.search_id = c.search_id
+         WHERE s.created_at >= ? ${mockFilter}
+           AND c.event_type IN ('outbound_click', 'refresh_live_click')`,
       )
       .all(cutoff) as Array<{
       created_at: number;
-      search_id: string | null;
+      search_id: string;
       event_type: string;
       payload_json: string;
     }>;
@@ -836,30 +1050,70 @@ export class SqliteTelemetrySink implements TelemetrySink {
     const refreshLiveSearches = new Set<string>();
     let totalOutboundClicks = 0;
 
-    for (const ev of clientRows) {
+    for (const ev of clickRows) {
       if (ev.event_type === 'outbound_click') {
         totalOutboundClicks += 1;
-        const dKey = dayKeyUtc(ev.created_at);
-        const dEntry = dailyMap.get(dKey);
+        const dEntry = dailyMap.get(dayKeyUtc(ev.created_at));
         if (dEntry) dEntry.outboundClicks += 1;
-        if (ev.search_id && searchIdSet.has(ev.search_id)) {
-          const payload = safeJsonParse<Record<string, unknown>>(
-            ev.payload_json,
-            {},
-          );
-          const rank = Number(payload.rank ?? 0);
-          if (rank >= 1) {
-            const prev = bestRankBySearch.get(ev.search_id);
-            if (prev === undefined || rank < prev) {
-              bestRankBySearch.set(ev.search_id, rank);
-            }
-          } else if (!bestRankBySearch.has(ev.search_id)) {
-            bestRankBySearch.set(ev.search_id, 999);
+        const payload = safeJsonParse<Record<string, unknown>>(ev.payload_json, {});
+        const rank = Number(payload.rank ?? 0);
+        if (rank >= 1) {
+          const prev = bestRankBySearch.get(ev.search_id);
+          if (prev === undefined || rank < prev) {
+            bestRankBySearch.set(ev.search_id, rank);
           }
+        } else if (!bestRankBySearch.has(ev.search_id)) {
+          bestRankBySearch.set(ev.search_id, 999);
         }
       } else if (ev.event_type === 'refresh_live_click') {
-        if (ev.search_id) refreshLiveSearches.add(ev.search_id);
+        refreshLiveSearches.add(ev.search_id);
       }
+    }
+
+    // Merge historical `daily_rollups` for any days within the requested window that have already
+    // aged out of `search_runs` (e.g. 90d–365d views) so long-term rollups are surfaced in Overview.
+    const liveDaysSet = new Set(dailyMap.keys());
+    const rollupRows = this.db
+      .prepare(
+        `SELECT day_utc, total_searches, zero_result_searches, backfill_searches,
+                stage_b_fail_closed, aborted_searches, error_searches,
+                total_cost_usd, outbound_clicks, refresh_live_clicks
+         FROM daily_rollups
+         WHERE day_utc >= ?
+         ORDER BY day_utc ASC`,
+      )
+      .all(cutoffDay) as Array<{
+      day_utc: string;
+      total_searches: number;
+      zero_result_searches: number;
+      backfill_searches: number;
+      stage_b_fail_closed: number;
+      aborted_searches: number;
+      error_searches: number;
+      total_cost_usd: number;
+      outbound_clicks: number;
+      refresh_live_clicks: number;
+    }>;
+
+    let rollupRefreshClicks = 0;
+    for (const rr of rollupRows) {
+      if (liveDaysSet.has(rr.day_utc)) continue;
+      totalSearches += rr.total_searches;
+      zeroResults += rr.zero_result_searches;
+      backfillCount += rr.backfill_searches;
+      stageBFailClosed += rr.stage_b_fail_closed;
+      abortedCount += rr.aborted_searches;
+      errorCount += rr.error_searches;
+      totalCostUsd += rr.total_cost_usd;
+      totalOutboundClicks += rr.outbound_clicks;
+      rollupRefreshClicks += rr.refresh_live_clicks;
+      dailyMap.set(rr.day_utc, {
+        day: rr.day_utc,
+        searches: rr.total_searches,
+        zeroResults: rr.zero_result_searches,
+        costUsd: rr.total_cost_usd,
+        outboundClicks: rr.outbound_clicks,
+      });
     }
 
     let clickAt1 = 0;
@@ -871,12 +1125,15 @@ export class SqliteTelemetrySink implements TelemetrySink {
       if (rank >= 1 && rank < 999) mrrSum += 1 / rank;
     }
 
+    const liveSearchTotal = Number(agg.total_searches ?? 0);
     const rate = (n: number, denom: number) =>
       denom > 0 ? Math.round((n / denom) * 10000) / 10000 : 0;
 
     return {
       windowDays: clampedDays,
+      includeMock,
       totalSearches,
+      mockSearchesExcluded: includeMock ? 0 : mockCount,
       sourceBreakdown: {
         local_index: localIndexCount,
         live_pipeline: livePipelineCount,
@@ -890,15 +1147,15 @@ export class SqliteTelemetrySink implements TelemetrySink {
         backfillRate: rate(backfillCount, totalSearches),
         stageBFailClosedCount: stageBFailClosed,
         stageBOmittedRuns,
-        widenedRate: rate(widenedCount, totalSearches),
+        widenedRate: rate(widenedCount, liveSearchTotal),
         outboundClicks: totalOutboundClicks,
         searchesWithOutboundClick: bestRankBySearch.size,
-        outboundCtr: rate(bestRankBySearch.size, totalSearches),
-        clickAt1Rate: rate(clickAt1, totalSearches),
-        clickAt3Rate: rate(clickAt3, totalSearches),
-        mrr: rate(mrrSum, totalSearches),
-        refreshLiveCount: refreshLiveSearches.size,
-        refreshLiveRate: rate(refreshLiveSearches.size, totalSearches),
+        outboundCtr: rate(bestRankBySearch.size, liveSearchTotal),
+        clickAt1Rate: rate(clickAt1, liveSearchTotal),
+        clickAt3Rate: rate(clickAt3, liveSearchTotal),
+        mrr: rate(mrrSum, liveSearchTotal),
+        refreshLiveCount: refreshLiveSearches.size + rollupRefreshClicks,
+        refreshLiveRate: rate(refreshLiveSearches.size, liveSearchTotal),
       },
       latency: {
         totalP50Ms: percentile(totalMsArr, 0.5),
@@ -931,6 +1188,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
     this.flush();
     const clampedDays = Math.max(1, Math.min(365, Math.round(days)));
     const cutoff = this.now() - clampedDays * DAY_MS;
+    const cutoffDay = dayKeyUtc(cutoff);
 
     const byModel = this.db
       .prepare(
@@ -963,7 +1221,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
       )
       .all(cutoff) as Array<Record<string, unknown>>;
 
-    const dailySpend = this.db
+    const liveDailySpend = this.db
       .prepare(
         `SELECT
           day_utc AS day,
@@ -974,11 +1232,37 @@ export class SqliteTelemetrySink implements TelemetrySink {
           SUM(cache_hits) AS cache_hits,
           SUM(cache_misses) AS cache_misses
         FROM search_runs
-        WHERE created_at >= ?
+        WHERE created_at >= ? AND mock_mode = 0
         GROUP BY day_utc
         ORDER BY day_utc ASC`,
       )
       .all(cutoff) as Array<Record<string, unknown>>;
+
+    const liveDaySet = new Set(liveDailySpend.map((d) => String(d.day)));
+    const historicalRollups = this.db
+      .prepare(
+        `SELECT day_utc AS day, total_searches AS searches, ROUND(total_cost_usd, 6) AS total_cost_usd
+         FROM daily_rollups
+         WHERE day_utc >= ?
+         ORDER BY day_utc ASC`,
+      )
+      .all(cutoffDay) as Array<Record<string, unknown>>;
+
+    const dailySpend = [
+      ...historicalRollups
+        .filter((r) => !liveDaySet.has(String(r.day)))
+        .map((r) => ({
+          day: r.day,
+          searches: r.searches,
+          total_cost_usd: r.total_cost_usd,
+          bedrock_calls: 0,
+          places_calls: 0,
+          cache_hits: 0,
+          cache_misses: 0,
+          from_rollup: true,
+        })),
+      ...liveDailySpend,
+    ].sort((a, b) => String(a.day).localeCompare(String(b.day)));
 
     return {
       windowDays: clampedDays,
@@ -993,67 +1277,71 @@ export class SqliteTelemetrySink implements TelemetrySink {
     const clampedDays = Math.max(1, Math.min(365, Math.round(days)));
     const cutoff = this.now() - clampedDays * DAY_MS;
 
-    const spanRows = this.db
+    // Aggregate counts, avg, max, and status breakdowns in SQL
+    const stageAggRows = this.db
       .prepare(
-        `SELECT stage, duration_ms, status
-         FROM pipeline_spans
-         WHERE started_at >= ?`,
+        `SELECT
+          stage,
+          COUNT(*) AS cnt,
+          ROUND(AVG(duration_ms), 2) AS avg_ms,
+          MAX(duration_ms) AS max_ms,
+          SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END) AS ok_cnt,
+          SUM(CASE WHEN status = 'cache_hit' THEN 1 ELSE 0 END) AS cache_cnt,
+          SUM(CASE WHEN status = 'timeout' THEN 1 ELSE 0 END) AS timeout_cnt,
+          SUM(CASE WHEN status = 'aborted' THEN 1 ELSE 0 END) AS aborted_cnt,
+          SUM(CASE WHEN status NOT IN ('ok', 'cache_hit', 'timeout', 'aborted') THEN 1 ELSE 0 END) AS err_cnt
+        FROM pipeline_spans
+        WHERE started_at >= ?
+        GROUP BY stage`,
       )
       .all(cutoff) as Array<{
       stage: string;
-      duration_ms: number;
-      status: string;
+      cnt: number;
+      avg_ms: number;
+      max_ms: number;
+      ok_cnt: number;
+      cache_cnt: number;
+      timeout_cnt: number;
+      aborted_cnt: number;
+      err_cnt: number;
     }>;
 
-    const grouped = new Map<
-      string,
-      {
-        durations: number[];
-        ok: number;
-        cacheHit: number;
-        error: number;
-        timeout: number;
-        aborted: number;
-      }
-    >();
+    // Compute exact p50 / p95 via indexed OFFSET queries (O(1) memory per stage)
+    const nthDurationStmt = this.db.prepare(
+      `SELECT duration_ms
+       FROM pipeline_spans
+       WHERE stage = ? AND started_at >= ?
+       ORDER BY duration_ms ASC
+       LIMIT 1 OFFSET ?`,
+    );
 
-    for (const row of spanRows) {
-      const g = grouped.get(row.stage) ?? {
-        durations: [],
-        ok: 0,
-        cacheHit: 0,
-        error: 0,
-        timeout: 0,
-        aborted: 0,
-      };
-      g.durations.push(row.duration_ms);
-      if (row.status === 'ok') g.ok += 1;
-      else if (row.status === 'cache_hit') g.cacheHit += 1;
-      else if (row.status === 'timeout') g.timeout += 1;
-      else if (row.status === 'aborted') g.aborted += 1;
-      else g.error += 1;
-      grouped.set(row.stage, g);
-    }
-
-    const stages = Array.from(grouped.entries())
-      .map(([stage, g]) => {
-        g.durations.sort((a, b) => a - b);
-        const avg =
-          g.durations.reduce((sum, v) => sum + v, 0) /
-          Math.max(1, g.durations.length);
+    const stages = stageAggRows
+      .map((row) => {
+        const p50Idx = Math.max(0, Math.floor((row.cnt - 1) * 0.5));
+        const p95Idx = Math.max(0, Math.floor((row.cnt - 1) * 0.95));
+        const p50 = (
+          nthDurationStmt.get(row.stage, cutoff, p50Idx) as
+            | { duration_ms: number }
+            | undefined
+        )?.duration_ms;
+        const p95 = (
+          nthDurationStmt.get(row.stage, cutoff, p95Idx) as
+            | { duration_ms: number }
+            | undefined
+        )?.duration_ms;
         return {
-          stage,
-          count: g.durations.length,
-          avgMs: Math.round(avg * 100) / 100,
-          p50Ms: percentile(g.durations, 0.5),
-          p95Ms: percentile(g.durations, 0.95),
-          maxMs: g.durations[g.durations.length - 1] ?? 0,
+          stage: row.stage,
+          count: row.cnt,
+          avgMs: row.avg_ms,
+          p50Ms: p50 !== undefined ? Math.round(p50 * 100) / 100 : null,
+          p95Ms: p95 !== undefined ? Math.round(p95 * 100) / 100 : null,
+          maxMs: row.max_ms,
           statuses: {
-            ok: g.ok,
-            cache_hit: g.cacheHit,
-            error: g.error,
-            timeout: g.timeout,
-            aborted: g.aborted,
+            ok: row.ok_cnt,
+            cache_hit: row.cache_cnt,
+            error: row.err_cnt,
+            timeout: row.timeout_cnt,
+            aborted: row.aborted_cnt,
           },
         };
       })
@@ -1070,15 +1358,33 @@ export class SqliteTelemetrySink implements TelemetrySink {
     const clampedDays = Math.max(1, Math.min(365, Math.round(days)));
     const cutoff = this.now() - clampedDays * DAY_MS;
 
-    const events = this.db
+    // SQL GROUP BY for top-level counts
+    const typeCounts = this.db
+      .prepare(
+        `SELECT event_type, COUNT(*) AS cnt
+         FROM client_events
+         WHERE created_at >= ?
+         GROUP BY event_type`,
+      )
+      .all(cutoff) as Array<{ event_type: string; cnt: number }>;
+
+    const countsByType: Record<string, number> = {};
+    let totalClientEvents = 0;
+    for (const row of typeCounts) {
+      countsByType[row.event_type] = row.cnt;
+      totalClientEvents += row.cnt;
+    }
+
+    // Only scan payload_json for the subset of event types that need field extraction
+    const detailRows = this.db
       .prepare(
         `SELECT event_type, payload_json
          FROM client_events
-         WHERE created_at >= ?`,
+         WHERE created_at >= ?
+           AND event_type IN ('outbound_click', 'vibe_picker_action', 'filter_change', 'mobile_tab_switch', 'location_method')`,
       )
       .all(cutoff) as Array<{ event_type: string; payload_json: string }>;
 
-    const countsByType: Record<string, number> = {};
     const outboundByTarget: Record<string, number> = { maps: 0, menu: 0 };
     const outboundByRank: Record<string, number> = {};
     const vibeActions: Record<string, number> = {};
@@ -1086,10 +1392,8 @@ export class SqliteTelemetrySink implements TelemetrySink {
     const mobileTabs: Record<string, number> = { list: 0, map: 0 };
     const locationMethods: Record<string, number> = {};
 
-    for (const ev of events) {
-      countsByType[ev.event_type] = (countsByType[ev.event_type] ?? 0) + 1;
+    for (const ev of detailRows) {
       const p = safeJsonParse<Record<string, unknown>>(ev.payload_json, {});
-
       if (ev.event_type === 'outbound_click') {
         const target = String(p.target ?? 'other');
         outboundByTarget[target] = (outboundByTarget[target] ?? 0) + 1;
@@ -1114,7 +1418,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
     return {
       windowDays: clampedDays,
-      totalClientEvents: events.length,
+      totalClientEvents,
       countsByType,
       outboundByTarget,
       outboundByRank,
@@ -1137,6 +1441,10 @@ export class SqliteTelemetrySink implements TelemetrySink {
 
     const where: string[] = ['s.created_at >= ?'];
     const params: Array<string | number> = [cutoff];
+
+    if (options.includeMock === false) {
+      where.push('s.mock_mode = 0');
+    }
 
     if (options.query && options.query.trim()) {
       where.push('(s.query_raw LIKE ? OR s.query_norm LIKE ?)');
@@ -1292,12 +1600,18 @@ export class SqliteTelemetrySink implements TelemetrySink {
       ).cnt,
     };
 
+    const lastBackupAtRaw = this.getMeta('last_backup_at');
+    const lastBackupAt = lastBackupAtRaw ? Number(lastBackupAtRaw) : null;
+
     return {
       dbPath: this.dbPath,
       storageMb: this.getStorageSizeMb(),
+      activeDbMb:
+        Math.round((this.getActiveDbBytes() / (1024 * 1024)) * 100) / 100,
       maxDbMb: Math.round(this.maxDbBytes / (1024 * 1024)),
       bufferedEvents: this.buffer.length,
       droppedEventsTotal: this.droppedEventsTotal,
+      lastBackupAt: Number.isFinite(lastBackupAt) ? lastBackupAt : null,
       tableCounts,
       snapshots,
     };

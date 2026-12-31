@@ -891,7 +891,10 @@ export class LocalMenuIndex {
           canonicalTitle = lruHit.canonicalTitle;
           queryVector = lruHit.queryVector;
           hydeCacheHit = true;
-          recordSpan('tier0.hyde', 0, 'cache_hit', { layer: 'lru', needsHyde });
+          recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+            layer: 'lru',
+            needsHyde,
+          });
         } else {
           const dbHit = await params.cache.getHydeEntry(
             cacheKey,
@@ -902,7 +905,10 @@ export class LocalMenuIndex {
             canonicalTitle = dbHit.canonicalTitle;
             queryVector = dbHit.queryVector;
             hydeCacheHit = true;
-            recordSpan('tier0.hyde', 0, 'cache_hit', { layer: 'sqlite', needsHyde });
+            recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+              layer: 'sqlite',
+              needsHyde,
+            });
             this.setInLru(cacheKey, {
               hydeText: dbHit.hydeText,
               canonicalTitle: dbHit.canonicalTitle,
@@ -1394,7 +1400,7 @@ export class LocalMenuIndex {
 
     recordTier0Signals({
       hydeUsed: Boolean(hydeText),
-      hydeCacheHit,
+      hydeCacheHit: needsHyde && hydeCacheHit,
       vectorUsed: usedVector,
       localIndexMs: performance.now() - start,
     });

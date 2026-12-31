@@ -106,6 +106,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
   const pendingVibeSearchIdRef = useRef<string | null>(null);
+  const stateRef = useRef<DishSearchState>(INITIAL_STATE);
+  stateRef.current = state;
   const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
     localIndexStatus,
   );
@@ -288,16 +290,18 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       es.onerror = () => {
         es.close();
         eventSourceRef.current = null;
+        const snapshot = stateRef.current;
+        if (!snapshot.loading && !snapshot.loadingMore) return;
+        trackClientEvent(
+          'sse_client_error',
+          {
+            append,
+            receivedCount: snapshot.restaurants.length,
+          },
+          activeSearchIdRef.current,
+        );
         setState((prev) => {
           if (!prev.loading && !prev.loadingMore) return prev;
-          trackClientEvent(
-            'sse_client_error',
-            {
-              append,
-              receivedCount: prev.restaurants.length,
-            },
-            activeSearchIdRef.current,
-          );
           return {
             ...prev,
             loading: false,
@@ -321,7 +325,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   const search = useCallback(
     async (
       params: ActiveSearchParams,
-      options: { refreshExpand?: boolean } = {},
+      options: { refreshExpand?: boolean; searchId?: string } = {},
     ) => {
       if (pendingVibeSearchIdRef.current && !options.refreshExpand) {
         trackClientEvent(
@@ -334,7 +338,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
 
       closeStream();
       lastParamsRef.current = params;
-      const searchId = createClientSearchId();
+      const searchId = options.searchId ?? createClientSearchId();
       activeSearchIdRef.current = searchId;
 
       const inLocalBounds =
@@ -458,26 +462,25 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   );
 
   const selectDishChip = useCallback((chipId: string | null) => {
-    setState((prev) => {
-      const nextId = prev.activeDishChipId === chipId ? null : chipId;
-      const chip = chipId
-        ? prev.groundedChips.find((c) => c.id === chipId)
-        : null;
-      trackClientEvent(
-        'dish_chip_click',
-        {
-          chipId: nextId,
-          label: chip?.label ?? 'All',
-          active: nextId !== null,
-          restaurantCount: chip?.restaurantCount ?? prev.restaurants.length,
-        },
-        prev.searchId,
-      );
-      return {
-        ...prev,
-        activeDishChipId: nextId,
-      };
-    });
+    const snapshot = stateRef.current;
+    const nextId = snapshot.activeDishChipId === chipId ? null : chipId;
+    const chip = chipId
+      ? snapshot.groundedChips.find((c) => c.id === chipId)
+      : null;
+    trackClientEvent(
+      'dish_chip_click',
+      {
+        chipId: nextId,
+        label: chip?.label ?? 'All',
+        active: nextId !== null,
+        restaurantCount: chip?.restaurantCount ?? snapshot.restaurants.length,
+      },
+      snapshot.searchId,
+    );
+    setState((prev) => ({
+      ...prev,
+      activeDishChipId: prev.activeDishChipId === chipId ? null : chipId,
+    }));
   }, []);
 
   const toggleVibeDish = useCallback((dish: string) => {

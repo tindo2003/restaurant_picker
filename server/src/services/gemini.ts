@@ -48,6 +48,7 @@ export async function invokeGeminiTextJson<T>(
       },
     });
     const text = response.text ?? '';
+    const parsed = extractJsonFromText<T>(text);
     recordApiUsage({
       provider: 'gemini',
       operation: 'text_json',
@@ -57,9 +58,10 @@ export async function invokeGeminiTextJson<T>(
       requestUnits: 1,
       estCostUsd: estimateGeminiCostUsd(false, 1),
       latencyMs: performance.now() - startedAt,
-      status: 'ok',
+      status: parsed !== null ? 'ok' : 'error',
+      errorMessage: parsed !== null ? null : 'invalid_json_output',
     });
-    return extractJsonFromText<T>(text);
+    return parsed;
   } catch (error) {
     recordApiUsage({
       provider: 'gemini',

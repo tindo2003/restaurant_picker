@@ -1,9 +1,14 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createGzip } from 'node:zlib';
-import { PutObjectCommand, S3Client } from '@aws-sdk/client-s3';
+import {
+  CopyObjectCommand,
+  PutObjectCommand,
+  S3Client,
+} from '@aws-sdk/client-s3';
 import { config } from '../config.js';
 import type { TelemetryBackupResult } from './types.js';
 
@@ -16,9 +21,16 @@ export interface S3BackupAdapter {
   putObject(params: {
     bucket: string;
     key: string;
-    body: Buffer;
+    body: Readable;
+    contentLength: number;
     contentType: string;
-    contentEncoding?: string;
+    signal?: AbortSignal;
+  }): Promise<void>;
+  copyObject(params: {
+    bucket: string;
+    sourceKey: string;
+    destinationKey: string;
+    contentType: string;
     signal?: AbortSignal;
   }): Promise<void>;
   destroy?(): void;
@@ -49,6 +61,14 @@ export function parseS3BackupPrefix(uri: string): ParsedS3Prefix {
   return { bucket, prefix };
 }
 
+function encodeCopySource(bucket: string, key: string): string {
+  const encodedKey = key
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `${encodeURIComponent(bucket)}/${encodedKey}`;
+}
+
 function createAwsS3BackupAdapter(region: string): S3BackupAdapter {
   const client = new S3Client({
     region,
@@ -61,8 +81,20 @@ function createAwsS3BackupAdapter(region: string): S3BackupAdapter {
           Bucket: params.bucket,
           Key: params.key,
           Body: params.body,
+          ContentLength: params.contentLength,
           ContentType: params.contentType,
-          ContentEncoding: params.contentEncoding,
+        }),
+        { abortSignal: params.signal },
+      );
+    },
+    async copyObject(params) {
+      await client.send(
+        new CopyObjectCommand({
+          Bucket: params.bucket,
+          Key: params.destinationKey,
+          CopySource: encodeCopySource(params.bucket, params.sourceKey),
+          ContentType: params.contentType,
+          MetadataDirective: 'REPLACE',
         }),
         { abortSignal: params.signal },
       );
@@ -79,9 +111,9 @@ function formatUtcDate(d: Date): string {
 
 /**
  * Creates a transactionally consistent SQLite snapshot via `VACUUM INTO`,
- * gzip-compresses it to a temporary file, and uploads both a dated daily snapshot
- * (`telemetry-YYYY-MM-DD.db.gz`) and a rolling pointer (`telemetry-latest.db.gz`)
- * to S3. Always fail-open and cleans up temp files.
+ * gzip-compresses it to a temporary file, streams the `.db.gz` directly from disk
+ * (zero full-file RAM buffer) to S3 (`telemetry-YYYY-MM-DD.db.gz`), and copies it
+ * server-side to `telemetry-latest.db.gz` via `CopyObjectCommand`.
  */
 export async function backupTelemetryDbToS3(
   options: BackupTelemetryOptions,
@@ -132,28 +164,31 @@ export async function backupTelemetryDbToS3(
       { signal: controller.signal },
     );
 
-    const gzBody = await fs.promises.readFile(gzSnapshotPath);
+    const gzStat = await fs.promises.stat(gzSnapshotPath);
     const datedKey = `${prefix}telemetry-${formatUtcDate(now)}.db.gz`;
     const latestKey = `${prefix}telemetry-latest.db.gz`;
 
+    const readStream = fs.createReadStream(gzSnapshotPath);
     await adapter.putObject({
       bucket,
       key: datedKey,
-      body: gzBody,
+      body: readStream,
+      contentLength: gzStat.size,
       contentType: 'application/gzip',
       signal: controller.signal,
     });
-    await adapter.putObject({
+
+    await adapter.copyObject({
       bucket,
-      key: latestKey,
-      body: gzBody,
+      sourceKey: datedKey,
+      destinationKey: latestKey,
       contentType: 'application/gzip',
       signal: controller.signal,
     });
 
     const elapsedMs = Date.now() - startedAt;
     console.log(
-      `[telemetry-backup] Uploaded ${(gzBody.length / 1024).toFixed(1)} KB snapshot to s3://${bucket}/${datedKey} (${elapsedMs} ms)`,
+      `[telemetry-backup] Streamed ${(gzStat.size / 1024).toFixed(1)} KB snapshot to s3://${bucket}/${datedKey} + copied latest (${elapsedMs} ms)`,
     );
 
     return {
@@ -161,7 +196,7 @@ export async function backupTelemetryDbToS3(
       bucket,
       key: datedKey,
       latestKey,
-      bytesUploaded: gzBody.length,
+      bytesUploaded: gzStat.size,
       elapsedMs,
       timestamp: Date.now(),
     };

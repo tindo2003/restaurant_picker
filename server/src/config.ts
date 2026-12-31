@@ -190,6 +190,14 @@ export const config = {
     process.env.TELEMETRY_STDOUT_JSONL,
     process.env.NODE_ENV === 'production',
   ),
+  trustProxy: ((): boolean | number => {
+    const raw = (process.env.TRUST_PROXY ?? '').trim().toLowerCase();
+    if (!raw) return 1;
+    if (raw === 'false' || raw === '0' || raw === 'off' || raw === 'no') return false;
+    if (raw === 'true' || raw === 'on' || raw === 'yes') return true;
+    const hops = Number.parseInt(raw, 10);
+    return Number.isFinite(hops) && hops > 0 ? hops : 1;
+  })(),
   clientDistDir: path.join(repoRoot, 'client', 'dist'),
   fetchTimeoutMs: 4500,
   placesTimeoutMs: 10_000,

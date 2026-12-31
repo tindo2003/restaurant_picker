@@ -247,6 +247,10 @@ export async function extractDishFromMenuMedia(params: {
     const response = await getClient().send(command, { abortSignal: signal });
     const inputTokens = response.usage?.inputTokens ?? 0;
     const outputTokens = response.usage?.outputTokens ?? 0;
+    const text = (response.output?.message?.content ?? [])
+      .map((block) => ('text' in block && block.text ? block.text : ''))
+      .join('\n');
+    const parsed = extractJsonFromText<BedrockMenuOcrResult>(text);
     recordApiUsage({
       provider: 'bedrock',
       operation: 'menu_ocr',
@@ -260,13 +264,11 @@ export async function extractDishFromMenuMedia(params: {
         outputTokens,
       }),
       latencyMs: performance.now() - startedAt,
-      status: 'ok',
+      status: parsed !== null ? 'ok' : 'error',
+      errorMessage: parsed !== null ? null : 'invalid_json_output',
     });
-    const text = (response.output?.message?.content ?? [])
-      .map((block) => ('text' in block && block.text ? block.text : ''))
-      .join('\n');
 
-    return extractJsonFromText<BedrockMenuOcrResult>(text);
+    return parsed;
   } catch (error) {
     recordApiUsage({
       provider: 'bedrock',
@@ -588,7 +590,6 @@ export async function verifyBatchWithBedrockGrounding(params: {
           : 'error',
       retries,
       errorMessage: error instanceof Error ? error.message : String(error),
-      usedNovaGrounding: true,
     });
     if (!params.signal?.aborted) {
       console.warn(

@@ -200,7 +200,8 @@ export function recordTier0Signals(signals: {
   if (signals.hydeCacheHit) ctx.hydeCacheHit = true;
   if (signals.vectorUsed) ctx.vectorUsed = true;
   if (signals.localIndexMs !== undefined) {
-    ctx.localIndexMs = Math.round(signals.localIndexMs * 100) / 100;
+    ctx.localIndexMs =
+      Math.round(((ctx.localIndexMs ?? 0) + signals.localIndexMs) * 100) / 100;
   }
 }
 

@@ -11,19 +11,120 @@ import { getLocalMenuIndex } from '../services/localMenuIndex.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
 import {
   createTelemetryContext,
+  generateSearchId,
   roundCoarseCoord,
   runWithTelemetryContext,
   sanitizeId,
+  type TelemetryRequestContext,
 } from '../telemetry/context.js';
+import { roundUsd } from '../telemetry/pricing.js';
 import {
   decrementActiveSseStreams,
+  getSqliteTelemetrySink,
   getTelemetrySink,
   incrementActiveSseStreams,
 } from '../telemetry/sink.js';
-import type { TelemetrySearchSource } from '../telemetry/types.js';
+import type {
+  TelemetryCacheTable,
+  TelemetrySearchSource,
+} from '../telemetry/types.js';
 import { normalizeText } from '../utils/text.js';
 
 export const searchRouter = Router();
+
+interface ExpandTelemetryCarryOver {
+  recordedAt: number;
+  estCostUsd: number;
+  bedrockCalls: number;
+  bedrockInputTokens: number;
+  bedrockOutputTokens: number;
+  geminiCalls: number;
+  cacheHits: number;
+  cacheMisses: number;
+  cacheBreakdown: Partial<
+    Record<TelemetryCacheTable, { hits: number; misses: number }>
+  >;
+}
+
+const EXPAND_CARRYOVER_TTL_MS = 15 * 60 * 1000;
+const EXPAND_CARRYOVER_MAX_ENTRIES = 500;
+const expandCarryOver = new Map<string, ExpandTelemetryCarryOver>();
+
+function storeExpandCarryOver(ctx: TelemetryRequestContext): void {
+  const now = Date.now();
+  // Prune expired or oldest entries when bounded cap is approached
+  if (expandCarryOver.size >= EXPAND_CARRYOVER_MAX_ENTRIES) {
+    for (const [key, val] of expandCarryOver.entries()) {
+      if (now - val.recordedAt > EXPAND_CARRYOVER_TTL_MS) {
+        expandCarryOver.delete(key);
+      }
+    }
+    if (expandCarryOver.size >= EXPAND_CARRYOVER_MAX_ENTRIES) {
+      const oldestKey = expandCarryOver.keys().next().value;
+      if (oldestKey) expandCarryOver.delete(oldestKey);
+    }
+  }
+
+  const prev = expandCarryOver.get(ctx.searchId);
+  const mergedBreakdown: Partial<
+    Record<TelemetryCacheTable, { hits: number; misses: number }>
+  > = { ...(prev?.cacheBreakdown ?? {}) };
+  for (const [tbl, counts] of Object.entries(ctx.cacheBreakdown) as Array<
+    [TelemetryCacheTable, { hits: number; misses: number }]
+  >) {
+    const existing = mergedBreakdown[tbl] ?? { hits: 0, misses: 0 };
+    mergedBreakdown[tbl] = {
+      hits: existing.hits + counts.hits,
+      misses: existing.misses + counts.misses,
+    };
+  }
+
+  expandCarryOver.set(ctx.searchId, {
+    recordedAt: now,
+    estCostUsd: roundUsd((prev?.estCostUsd ?? 0) + ctx.estCostUsd),
+    bedrockCalls: (prev?.bedrockCalls ?? 0) + ctx.bedrockCalls,
+    bedrockInputTokens: (prev?.bedrockInputTokens ?? 0) + ctx.bedrockInputTokens,
+    bedrockOutputTokens: (prev?.bedrockOutputTokens ?? 0) + ctx.bedrockOutputTokens,
+    geminiCalls: (prev?.geminiCalls ?? 0) + ctx.geminiCalls,
+    cacheHits: (prev?.cacheHits ?? 0) + ctx.cacheHits,
+    cacheMisses: (prev?.cacheMisses ?? 0) + ctx.cacheMisses,
+    cacheBreakdown: mergedBreakdown,
+  });
+}
+
+function applyExpandCarryOver(ctx: TelemetryRequestContext): void {
+  const entry = expandCarryOver.get(ctx.searchId);
+  if (!entry) return;
+  expandCarryOver.delete(ctx.searchId);
+  if (Date.now() - entry.recordedAt > EXPAND_CARRYOVER_TTL_MS) return;
+
+  ctx.estCostUsd = roundUsd(ctx.estCostUsd + entry.estCostUsd);
+  ctx.bedrockCalls += entry.bedrockCalls;
+  ctx.bedrockInputTokens += entry.bedrockInputTokens;
+  ctx.bedrockOutputTokens += entry.bedrockOutputTokens;
+  ctx.geminiCalls += entry.geminiCalls;
+  ctx.cacheHits += entry.cacheHits;
+  ctx.cacheMisses += entry.cacheMisses;
+
+  for (const [tbl, counts] of Object.entries(entry.cacheBreakdown) as Array<
+    [TelemetryCacheTable, { hits: number; misses: number }]
+  >) {
+    const existing = ctx.cacheBreakdown[tbl] ?? { hits: 0, misses: 0 };
+    ctx.cacheBreakdown[tbl] = {
+      hits: existing.hits + counts.hits,
+      misses: existing.misses + counts.misses,
+    };
+  }
+}
+
+function resolveNonCollidingSearchId(incoming: string | null): string {
+  if (!incoming) return generateSearchId();
+  const sqlite = getSqliteTelemetrySink();
+  if (sqlite && sqlite.hasSearchRun(incoming)) {
+    return generateSearchId();
+  }
+  return incoming;
+}
 
 function parseDishesParam(raw: unknown): string[] {
   if (!raw) return [];
@@ -60,12 +161,12 @@ searchRouter.get('/expand', async (req, res) => {
   }
 
   const telemetryCtx = createTelemetryContext({
-    searchId: incomingSearchId,
+    searchId: resolveNonCollidingSearchId(incomingSearchId),
     sessionId,
   });
 
   const abortController = new AbortController();
-  req.on('close', () => {
+  res.on('close', () => {
     if (!res.writableEnded) {
       abortController.abort();
     }
@@ -117,6 +218,7 @@ searchRouter.get('/expand', async (req, res) => {
       for (const span of telemetryCtx.spans) {
         sink.recordSpan(span);
       }
+      storeExpandCarryOver(telemetryCtx);
     }
   });
 });
@@ -157,9 +259,11 @@ searchRouter.get('/search', async (req, res) => {
 
   const normalizedRadius = Number.isNaN(radiusMiles) ? 5 : radiusMiles;
   const telemetryCtx = createTelemetryContext({
-    searchId: incomingSearchId,
+    searchId: resolveNonCollidingSearchId(incomingSearchId),
     sessionId,
   });
+  // Fold in any Bedrock/cache costs incurred during the preceding /api/expand step for this searchId
+  applyExpandCarryOver(telemetryCtx);
 
   // Configure Server-Sent Events headers
   res.setHeader('Content-Type', 'text/event-stream');
@@ -170,7 +274,7 @@ searchRouter.get('/search', async (req, res) => {
   incrementActiveSseStreams();
   const abortController = new AbortController();
   let aborted = false;
-  req.on('close', () => {
+  res.on('close', () => {
     if (!res.writableEnded) {
       aborted = true;
       abortController.abort();

@@ -9,6 +9,9 @@ import type {
 } from './types.js';
 
 const SNAPSHOT_INTERVAL_MS = 15 * 60 * 1000; // 15 minutes
+const BACKUP_CHECK_INTERVAL_MS = 60 * 60 * 1000; // Check hourly against persisted last_backup_at
+const STARTUP_BACKUP_CHECK_DELAY_MS = 2 * 60 * 1000; // Check 2m after startup so restarts don't skip backups
+const LAST_BACKUP_META_KEY = 'last_backup_at';
 
 const noopSink: TelemetrySink = {
   recordSearchRun() {},
@@ -26,7 +29,8 @@ const noopSink: TelemetrySink = {
 let activeSink: TelemetrySink = noopSink;
 let sqliteSink: SqliteTelemetrySink | null = null;
 let snapshotTimer: NodeJS.Timeout | null = null;
-let backupTimer: NodeJS.Timeout | null = null;
+let backupCheckTimer: NodeJS.Timeout | null = null;
+let startupBackupTimer: NodeJS.Timeout | null = null;
 let activeSseStreams = 0;
 let lastBackupResult: TelemetryBackupResult | null = null;
 let backupInFlight: Promise<TelemetryBackupResult> | null = null;
@@ -81,6 +85,18 @@ export function getLastBackupResult(): TelemetryBackupResult | null {
   return lastBackupResult;
 }
 
+export function isBackupDue(
+  sink: SqliteTelemetrySink,
+  intervalHours = config.telemetryS3BackupIntervalHours,
+  nowMs = Date.now(),
+): boolean {
+  const raw = sink.getMeta(LAST_BACKUP_META_KEY);
+  if (!raw) return true;
+  const lastAt = Number(raw);
+  if (!Number.isFinite(lastAt)) return true;
+  return nowMs - lastAt >= intervalHours * 60 * 60 * 1000;
+}
+
 export async function triggerTelemetryS3Backup(): Promise<TelemetryBackupResult> {
   if (!sqliteSink) {
     return {
@@ -102,6 +118,9 @@ export async function triggerTelemetryS3Backup(): Promise<TelemetryBackupResult>
   })
     .then((result) => {
       lastBackupResult = result;
+      if (result.status === 'uploaded') {
+        sinkRef.setMeta(LAST_BACKUP_META_KEY, String(result.timestamp));
+      }
       return result;
     })
     .finally(() => {
@@ -109,6 +128,13 @@ export async function triggerTelemetryS3Backup(): Promise<TelemetryBackupResult>
     });
 
   return backupInFlight;
+}
+
+async function runScheduledBackupIfDue(): Promise<void> {
+  if (!sqliteSink || !config.telemetryS3BackupUri) return;
+  if (isBackupDue(sqliteSink)) {
+    await triggerTelemetryS3Backup();
+  }
 }
 
 export function initTelemetry(): TelemetrySink {
@@ -132,13 +158,19 @@ export function initTelemetry(): TelemetrySink {
   }, SNAPSHOT_INTERVAL_MS);
   snapshotTimer.unref();
 
-  // Schedule periodic S3 snapshot backups when TELEMETRY_S3_BACKUP_URI is configured
+  // Check hourly (plus shortly after startup) against persisted `last_backup_at` so
+  // frequent server restarts/deploys never starve scheduled S3 backups.
   if (config.telemetryS3BackupUri) {
-    const intervalMs = config.telemetryS3BackupIntervalHours * 60 * 60 * 1000;
-    backupTimer = setInterval(() => {
-      void triggerTelemetryS3Backup();
-    }, intervalMs);
-    backupTimer.unref();
+    startupBackupTimer = setTimeout(() => {
+      void runScheduledBackupIfDue();
+    }, STARTUP_BACKUP_CHECK_DELAY_MS);
+    startupBackupTimer.unref();
+
+    backupCheckTimer = setInterval(() => {
+      void runScheduledBackupIfDue();
+    }, BACKUP_CHECK_INTERVAL_MS);
+    backupCheckTimer.unref();
+
     console.log(
       `[telemetry] SQLite sink ready at ${sqliteSink.dbPath} | S3 backup enabled (${config.telemetryS3BackupUri}, every ${config.telemetryS3BackupIntervalHours}h)`,
     );
@@ -164,14 +196,26 @@ export function setTelemetrySink(sink: TelemetrySink | null): void {
   sqliteSink = sink instanceof SqliteTelemetrySink ? sink : null;
 }
 
+export async function waitForInFlightBackup(timeoutMs = 3000): Promise<void> {
+  if (!backupInFlight) return;
+  await Promise.race([
+    backupInFlight.then(() => undefined).catch(() => undefined),
+    new Promise<void>((resolve) => setTimeout(resolve, timeoutMs)),
+  ]);
+}
+
 export function shutdownTelemetry(): void {
   if (snapshotTimer) {
     clearInterval(snapshotTimer);
     snapshotTimer = null;
   }
-  if (backupTimer) {
-    clearInterval(backupTimer);
-    backupTimer = null;
+  if (backupCheckTimer) {
+    clearInterval(backupCheckTimer);
+    backupCheckTimer = null;
+  }
+  if (startupBackupTimer) {
+    clearTimeout(startupBackupTimer);
+    startupBackupTimer = null;
   }
   if (sqliteSink) {
     sqliteSink.close();

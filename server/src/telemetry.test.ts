@@ -380,15 +380,124 @@ describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
     }
   });
 
-  it('creates a consistent VACUUM INTO gzipped snapshot and uploads dated + latest keys to S3', async () => {
+  it('preserves daily_rollups click counts after client_events age past 30d and surfaces rollups in 365d overview', () => {
+    let clockMs = Date.UTC(2026, 0, 10, 15, 30, 0); // 2026-01-10T15:30:00Z
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      enableTimers: false,
+      now: () => clockMs,
+      searchRetentionDays: 90,
+      eventRetentionDays: 30,
+      rollupRetentionDays: 365,
+    });
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'day1-s1',
+          createdAt: clockMs - 1000,
+          estCostUsd: 0.05,
+        }),
+      );
+      sink.recordClientEvent({
+        createdAt: clockMs,
+        sessionId: 'sess-day1',
+        searchId: 'day1-s1',
+        eventType: 'outbound_click',
+        payload: { target: 'maps', rank: 1 },
+      });
+      sink.recordClientEvent({
+        createdAt: clockMs,
+        sessionId: 'sess-day1',
+        searchId: 'day1-s1',
+        eventType: 'refresh_live_click',
+        payload: {},
+      });
+
+      // Prune on Day 1: rollup captures clicks
+      sink.pruneAndRollup();
+
+      // Advance 35 days (past 30d client_events retention, within 90d search_runs retention)
+      clockMs += 35 * 24 * 60 * 60 * 1000;
+      sink.pruneAndRollup();
+      // Run a second prune cycle after client_events are gone -> must NOT wipe outbound_clicks to 0
+      sink.pruneAndRollup();
+
+      // Advance past 90d search_runs retention (100 days total)
+      clockMs += 65 * 24 * 60 * 60 * 1000;
+      sink.pruneAndRollup();
+
+      // Raw search_runs & client_events for Day 1 are pruned, but 365d overview surfaces daily_rollups
+      expect(sink.getSearchDetail('day1-s1')).toBeNull();
+      const ov365 = sink.getOverview(365);
+      expect(ov365.totalSearches).toBe(1);
+      expect(ov365.quality.outboundClicks).toBe(1);
+      expect(ov365.quality.refreshLiveCount).toBe(1);
+      expect(ov365.cost.totalCostUsd).toBe(0.05);
+      expect(ov365.dailySeries.some((d) => d.day === '2026-01-10' && d.outboundClicks === 1)).toBe(true);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('prevents overwriting historical search_runs via INSERT OR IGNORE and excludes mock runs by default', () => {
+    const sink = new SqliteTelemetrySink({ dbPath: ':memory:', enableTimers: false });
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({ searchId: 'immutable-1', queryRaw: 'original query' }),
+      );
+      sink.recordSearchRun(
+        makeSearchRun({ searchId: 'immutable-1', queryRaw: 'overwritten query' }),
+      );
+      sink.recordSearchRun(
+        makeSearchRun({ searchId: 'mock-run-1', mockMode: true, searchSource: 'mock' }),
+      );
+      // Out-of-window / orphan refresh_live_click should never inflate refreshLiveRate > 1
+      sink.recordClientEvent({
+        createdAt: Date.now(),
+        sessionId: 'sess-orphan',
+        searchId: 'non-existent-search',
+        eventType: 'refresh_live_click',
+        payload: {},
+      });
+
+      const detail = sink.getSearchDetail('immutable-1') as { run: { query_raw: string } };
+      expect(detail.run.query_raw).toBe('original query');
+      expect(sink.hasSearchRun('immutable-1')).toBe(true);
+
+      const liveOv = sink.getOverview(7, false);
+      expect(liveOv.totalSearches).toBe(1);
+      expect(liveOv.mockSearchesExcluded).toBe(1);
+      expect(liveOv.quality.refreshLiveRate).toBe(0);
+
+      const allOv = sink.getOverview(7, true);
+      expect(allOv.totalSearches).toBe(2);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('creates a worker-thread VACUUM INTO gzipped snapshot, streams PutObject, and uses CopyObject for latest', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-tel-s3-'));
     const dbPath = path.join(tmpDir, 'telemetry.db');
     const sink = new SqliteTelemetrySink({ dbPath, enableTimers: false });
     const uploaded = new Map<string, Buffer>();
+    let copyCalls = 0;
 
     const mockAdapter: S3BackupAdapter = {
       async putObject(params) {
-        uploaded.set(`${params.bucket}/${params.key}`, params.body);
+        const chunks: Buffer[] = [];
+        for await (const chunk of params.body) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        const buf = Buffer.concat(chunks);
+        expect(buf.length).toBe(params.contentLength);
+        uploaded.set(`${params.bucket}/${params.key}`, buf);
+      },
+      async copyObject(params) {
+        copyCalls += 1;
+        const src = uploaded.get(`${params.bucket}/${params.sourceKey}`);
+        expect(src).toBeDefined();
+        uploaded.set(`${params.bucket}/${params.destinationKey}`, src!);
       },
     };
 
@@ -398,14 +507,14 @@ describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
       );
 
       expect(
-        parseS3BackupPrefix('s3://dishmap-menu-index-236553837104/telemetry/backups/'),
+        parseS3BackupPrefix('s3://your-bucket/telemetry/backups/'),
       ).toEqual({
-        bucket: 'dishmap-menu-index-236553837104',
+        bucket: 'your-bucket',
         prefix: 'telemetry/backups/',
       });
 
       const res = await backupTelemetryDbToS3({
-        s3Uri: 's3://my-bucket/telemetry/backups',
+        s3Uri: 's3://your-bucket/telemetry/backups',
         now: new Date('2026-12-30T08:00:00Z'),
         createSnapshot: (targetPath) => sink.createConsistentSnapshot(targetPath),
         adapter: mockAdapter,
@@ -415,8 +524,9 @@ describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
       expect(res.key).toBe('telemetry/backups/telemetry-2026-12-30.db.gz');
       expect(res.latestKey).toBe('telemetry/backups/telemetry-latest.db.gz');
       expect(res.bytesUploaded).toBeGreaterThan(100);
+      expect(copyCalls).toBe(1);
 
-      const gzBuf = uploaded.get('my-bucket/telemetry/backups/telemetry-latest.db.gz');
+      const gzBuf = uploaded.get('your-bucket/telemetry/backups/telemetry-latest.db.gz');
       expect(gzBuf).toBeDefined();
 
       // Decompress and verify SQLite integrity
@@ -428,6 +538,11 @@ describe('SqliteTelemetrySink & S3 Snapshot Backup', () => {
         .get('snap-run-1') as { query_raw: string } | undefined;
       restoredDb.close();
       expect(row?.query_raw).toBe('bánh bèo');
+
+      // Persisted backup schedule metadata survives restarts
+      const nowMs = Date.now();
+      sink.setMeta('last_backup_at', String(nowMs));
+      expect(sink.getMeta('last_backup_at')).toBe(String(nowMs));
     } finally {
       sink.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
@@ -455,6 +570,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     setTelemetrySink(sink);
 
     const app = express();
+    app.set('trust proxy', 1);
     app.use(express.json({ limit: '64kb' }));
     app.use('/api', searchRouter);
     app.use(
@@ -472,7 +588,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     return `http://127.0.0.1:${port}`;
   }
 
-  it('validates POST /api/telemetry/events (JSON, text/plain sendBeacon, allowlist, size caps, rate limits)', async () => {
+  it('validates POST /api/telemetry/events atomically (JSON, text/plain sendBeacon, allowlist, size caps, rate limits)', async () => {
     const base = await startTestApp('secret-token-123', 6);
 
     // 1. application/json accepted
@@ -509,16 +625,21 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     });
     expect(okBeacon.status).toBe(202);
 
-    // 3. Invalid eventType rejected
-    const badType = await fetch(`${base}/api/telemetry/events`, {
+    // 3. Mixed valid + invalid event batch rejected atomically (0 events persisted from this batch!)
+    const beforeCount = sink!.getFunnel(7).totalClientEvents;
+    const badBatch = await fetch(`${base}/api/telemetry/events`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         sessionId: 'sess-http-1',
-        events: [{ eventType: 'not_in_allowlist', payload: {} }],
+        events: [
+          { eventType: 'mobile_tab_switch', payload: { tab: 'map' } },
+          { eventType: 'not_in_allowlist', payload: {} },
+        ],
       }),
     });
-    expect(badType.status).toBe(400);
+    expect(badBatch.status).toBe(400);
+    expect(sink!.getFunnel(7).totalClientEvents).toBe(beforeCount);
 
     // 4. > 25 events rejected
     const tooMany = await fetch(`${base}/api/telemetry/events`, {
@@ -580,7 +701,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     expect(req7.status).toBe(429);
   });
 
-  it('fails closed (503) when TELEMETRY_ADMIN_TOKEN is unset and enforces constant-time Bearer auth', async () => {
+  it('fails closed (503) when TELEMETRY_ADMIN_TOKEN is unset and enforces constant-time Bearer auth + security headers', async () => {
     expect(timingSafeTokenMatch('abc', 'abc')).toBe(true);
     expect(timingSafeTokenMatch('abc', 'abd')).toBe(false);
     expect(timingSafeTokenMatch('abc', 'abcd')).toBe(false);
@@ -593,6 +714,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     expect(unsetUi.status).toBe(503);
 
     // Restart with token set
+    server!.closeAllConnections?.();
     await new Promise<void>((resolve) => server!.close(() => resolve()));
     server = null;
     sink?.close();
@@ -616,15 +738,17 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
     const ov = (await goodAuth.json()) as { totalSearches: number };
     expect(ov.totalSearches).toBe(0);
 
-    // UI shell serves HTML with zero telemetry data embedded
+    // UI shell serves HTML with security headers and zero telemetry data embedded
     const uiRes = await fetch(`${baseAuth}/api/admin/telemetry/ui`);
     expect(uiRes.status).toBe(200);
+    expect(uiRes.headers.get('referrer-policy')).toBe('no-referrer');
+    expect(uiRes.headers.get('x-frame-options')).toBe('DENY');
     const html = await uiRes.text();
     expect(html).toContain('DishMap Telemetry');
     expect(html).toContain('TELEMETRY_ADMIN_TOKEN');
   });
 
-  it('records end-to-end mock SSE search run and correlates searchId with client outbound click', async () => {
+  it('records end-to-end mock SSE search run, blocks searchId overwrite on collision, and correlates outbound click', async () => {
     const prevMock = config.useMockData;
     config.useMockData = true;
     try {
@@ -649,6 +773,21 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
       expect(expEvent?.searchId).toBe(searchId);
       expect(doneEvent?.searchId).toBe(searchId);
 
+      // Re-sending the same searchId must mint a fresh server-side ID instead of overwriting
+      const retryRes = await fetch(
+        `${base}/api/search?q=${encodeURIComponent('phở')}&lat=37.3382&lng=-121.8863&radius=5&searchId=${searchId}&sessionId=${sessionId}&presetId=san-jose`,
+      );
+      expect(retryRes.status).toBe(200);
+      const retryRaw = await retryRes.text();
+      const retryEvents = retryRaw
+        .split('\n\n')
+        .map((chunk) => chunk.replace(/^data:\s*/, '').trim())
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { type: string; searchId?: string });
+      const retryDone = retryEvents.find((e) => e.type === 'done');
+      expect(retryDone?.searchId).toBeTruthy();
+      expect(retryDone?.searchId).not.toBe(searchId);
+
       // Post a correlated outbound click
       const clickRes = await fetch(`${base}/api/telemetry/events`, {
         method: 'POST',
@@ -666,7 +805,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
       });
       expect(clickRes.status).toBe(202);
 
-      // Inspect trace detail via Admin API
+      // Inspect original trace detail via Admin API (must remain intact with 'súp cua')
       const detailRes = await fetch(
         `${base}/api/admin/telemetry/searches/${searchId}`,
         {
@@ -678,6 +817,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
         run: {
           search_id: string;
           session_id: string;
+          query_raw: string;
           preset_id: string;
           ttfr_ms: number | null;
           total_ms: number;
@@ -687,6 +827,7 @@ describe('Telemetry HTTP Routes, Bearer Auth & End-to-End Mock SSE Search', () =
       };
 
       expect(detail.run.search_id).toBe(searchId);
+      expect(detail.run.query_raw).toBe('súp cua');
       expect(detail.run.session_id).toBe(sessionId);
       expect(detail.run.preset_id).toBe('san-jose');
       expect(detail.run.total_ms).toBeGreaterThanOrEqual(0);

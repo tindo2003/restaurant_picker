@@ -12,7 +12,7 @@ import { ProgressBanner } from './components/ProgressBanner';
 import { ResultList } from './components/ResultList';
 import { SearchBar } from './components/SearchBar';
 import { useDishSearch } from './hooks/useDishSearch';
-import { trackClientEvent } from './telemetry/telemetry';
+import { createClientSearchId, trackClientEvent } from './telemetry/telemetry';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -88,6 +88,7 @@ export function App() {
       overrideQuery?: string,
       overrideCoords?: { lat: number; lng: number },
       overridePresetId?: string | null,
+      overrideSearchId?: string,
     ) => {
       const q = (overrideQuery ?? query).trim();
       if (!q) return;
@@ -95,6 +96,7 @@ export function App() {
       setSelectedPlaceId(null);
       setShowUnverified(false);
 
+      const nextSearchId = overrideSearchId ?? createClientSearchId();
       let targetCoords = overrideCoords ?? coords;
       const effectivePresetId =
         overridePresetId !== undefined ? overridePresetId : activePresetId;
@@ -105,7 +107,7 @@ export function App() {
             `/api/geocode?q=${encodeURIComponent(locationText.trim())}`,
           );
           if (!res.ok) {
-            trackClientEvent('location_method', { method: 'geocode', status: 'error' }, state.searchId);
+            trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
             const err = (await res.json().catch(() => ({}))) as { error?: string };
             setGeoError(
               err.error || `Could not locate "${locationText}". Pick a Bay Area city or enter a valid address.`,
@@ -113,26 +115,29 @@ export function App() {
             return;
           }
           const geo = (await res.json()) as GeocodeResult;
-          trackClientEvent('location_method', { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea }, state.searchId);
+          trackClientEvent('location_method', { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea }, nextSearchId);
           targetCoords = { lat: geo.lat, lng: geo.lng };
           setCoords(targetCoords);
           setLocationText(geo.displayName);
         } catch {
-          trackClientEvent('location_method', { method: 'geocode', status: 'error' }, state.searchId);
+          trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
           setGeoError('Location lookup failed. Check your connection and try again.');
           return;
         }
       }
 
-      search({
-        query: q,
-        lat: targetCoords.lat,
-        lng: targetCoords.lng,
-        radiusMiles,
-        presetId: effectivePresetId,
-      });
+      search(
+        {
+          query: q,
+          lat: targetCoords.lat,
+          lng: targetCoords.lng,
+          radiusMiles,
+          presetId: effectivePresetId,
+        },
+        { searchId: nextSearchId },
+      );
     },
-    [activePresetId, coords, locationText, query, radiusMiles, search, state.searchId],
+    [activePresetId, coords, locationText, query, radiusMiles, search],
   );
 
   const handleSelectPreset = useCallback(
@@ -141,17 +146,18 @@ export function App() {
       setLocationText(preset.label);
       setCoords({ lat: preset.lat, lng: preset.lng });
       setGeoError(null);
-      trackClientEvent('location_method', { method: 'preset', presetId: preset.id, status: 'ok' }, state.searchId);
-      if (query.trim()) {
-        executeSearch(query, { lat: preset.lat, lng: preset.lng }, preset.id);
+      const nextSearchId = query.trim() ? createClientSearchId() : null;
+      trackClientEvent('location_method', { method: 'preset', presetId: preset.id, status: 'ok' }, nextSearchId);
+      if (query.trim() && nextSearchId) {
+        void executeSearch(query, { lat: preset.lat, lng: preset.lng }, preset.id, nextSearchId);
       }
     },
-    [executeSearch, query, state.searchId],
+    [executeSearch, query],
   );
 
   const handleUseMyLocation = useCallback(() => {
     if (!navigator.geolocation) {
-      trackClientEvent('location_method', { method: 'gps', status: 'unavailable' }, state.searchId);
+      trackClientEvent('location_method', { method: 'gps', status: 'unavailable' }, null);
       setGeoError('Browser geolocation is unavailable. Enter a Bay Area city or address.');
       return;
     }
@@ -167,19 +173,20 @@ export function App() {
         setActivePresetId('gps');
         setLocationText(`My Location (${nextCoords.lat}, ${nextCoords.lng})`);
         setLocatingGps(false);
-        trackClientEvent('location_method', { method: 'gps', status: 'ok' }, state.searchId);
-        if (query.trim()) {
-          executeSearch(query, nextCoords, 'gps');
+        const nextSearchId = query.trim() ? createClientSearchId() : null;
+        trackClientEvent('location_method', { method: 'gps', status: 'ok' }, nextSearchId);
+        if (query.trim() && nextSearchId) {
+          void executeSearch(query, nextCoords, 'gps', nextSearchId);
         }
       },
       () => {
         setLocatingGps(false);
-        trackClientEvent('location_method', { method: 'gps', status: 'error' }, state.searchId);
+        trackClientEvent('location_method', { method: 'gps', status: 'error' }, null);
         setGeoError('Could not access GPS location. Choose a Bay Area city or type your address.');
       },
       { enableHighAccuracy: false, timeout: 7000 },
     );
-  }, [executeSearch, query, state.searchId]);
+  }, [executeSearch, query]);
 
   const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
     useMemo(() => {
@@ -441,15 +448,13 @@ export function App() {
               onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'card')}
               showUnverified={showUnverified}
               onToggleUnverified={() => {
-                setShowUnverified((v) => {
-                  const next = !v;
-                  trackClientEvent(
-                    'unverified_toggle',
-                    { expanded: next, unverifiedCount: unverified.length },
-                    state.searchId,
-                  );
-                  return next;
-                });
+                const next = !showUnverified;
+                setShowUnverified(next);
+                trackClientEvent(
+                  'unverified_toggle',
+                  { expanded: next, unverifiedCount: unverified.length },
+                  state.searchId,
+                );
               }}
               hasMore={state.hasMore}
               remainingUnchecked={state.stats?.remainingUnchecked ?? 0}
