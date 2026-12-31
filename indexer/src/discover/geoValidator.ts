@@ -1,3 +1,4 @@
+import { resolveRestaurantState } from '../config.js';
 import { foldVietnameseD, safeParseStringArray } from '../db/fts.js';
 import type { MenuStore } from '../db/store.js';
 import type { RestaurantRecord } from '../types.js';
@@ -10,6 +11,9 @@ export interface GeoTarget {
   postal_code?: string | null;
   phone?: string | null;
   state?: string | null;
+  lat?: number | null;
+  lng?: number | null;
+  source?: string | null;
 }
 
 export type GeoVerdict = 'pass' | 'suspicious' | 'reject';
@@ -172,6 +176,10 @@ const FULL_STATE_NAME_TO_CODE: Record<string, string> = {
   wyoming: 'WY',
 };
 
+const STATE_CODE_TO_FULL_NAME: Record<string, string> = Object.fromEntries(
+  Object.entries(FULL_STATE_NAME_TO_CODE).map(([name, code]) => [code, name]),
+);
+
 const CANADIAN_PROVINCE_CODES = new Set([
   'ON',
   'BC',
@@ -186,12 +194,48 @@ const CANADIAN_PROVINCE_CODES = new Set([
 ]);
 
 /**
- * Unambiguous non-CA city / borough / metro tokens mapped to their state or province.
- * Deliberately excludes Bay Area / California city collisions (e.g. albany, ontario,
- * newark, richmond, fremont, saratoga, oakland, pasadena, glendale, san antonio)
+ * Unambiguous city / borough / metro tokens mapped to their state or province.
+ * Deliberately excludes cross-state city collisions (e.g. albany, ontario, newark,
+ * richmond, fremont, saratoga, oakland, pasadena, glendale, san antonio, fairfax)
  * and international cuisine names (hanoi, saigon, hue, tokyo, seoul, taipei, etc.).
  */
 const OUT_OF_STATE_CITY_TO_STATE: Record<string, string> = {
+  // CA (used when targetState !== 'CA', e.g. NY targets catching CA websites)
+  california: 'CA',
+  'los-angeles': 'CA',
+  losangeles: 'CA',
+  'los angeles': 'CA',
+  'san-francisco': 'CA',
+  sanfrancisco: 'CA',
+  'san francisco': 'CA',
+  'san-jose': 'CA',
+  sanjose: 'CA',
+  'san jose': 'CA',
+  'san-diego': 'CA',
+  sandiego: 'CA',
+  'san diego': 'CA',
+  sacramento: 'CA',
+  'beverly-hills': 'CA',
+  beverlyhills: 'CA',
+  'beverly hills': 'CA',
+  'santa-monica': 'CA',
+  santamonica: 'CA',
+  'santa monica': 'CA',
+  'silicon-valley': 'CA',
+  siliconvalley: 'CA',
+  'silicon valley': 'CA',
+  'bay-area': 'CA',
+  bayarea: 'CA',
+  'bay area': 'CA',
+  'orange-county': 'CA',
+  orangecounty: 'CA',
+  'orange county': 'CA',
+  cupertino: 'CA',
+  sunnyvale: 'CA',
+  anaheim: 'CA',
+  irvine: 'CA',
+  socal: 'CA',
+  norcal: 'CA',
   boston: 'MA',
   dorchester: 'MA',
   allston: 'MA',
@@ -299,7 +343,6 @@ const OUT_OF_STATE_CITY_TO_STATE: Record<string, string> = {
   silverspring: 'MD',
   'silver spring': 'MD',
   maryland: 'MD',
-  fairfax: 'VA',
   'falls-church': 'VA',
   fallschurch: 'VA',
   'falls church': 'VA',
@@ -508,7 +551,149 @@ const BAY_AREA_CITIES = [
   'santa clara county',
 ];
 
-const BAY_AREA_URL_TOKENS = new Set([
+const SOCAL_CITIES = [
+  'los angeles',
+  'los angeles county',
+  'koreatown',
+  'sawtelle',
+  'santa monica',
+  'beverly hills',
+  'west hollywood',
+  'hollywood',
+  'silver lake',
+  'echo park',
+  'dtla',
+  'arts district',
+  'fairfax',
+  'manhattan beach',
+  'hermosa beach',
+  'redondo beach',
+  'torrance',
+  'gardena',
+  'culver city',
+  'venice',
+  'marina del rey',
+  'pasadena',
+  'glendale',
+  'burbank',
+  'sherman oaks',
+  'studio city',
+  'north hollywood',
+  'encino',
+  'woodland hills',
+  'alhambra',
+  'san gabriel',
+  'arcadia',
+  'monterey park',
+  'rosemead',
+  'temple city',
+  'rowland heights',
+  'hacienda heights',
+  'long beach',
+  'inglewood',
+  'el segundo',
+  'hawthorne',
+  'downey',
+  'whittier',
+  'cerritos',
+  'pomona',
+  'claremont',
+  'malibu',
+  'anaheim',
+  'irvine',
+  'santa ana',
+  'costa mesa',
+  'huntington beach',
+  'newport beach',
+  'laguna beach',
+  'fullerton',
+  'garden grove',
+  'westminster',
+  'little saigon',
+  'orange',
+  'tustin',
+  'buena park',
+  'fountain valley',
+  'brea',
+  'mission viejo',
+  'lake forest',
+  'laguna niguel',
+  'san clemente',
+  'dana point',
+  'seal beach',
+  'yorba linda',
+  'placentia',
+  'aliso viejo',
+  'orange county',
+  'socal',
+];
+
+const NYC_LOCALITIES = [
+  'new york',
+  'new york city',
+  'nyc',
+  'manhattan',
+  'brooklyn',
+  'queens',
+  'bronx',
+  'the bronx',
+  'staten island',
+  'flushing',
+  'astoria',
+  'jackson heights',
+  'long island city',
+  'elmhurst',
+  'forest hills',
+  'sunnyside',
+  'woodside',
+  'ridgewood',
+  'bayside',
+  'jamaica',
+  'williamsburg',
+  'greenpoint',
+  'bushwick',
+  'park slope',
+  'carroll gardens',
+  'cobble hill',
+  'brooklyn heights',
+  'dumbo',
+  'sunset park',
+  'bay ridge',
+  'flatbush',
+  'crown heights',
+  'fort greene',
+  'red hook',
+  'harlem',
+  'east harlem',
+  'washington heights',
+  'inwood',
+  'soho',
+  'tribeca',
+  'east village',
+  'west village',
+  'greenwich village',
+  'lower east side',
+  'upper east side',
+  'upper west side',
+  'chelsea',
+  'midtown',
+  "hell's kitchen",
+  'hells kitchen',
+  'financial district',
+  'flatiron',
+  'gramercy',
+  'murray hill',
+  'kips bay',
+  'arthur ave',
+  'port richmond',
+];
+
+const POSITIVE_CITIES_BY_STATE: Record<string, string[]> = {
+  CA: [...BAY_AREA_CITIES, ...SOCAL_CITIES],
+  NY: NYC_LOCALITIES,
+};
+
+const CA_URL_TOKENS = new Set([
   'sanjose',
   'san-jose',
   'santaclara',
@@ -529,6 +714,8 @@ const BAY_AREA_URL_TOKENS = new Set([
   'morganhill',
   'morgan-hill',
   'gilroy',
+  'sanfrancisco',
+  'san-francisco',
   'bayarea',
   'bay-area',
   'siliconvalley',
@@ -537,7 +724,119 @@ const BAY_AREA_URL_TOKENS = new Set([
   'south-bay',
   'california',
   'norcal',
+  // LA County & Orange County
+  'losangeles',
+  'los-angeles',
+  'santamonica',
+  'santa-monica',
+  'beverlyhills',
+  'beverly-hills',
+  'westhollywood',
+  'west-hollywood',
+  'hollywood',
+  'silverlake',
+  'silver-lake',
+  'koreatown',
+  'ktown',
+  'sawtelle',
+  'dtla',
+  'fairfax',
+  'manhattanbeach',
+  'manhattan-beach',
+  'pasadena',
+  'burbank',
+  'glendale',
+  'alhambra',
+  'sangabriel',
+  'san-gabriel',
+  'arcadia',
+  'gardena',
+  'torrance',
+  'culvercity',
+  'culver-city',
+  'longbeach',
+  'long-beach',
+  'shermanoaks',
+  'sherman-oaks',
+  'anaheim',
+  'irvine',
+  'costamesa',
+  'costa-mesa',
+  'santaana',
+  'santa-ana',
+  'huntingtonbeach',
+  'huntington-beach',
+  'newportbeach',
+  'newport-beach',
+  'lagunabeach',
+  'laguna-beach',
+  'fullerton',
+  'gardengrove',
+  'garden-grove',
+  'westminster',
+  'tustin',
+  'buenapark',
+  'buena-park',
+  'orangecounty',
+  'orange-county',
+  'socal',
 ]);
+
+const NY_URL_TOKENS = new Set([
+  'nyc',
+  'newyork',
+  'new-york',
+  'newyorkcity',
+  'new-york-city',
+  'manhattan',
+  'brooklyn',
+  'bklyn',
+  'queens',
+  'bronx',
+  'statenisland',
+  'staten-island',
+  'flushing',
+  'astoria',
+  'jacksonheights',
+  'jackson-heights',
+  'longislandcity',
+  'long-island-city',
+  'elmhurst',
+  'foresthills',
+  'forest-hills',
+  'williamsburg',
+  'greenpoint',
+  'bushwick',
+  'parkslope',
+  'park-slope',
+  'sunsetpark',
+  'sunset-park',
+  'bayridge',
+  'bay-ridge',
+  'flatbush',
+  'harlem',
+  'soho',
+  'tribeca',
+  'eastvillage',
+  'east-village',
+  'westvillage',
+  'west-village',
+  'chelsea',
+  'midtown',
+  'hellskitchen',
+  'hells-kitchen',
+  'lowereastside',
+  'lower-east-side',
+  'uppereastside',
+  'upper-east-side',
+  'upperwestside',
+  'upper-west-side',
+]);
+
+const POSITIVE_URL_TOKENS_BY_STATE: Record<string, Set<string>> = {
+  CA: CA_URL_TOKENS,
+  NY: NY_URL_TOKENS,
+};
 
 const BAY_AREA_CODES = new Set([
   '408',
@@ -552,37 +851,68 @@ const BAY_AREA_CODES = new Set([
   '707',
 ]);
 
-const ALL_CA_AREA_CODES = new Set([
-  ...BAY_AREA_CODES,
-  '209',
+const LA_OC_AREA_CODES = new Set([
   '213',
-  '279',
   '310',
   '323',
-  '350',
-  '369',
   '424',
-  '442',
-  '530',
-  '559',
   '562',
-  '619',
   '626',
   '657',
   '661',
   '714',
   '738',
   '747',
+  '818',
+  '909',
+  '949',
+  '951',
+]);
+
+const ALL_CA_AREA_CODES = new Set([
+  ...BAY_AREA_CODES,
+  ...LA_OC_AREA_CODES,
+  '209',
+  '279',
+  '350',
+  '369',
+  '442',
+  '530',
+  '559',
+  '619',
   '760',
   '805',
-  '818',
   '820',
   '837',
   '858',
-  '909',
   '916',
-  '949',
-  '951',
+]);
+
+const NYC_METRO_AREA_CODES = new Set([
+  '212',
+  '646',
+  '332',
+  '917',
+  '718',
+  '347',
+  '929',
+]);
+
+const ALL_NY_AREA_CODES = new Set([
+  ...NYC_METRO_AREA_CODES,
+  '516',
+  '631',
+  '914',
+  '845',
+  '518',
+  '716',
+  '585',
+  '315',
+  '607',
+  '934',
+  '838',
+  '363',
+  '624',
 ]);
 
 const TOLL_FREE_AREA_CODES = new Set([
@@ -597,6 +927,8 @@ const TOLL_FREE_AREA_CODES = new Set([
 ]);
 
 const AREA_CODE_TO_STATE: Record<string, string> = {
+  // CA
+  ...Object.fromEntries(Array.from(ALL_CA_AREA_CODES).map((c) => [c, 'CA'])),
   // MA
   '617': 'MA',
   '857': 'MA',
@@ -615,6 +947,11 @@ const AREA_CODE_TO_STATE: Record<string, string> = {
   '718': 'NY',
   '347': 'NY',
   '929': 'NY',
+  '607': 'NY',
+  '934': 'NY',
+  '838': 'NY',
+  '363': 'NY',
+  '624': 'NY',
   '516': 'NY',
   '631': 'NY',
   '914': 'NY',
@@ -771,7 +1108,7 @@ const FOREIGN_CCTLDS = ['.co.uk', '.uk', '.com.au', '.au', '.nz', '.ca', '.ie', 
  * out-of-state city mentions).
  */
 const CULINARY_STYLE_REGEX =
-  /\b(?:new\s+york(?:\s+style)?\s+(?:pizza|pizzeria|slice|deli|bagel|bagels|cheesecake|strip|steak)|chicago(?:\s+style)?\s+(?:pizza|deep\s+dish|hot\s*dog|dog|beef|italian\s+beef)|(?:philly|philadelphia)\s+(?:cheese\s*steak|cheesesteak|roll|cream\s+cheese)|boston\s+(?:clam\s+chowder|cream\s+pie|baked\s+beans|roll|butt|lettuce|lager)|texas\s+(?:bbq|barbecue|toast|chili|style|brisket|rib|ribs)|detroit(?:\s+style)?\s+pizza|nashville(?:\s+hot)?\s+chicken|new\s+orleans(?:\s+style)?\s+(?:cajun|creole|beignet|beignets|gumbo|po\s*boy|shrimp|wings|chicken)|kansas\s+city(?:\s+style)?\s+(?:bbq|barbecue|ribs)|memphis(?:\s+style)?\s+(?:bbq|barbecue|ribs)|(?:north|south)?\s*carolina\s+(?:bbq|barbecue|gold|pulled\s+pork|reaper)|louisiana\s+(?:cajun|creole|style|hot\s+sauce|crawfish|fried)|(?:hawaiian|honolulu|maui)\s+(?:pizza|poke|bbq|roll|garlic|shrimp|style|onion)|seattle\s+(?:roll|teriyaki|dog)|alaska(?:n)?\s+(?:roll|crab|king\s+crab|salmon|cod|pollock)|maine\s+lobster|maryland\s+crab|florida\s+(?:orange|key\s+lime)|virginia\s+ham|kentucky\s+(?:bourbon|fried)|georgia\s+peach|vermont\s+(?:maple|cheddar)|wisconsin\s+(?:cheddar|cheese|curds)|idaho\s+(?:potato|potatoes|fries)|oregon\s+(?:chai|berry)|colorado\s+lamb|montreal\s+(?:smoked\s+meat|steak|spice|bagel))\b/gi;
+  /\b(?:new\s+york(?:\s+style)?\s+(?:pizza|pizzeria|slice|deli|bagel|bagels|cheesecake|strip|steak)|brooklyn(?:\s+style)?\s+(?:pizza|pizzeria|bagel|bagels|deli|slice|thin\s+crust)|california(?:\s+style)?\s+(?:roll|rolls|maki|pizza|burger|burrito|club|wrap|salad|bowl|sandwich)|chicago(?:\s+style)?\s+(?:pizza|deep\s+dish|hot\s*dog|dog|beef|italian\s+beef)|(?:philly|philadelphia)\s+(?:cheese\s*steak|cheesesteak|roll|cream\s+cheese)|boston\s+(?:clam\s+chowder|cream\s+pie|baked\s+beans|roll|butt|lettuce|lager)|texas\s+(?:bbq|barbecue|toast|chili|style|brisket|rib|ribs)|detroit(?:\s+style)?\s+pizza|nashville(?:\s+hot)?\s+chicken|new\s+orleans(?:\s+style)?\s+(?:cajun|creole|beignet|beignets|gumbo|po\s*boy|shrimp|wings|chicken)|kansas\s+city(?:\s+style)?\s+(?:bbq|barbecue|ribs)|memphis(?:\s+style)?\s+(?:bbq|barbecue|ribs)|(?:north|south)?\s*carolina\s+(?:bbq|barbecue|gold|pulled\s+pork|reaper)|louisiana\s+(?:cajun|creole|style|hot\s+sauce|crawfish|fried)|(?:hawaiian|honolulu|maui)\s+(?:pizza|poke|bbq|roll|garlic|shrimp|style|onion)|seattle\s+(?:roll|teriyaki|dog)|alaska(?:n)?\s+(?:roll|crab|king\s+crab|salmon|cod|pollock)|maine\s+lobster|maryland\s+crab|florida\s+(?:orange|key\s+lime)|virginia\s+ham|kentucky\s+(?:bourbon|fried)|georgia\s+peach|vermont\s+(?:maple|cheddar)|wisconsin\s+(?:cheddar|cheese|curds)|idaho\s+(?:potato|potatoes|fries)|oregon\s+(?:chai|berry)|colorado\s+lamb|montreal\s+(?:smoked\s+meat|steak|spice|bagel))\b/gi;
 
 function normalizePhone10(raw: string | null | undefined): string {
   if (!raw) return '';
@@ -808,12 +1145,46 @@ function normalizeStateCode(raw: string | null | undefined): string | null {
 }
 
 function buildTargetContext(target: GeoTarget) {
-  const targetState = normalizeStateCode(target.state) ?? 'CA';
+  const targetState =
+    normalizeStateCode(target.state) ??
+    (resolveRestaurantState(target) || 'CA');
+  const targetStateFullName =
+    STATE_CODE_TO_FULL_NAME[targetState] ?? targetState.toLowerCase();
   const targetCityNorm = normalizeText(target.city ?? '');
   const targetNameNorm = normalizeText(target.name ?? '');
   const targetAddressNorm = normalizeText(target.address ?? '');
   const targetZip5 = normalizeZip5(target.postal_code);
   const targetPhone10 = normalizePhone10(target.phone);
+
+  // Determine metro-local area codes vs broader in-state area codes
+  let localAreaCodeSet: Set<string>;
+  let inStateAreaCodeSet: Set<string>;
+  if (targetState === 'CA') {
+    inStateAreaCodeSet = ALL_CA_AREA_CODES;
+    const zip3 = targetZip5 ? Number(targetZip5.slice(0, 3)) : NaN;
+    const isSoCal =
+      (Number.isFinite(zip3) && zip3 >= 900 && zip3 <= 935) ||
+      (typeof target.lat === 'number' && Number.isFinite(target.lat) && target.lat < 35.5) ||
+      (targetCityNorm.length > 0 && SOCAL_CITIES.includes(targetCityNorm));
+    const isNorCal =
+      (Number.isFinite(zip3) && zip3 >= 940 && zip3 <= 955) ||
+      (typeof target.lat === 'number' && Number.isFinite(target.lat) && target.lat >= 36.5) ||
+      (targetCityNorm.length > 0 && BAY_AREA_CITIES.includes(targetCityNorm));
+    localAreaCodeSet = isSoCal && !isNorCal
+      ? LA_OC_AREA_CODES
+      : isNorCal && !isSoCal
+        ? BAY_AREA_CODES
+        : new Set([...BAY_AREA_CODES, ...LA_OC_AREA_CODES]);
+  } else if (targetState === 'NY') {
+    inStateAreaCodeSet = ALL_NY_AREA_CODES;
+    localAreaCodeSet = NYC_METRO_AREA_CODES;
+  } else {
+    const stateCodes = Object.entries(AREA_CODE_TO_STATE)
+      .filter(([, st]) => st === targetState)
+      .map(([code]) => code);
+    inStateAreaCodeSet = new Set(stateCodes);
+    localAreaCodeSet = inStateAreaCodeSet;
+  }
 
   // Tokens present in restaurant's own name, city, or street address should NEVER
   // trigger an out-of-state name/URL false positive (e.g. "New York Style Pizza",
@@ -861,6 +1232,7 @@ function buildTargetContext(target: GeoTarget) {
 
   return {
     targetState,
+    targetStateFullName,
     targetCityNorm,
     targetNameNorm,
     targetAddressNorm,
@@ -870,6 +1242,8 @@ function buildTargetContext(target: GeoTarget) {
     targetPhone10,
     streetNumber,
     streetCoreToken,
+    localAreaCodeSet,
+    inStateAreaCodeSet,
   };
 }
 
@@ -953,46 +1327,66 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
   const pathSegments = pathAndQuery.split(/[^a-z0-9]+/).filter(Boolean);
   const allSegments = [...hostSegments, ...pathSegments];
 
-  // Check if URL itself has positive California / Bay Area locality cues
+  // Check if URL itself has positive local cues for targetState (CA, NY, or any state)
   let hasUrlLocalPositive = false;
-  if (ctx.targetState === 'CA') {
-    if (ctx.targetZip5 && pathAndQuery.includes(ctx.targetZip5)) {
-      hasUrlLocalPositive = true;
-    }
-    const targetCitySlug = ctx.targetCityNorm.replace(/\s+/g, '');
-    const targetCityHyphen = ctx.targetCityNorm.replace(/\s+/g, '-');
+  const positiveUrlTokens = POSITIVE_URL_TOKENS_BY_STATE[ctx.targetState];
+  const hostAndPath = `${hostname}${parsed.pathname.toLowerCase()}`;
+  if (ctx.targetZip5 && pathAndQuery.includes(ctx.targetZip5)) {
+    hasUrlLocalPositive = true;
+  }
+  const targetCitySlug = ctx.targetCityNorm.replace(/\s+/g, '');
+  const targetCityHyphen = ctx.targetCityNorm.replace(/\s+/g, '-');
+  if (!hasUrlLocalPositive) {
     for (const seg of allSegments) {
       if (
-        BAY_AREA_URL_TOKENS.has(seg) ||
+        (positiveUrlTokens && positiveUrlTokens.has(seg)) ||
         (targetCitySlug.length >= 4 && seg.includes(targetCitySlug))
       ) {
         hasUrlLocalPositive = true;
         break;
       }
     }
-    if (
-      !hasUrlLocalPositive &&
-      (targetCityHyphen.length >= 4 &&
-        (hostname.includes(targetCityHyphen) ||
-          pathAndQuery.includes(targetCityHyphen)))
-    ) {
-      hasUrlLocalPositive = true;
+  }
+  if (
+    !hasUrlLocalPositive &&
+    targetCityHyphen.length >= 4 &&
+    (hostname.includes(targetCityHyphen) ||
+      pathAndQuery.includes(targetCityHyphen))
+  ) {
+    hasUrlLocalPositive = true;
+  }
+  if (!hasUrlLocalPositive && positiveUrlTokens) {
+    for (const tok of positiveUrlTokens) {
+      if (!tok.includes('-')) continue;
+      if (
+        new RegExp(`(?:^|[-_/])${escapeRegex(tok)}(?:$|[-_/.?])`).test(
+          hostAndPath,
+        )
+      ) {
+        hasUrlLocalPositive = true;
+        break;
+      }
     }
-    if (
-      !hasUrlLocalPositive &&
-      /(?:^|[-_/])(san-jose|santa-clara|mountain-view|palo-alto|los-altos|los-gatos|morgan-hill|bay-area)(?:$|[-_/.?])/.test(
-        `${hostname}${parsed.pathname.toLowerCase()}`,
-      )
-    ) {
+  }
+  if (!hasUrlLocalPositive) {
+    const stLower = ctx.targetState.toLowerCase();
+    const statePathRe = new RegExp(
+      `/(?:locations?|stores?|states)/${escapeRegex(stLower)}(?:/|$)`,
+    );
+    if (statePathRe.test(hostAndPath)) {
       hasUrlLocalPositive = true;
-    }
-    if (
-      !hasUrlLocalPositive &&
-      /(?:\/(?:locations?|stores?|states)\/ca(?:\/|$)|(?:^|[-_/])ca[-_]9[0-6]\d{3}(?:$|[-_/.?]))/.test(
-        `${hostname}${parsed.pathname.toLowerCase()}`,
-      )
-    ) {
-      hasUrlLocalPositive = true;
+    } else {
+      const stateZipRe = new RegExp(
+        `(?:^|[-_/])${escapeRegex(stLower)}[-_](\\d{5})(?:$|[-_/.?])`,
+        'g',
+      );
+      let zm: RegExpExecArray | null;
+      while ((zm = stateZipRe.exec(hostAndPath)) !== null) {
+        if (isZipValidForState(ctx.targetState, zm[1])) {
+          hasUrlLocalPositive = true;
+          break;
+        }
+      }
     }
   }
 
@@ -1008,14 +1402,19 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
     }
   }
 
-  // 2. Check compound hyphenated city slugs in hostname & path (e.g. `new-york`, `las-vegas`, `fort-worth`)
+  // Mask `manhattan-beach` / `manhattanbeach` (LA South Bay city in CA) before scanning
+  // out-of-state city tokens so it never triggers `manhattan(NY)`.
   const fullSlugText = `${hostLabels.join('/')} ${parsed.pathname.toLowerCase()} ${parsed.search.toLowerCase()}`;
+  const maskedSlugText = fullSlugText.replace(/manhattan[-_\s]*beach/gi, ' ');
+  const maskedAllSegments = maskedSlugText.split(/[^a-z0-9]+/).filter(Boolean);
+
+  // 2. Check compound hyphenated city slugs in hostname & path (e.g. `new-york`, `las-vegas`, `fort-worth`)
   for (const [slug, stateCode] of Object.entries(OUT_OF_STATE_CITY_TO_STATE)) {
     if (stateCode === ctx.targetState) continue;
     if (!slug.includes('-')) continue;
     if (isExemptByTarget(slug, ctx)) continue;
     const re = new RegExp(`(?:^|[^a-z0-9])${escapeRegex(slug)}(?:$|[^a-z0-9])`, 'i');
-    if (re.test(fullSlugText)) {
+    if (re.test(maskedSlugText)) {
       detectedCities.add(slug.replace(/-/g, ' '));
       detectedStates.add(stateCode);
       strongNegatives.push(`url_city:${slug}(${stateCode})`);
@@ -1023,7 +1422,7 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
   }
 
   // 3. Check exact segment matches in host & path (e.g. `/menu-boston.html`, `/online/pho-pasteur-boston`)
-  for (const seg of allSegments) {
+  for (const seg of maskedAllSegments) {
     const stateCode = OUT_OF_STATE_CITY_TO_STATE[seg];
     if (!stateCode || stateCode === ctx.targetState) continue;
     if (isExemptByTarget(seg, ctx)) continue;
@@ -1034,7 +1433,8 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
 
   // 4. Check hostname prefix/suffix embedded city names (e.g. `phopasteurboston.net` -> endsWith `boston`)
   for (const label of hostLabels) {
-    const subParts = label.split(/[^a-z0-9]+/).filter(Boolean);
+    const maskedLabel = label.replace(/manhattan[-_]*beach/gi, ' ');
+    const subParts = maskedLabel.split(/[^a-z0-9]+/).filter(Boolean);
     for (const part of subParts) {
       for (const citySlug of HOSTNAME_AFFIX_CITY_SLUGS) {
         const stateCode = OUT_OF_STATE_CITY_TO_STATE[citySlug];
@@ -1065,12 +1465,19 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
     }
   }
 
-  // 6. Check unambiguous 2-letter state slugs in path or trailing slug (e.g. `/boston-ma`, `/locations/ny/`, `-tx`)
+  // 6. Check unambiguous 2-letter state slugs in path or trailing slug (e.g. `/boston-ma`, `/locations/ny/`, `-tx`).
+  //    Keep bare `-ca` out of SAFE_URL_STATE_SLUGS (protects Vietnamese `cha-ca` / `ca-phe`),
+  //    while allowing explicit `/locations/ca/` (m[1]) to catch CA location paths for non-CA targets.
   const urlStatePathRe =
     /(?:\/(?:locations?|stores?|menus?|restaurants?|cities|states)\/([a-z]{2})(?:\/|$)|-([a-z]{2})(?:\/|\.html?|\?|$))/gi;
-  while ((m = urlStatePathRe.exec(`${hostname}${parsed.pathname.toLowerCase()}`)) !== null) {
+  while ((m = urlStatePathRe.exec(hostAndPath)) !== null) {
     const rawCode = (m[1] || m[2] || '').toLowerCase();
-    if (!rawCode || !SAFE_URL_STATE_SLUGS.has(rawCode)) continue;
+    if (
+      !rawCode ||
+      (!SAFE_URL_STATE_SLUGS.has(rawCode) && !(m[1] && rawCode === 'ca'))
+    ) {
+      continue;
+    }
     const upper = rawCode.toUpperCase();
     if (upper === ctx.targetState) continue;
     if (isExemptByTarget(rawCode, ctx)) continue;
@@ -1080,7 +1487,7 @@ export function assessUrlGeoFit(url: string, target: GeoTarget): GeoAssessment {
     }
     detectedStates.add(upper);
     // Standalone 2-letter state code in `/locations/<st>/` or paired with city is strong;
-    // bare trailing `-<st>` on a random path without city is strong for unambiguous states if no CA signal.
+    // bare trailing `-<st>` on a random path without city is strong for unambiguous states if no local signal.
     if (m[1] || strongNegatives.length > 0) {
       strongNegatives.push(`url_state_slug:${upper}`);
     } else {
@@ -1501,12 +1908,14 @@ export function assessPageGeoFit(params: {
 
   // --- 4. Explicit `<City>, <STATE>` patterns ---
   let hasTargetCityWithState = false;
-  let hasBayAreaCityWithState = false;
+  let hasRegionalCityWithState = false;
   let hasOutOfStateCityState = false;
+
+  const targetStatePattern = `(?:${escapeRegex(ctx.targetState)}|${escapeRegex(ctx.targetStateFullName)})`;
 
   if (ctx.targetCityNorm) {
     const targetCityStateRe = new RegExp(
-      `\\b${escapeRegex(ctx.targetCityNorm)}\\s*,\\s*(?:${ctx.targetState}|california)\\b`,
+      `\\b${escapeRegex(ctx.targetCityNorm)}\\s*,\\s*${targetStatePattern}\\b`,
       'i',
     );
     if (targetCityStateRe.test(visibleText)) {
@@ -1516,24 +1925,25 @@ export function assessPageGeoFit(params: {
     }
   }
 
-  if (ctx.targetState === 'CA') {
-    for (const bayCity of BAY_AREA_CITIES) {
+  const regionalCities = POSITIVE_CITIES_BY_STATE[ctx.targetState] ?? [];
+  if (regionalCities.length > 0) {
+    for (const regCity of regionalCities) {
       const re = new RegExp(
-        `\\b${escapeRegex(bayCity)}\\s*,\\s*(?:CA|California)\\b`,
+        `\\b${escapeRegex(regCity)}\\s*,\\s*${targetStatePattern}\\b`,
         'i',
       );
       if (re.test(visibleText)) {
-        hasBayAreaCityWithState = true;
-        detectedStates.add('CA');
-        positiveReasons.push(`bay_area_city_state:${bayCity},CA`);
+        hasRegionalCityWithState = true;
+        detectedStates.add(ctx.targetState);
+        positiveReasons.push(`regional_city_state:${regCity},${ctx.targetState}`);
         break;
       }
     }
   }
 
-  // Out-of-state `<City>, <ST>` (e.g. `Boston, MA`, `Brooklyn, NY`, `Houston, TX`, `Toronto, ON`)
+  // Out-of-state `<City>, <ST>` (e.g. `Boston, MA`, `Brooklyn, NY`, `Los Angeles, CA`, `Houston, TX`, `Toronto, ON`)
   const cityCommaStateRe =
-    /\b([A-Za-z][A-Za-z.\s]{2,26}),\s*(AL|AK|AZ|AR|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|ON|BC|QC|AB|Massachusetts|New York|Texas|Illinois|Florida|Washington|Oregon|Georgia|Colorado|Nevada|Arizona|Pennsylvania|Virginia|Maryland|New Jersey|North Carolina|Ohio|Michigan|Minnesota|Tennessee|Louisiana|Connecticut|Hawaii|Utah|Wisconsin|Indiana|Missouri|Ontario|British Columbia|Quebec)\b/g;
+    /\b([A-Za-z][A-Za-z.\s]{2,26}),\s*(AL|AK|AZ|AR|CA|CO|CT|DE|DC|FL|GA|HI|ID|IL|IN|IA|KS|KY|LA|ME|MD|MA|MI|MN|MS|MO|MT|NE|NV|NH|NJ|NM|NY|NC|ND|OH|OK|OR|PA|RI|SC|SD|TN|TX|UT|VT|VA|WA|WV|WI|WY|ON|BC|QC|AB|California|Massachusetts|New York|Texas|Illinois|Florida|Washington|Oregon|Georgia|Colorado|Nevada|Arizona|Pennsylvania|Virginia|Maryland|New Jersey|North Carolina|Ohio|Michigan|Minnesota|Tennessee|Louisiana|Connecticut|Hawaii|Utah|Wisconsin|Indiana|Missouri|Ontario|British Columbia|Quebec)\b/g;
   while ((m = cityCommaStateRe.exec(visibleText)) !== null) {
     const rawCity = m[1].trim().toLowerCase().replace(/\s+/g, ' ');
     const st = normalizeStateCode(m[2]) ?? (CANADIAN_PROVINCE_CODES.has(m[2]) ? m[2] : null);
@@ -1564,7 +1974,7 @@ export function assessPageGeoFit(params: {
     reasons.push(`city_state_out_of_state:${matchedCity},${st}`);
   }
 
-  // --- 5. Direct target ZIP, street address, target city, and CA state presence ---
+  // --- 5. Direct target ZIP, street address, target city, and target state presence ---
   let hasTargetZip = false;
   if (ctx.targetZip5) {
     const zipRe = new RegExp(`(?<!\\d)${escapeRegex(ctx.targetZip5)}(?!\\d)`);
@@ -1587,18 +1997,25 @@ export function assessPageGeoFit(params: {
     }
   }
 
+  // Mask culinary style phrases (e.g. "New York Style Pizza", "Brooklyn Thin Crust", "California Roll")
+  // and `manhattan beach` (CA South Bay) before both positive and negative body/title city scans
+  // so culinary styles never grant false positives for NY/CA targets or false rejections for other states.
+  const maskedBody = visibleLower
+    .replace(CULINARY_STYLE_REGEX, ' ')
+    .replace(/\bmanhattan\s+beach\b/gi, ctx.targetState === 'CA' ? 'manhattan beach' : ' ');
+
   const hasTargetCityMention =
     ctx.targetCityNorm.length >= 4 &&
-    new RegExp(`\\b${escapeRegex(ctx.targetCityNorm)}\\b`, 'i').test(visibleLower);
-  const hasBayAreaCityMention =
-    ctx.targetState === 'CA' &&
-    BAY_AREA_CITIES.some((c) =>
-      new RegExp(`\\b${escapeRegex(c)}\\b`, 'i').test(visibleLower),
+    new RegExp(`\\b${escapeRegex(ctx.targetCityNorm)}\\b`, 'i').test(maskedBody);
+  const hasRegionalCityMention =
+    regionalCities.length > 0 &&
+    regionalCities.some((c) =>
+      new RegExp(`\\b${escapeRegex(c)}\\b`, 'i').test(maskedBody),
     );
-  const hasCaliforniaMention =
-    ctx.targetState === 'CA' &&
-    (/\bcalifornia\b/i.test(visibleText) ||
-      /(?:,\s*CA\b|\bCA\s+9[0-6]\d{3}\b)/.test(visibleText));
+  const hasTargetStateMention =
+    new RegExp(`\\b${escapeRegex(ctx.targetStateFullName)}\\b`, 'i').test(maskedBody) ||
+    new RegExp(`,\\s*${escapeRegex(ctx.targetState)}\\b`).test(visibleText) ||
+    visibleTargetStateZipCount > 0;
 
   // --- 6. Phone numbers & US area codes ---
   const allPhones = uniqueSorted([
@@ -1609,7 +2026,7 @@ export function assessPageGeoFit(params: {
 
   let hasTargetPhoneMatch = false;
   const localAreaCodes = new Set<string>();
-  const caAreaCodes = new Set<string>();
+  const targetStateAreaCodes = new Set<string>();
   const outOfStateAreaCodes = new Set<string>();
 
   for (const phone10 of allPhones) {
@@ -1621,15 +2038,18 @@ export function assessPageGeoFit(params: {
     if (TOLL_FREE_AREA_CODES.has(area)) continue;
     // Ignore Menufy platform support phone (913 Leawood, KS) on Menufy-hosted restaurant pages
     if (isMenufyHosted && area === '913') continue;
-    if (ctx.targetState === 'CA') {
-      if (BAY_AREA_CODES.has(area)) {
-        localAreaCodes.add(area);
-        caAreaCodes.add(area);
-      } else if (ALL_CA_AREA_CODES.has(area)) {
-        caAreaCodes.add(area);
-      } else {
+
+    if (ctx.localAreaCodeSet.has(area)) {
+      localAreaCodes.add(area);
+      targetStateAreaCodes.add(area);
+    } else if (ctx.inStateAreaCodeSet.has(area)) {
+      targetStateAreaCodes.add(area);
+    } else {
+      const mappedState = AREA_CODE_TO_STATE[area];
+      if (mappedState && mappedState === ctx.targetState) {
+        targetStateAreaCodes.add(area);
+      } else if (mappedState || ctx.inStateAreaCodeSet.size > 0) {
         outOfStateAreaCodes.add(area);
-        const mappedState = AREA_CODE_TO_STATE[area];
         if (mappedState) detectedStates.add(mappedState);
       }
     }
@@ -1639,15 +2059,19 @@ export function assessPageGeoFit(params: {
     positiveReasons.push(`local_area_code:${Array.from(localAreaCodes).join(',')}`);
   }
   const hasOnlyOutOfStateAreaCodes =
-    outOfStateAreaCodes.size > 0 && caAreaCodes.size === 0 && !hasTargetPhoneMatch;
+    outOfStateAreaCodes.size > 0 &&
+    targetStateAreaCodes.size === 0 &&
+    !hasTargetPhoneMatch;
   if (hasOnlyOutOfStateAreaCodes) {
     reasons.push(
       `out_of_state_area_codes:${Array.from(outOfStateAreaCodes).join(',')}`,
     );
   }
 
-  // --- 7. Title / heading out-of-state city scan (masking culinary style phrases) ---
-  const maskedTitle = titleLower.replace(CULINARY_STYLE_REGEX, ' ');
+  // --- 7. Title / heading out-of-state city scan (masking culinary style phrases & Manhattan Beach) ---
+  const maskedTitle = titleLower
+    .replace(CULINARY_STYLE_REGEX, ' ')
+    .replace(/\bmanhattan\s+beach\b/gi, ' ');
   const titleOutCities: string[] = [];
   for (const [cityKey, stateCode] of Object.entries(OUT_OF_STATE_CITY_TO_STATE)) {
     if (stateCode === ctx.targetState) continue;
@@ -1664,9 +2088,11 @@ export function assessPageGeoFit(params: {
     reasons.push(`title_out_of_state:${uniqueSorted(titleOutCities).join(',')}`);
   }
 
-  // Also check body text (masked for culinary phrases) for explicit out-of-state location phrases
-  // like "located in Boston" / "Boston location" / "serving Boston"
-  const maskedBody = visibleLower.replace(CULINARY_STYLE_REGEX, ' ');
+  // Also check body text (masked for culinary phrases & Manhattan Beach) for explicit out-of-state
+  // location phrases like "located in Boston" / "Boston location" / "serving Boston"
+  const maskedBodyForOutOfState = visibleLower
+    .replace(CULINARY_STYLE_REGEX, ' ')
+    .replace(/\bmanhattan\s+beach\b/gi, ' ');
   const bodyLocationPhrases: string[] = [];
   for (const [cityKey, stateCode] of Object.entries(OUT_OF_STATE_CITY_TO_STATE)) {
     if (stateCode === ctx.targetState) continue;
@@ -1678,7 +2104,7 @@ export function assessPageGeoFit(params: {
       `(?:\\b(?:in|serving|located\\s+in|visit\\s+us\\s+in|downtown|greater)\\s+${escapeRegex(cityKey)}\\b|\\b${escapeRegex(cityKey)}\\s+(?:location|locations|menu|restaurant|store|chinatown|downtown|area)\\b)`,
       'i',
     );
-    if (locRe.test(maskedBody)) {
+    if (locRe.test(maskedBodyForOutOfState)) {
       bodyLocationPhrases.push(`${cityKey}(${stateCode})`);
       detectedCities.add(cityKey);
       detectedStates.add(stateCode);
@@ -1709,9 +2135,9 @@ export function assessPageGeoFit(params: {
     jsonLdTargetStateCount > 0 ||
     visibleTargetStateZipCount > 0 ||
     hasTargetCityWithState ||
-    hasBayAreaCityWithState ||
+    hasRegionalCityWithState ||
     (localAreaCodes.size > 0 &&
-      (hasCaliforniaMention || hasTargetCityMention || hasBayAreaCityMention)) ||
+      (hasTargetStateMention || hasTargetCityMention || hasRegionalCityMention)) ||
     (localAreaCodes.size > 0 &&
       jsonLdOutOfStateCount === 0 &&
       visibleOutOfStateZipCount === 0 &&
@@ -1720,8 +2146,8 @@ export function assessPageGeoFit(params: {
   const hasAnyLocalPositive =
     hasStrongLocalPositive ||
     hasTargetCityMention ||
-    hasCaliforniaMention ||
-    caAreaCodes.size > 0;
+    hasTargetStateMention ||
+    targetStateAreaCodes.size > 0;
 
   const hasExclusiveOutOfStateJsonLd =
     jsonLdOutOfStateCount > 0 && jsonLdTargetStateCount === 0;
@@ -1751,7 +2177,7 @@ export function assessPageGeoFit(params: {
     };
   }
 
-  // Case B: Strong local California/Bay Area confirmation on page
+  // Case B: Strong local state/metro confirmation on page
   if (hasStrongLocalPositive) {
     // Only still reject if the URL itself is explicitly pinned to a different city/state
     // (e.g. `/menu-boston.html`) AND there is no target-city/ZIP match on page.
@@ -1777,7 +2203,7 @@ export function assessPageGeoFit(params: {
     };
   }
 
-  // Case C: No strong local CA confirmation -> evaluate explicit out-of-state signals
+  // Case C: No strong local confirmation -> evaluate explicit out-of-state signals
   if (hasExclusiveOutOfStateJsonLd) {
     return {
       verdict: 'reject',
@@ -1841,7 +2267,7 @@ export function assessPageGeoFit(params: {
     };
   }
 
-  // Foreign ccTLD (like `.ca` Canada) with no California confirmation on a non-empty page
+  // Foreign ccTLD (like `.ca` Canada) with no local confirmation on a non-empty page
   if (
     urlAssessment.verdict === 'suspicious' &&
     !hasAnyLocalPositive &&
@@ -1892,7 +2318,10 @@ function assessStoredRestaurantGeoFit(
     city: restaurant.city,
     postal_code: restaurant.postal_code,
     phone: restaurant.phone,
-    state: 'CA',
+    lat: restaurant.lat,
+    lng: restaurant.lng,
+    source: restaurant.source,
+    state: resolveRestaurantState(restaurant) || 'CA',
   };
 
   const primaryUrl =

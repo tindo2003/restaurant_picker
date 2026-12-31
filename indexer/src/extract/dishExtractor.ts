@@ -2,7 +2,7 @@ import {
   BedrockRuntimeClient,
   ConverseCommand,
 } from '@aws-sdk/client-bedrock-runtime';
-import { config } from '../config.js';
+import { config, type BedrockServiceTier } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import type { BudgetTracker } from '../budget.js';
 import {
@@ -459,16 +459,32 @@ export function dedupeDishesAcrossSnapshots(
   return records.filter((r): r is ExtractedDish => r !== null);
 }
 
-async function extractDishesFromChunk(
-  client: BedrockRuntimeClient,
-  restaurantName: string,
-  sourceUrl: string,
-  chunkText: string,
-  budget: BudgetTracker,
-): Promise<ExtractedDish[]> {
-  budget.assertWithinBudget();
+export interface PreparedExtractionChunk {
+  sourceUrl: string;
+  text: string;
+}
 
-  const prompt = [
+export type PreparedExtractionResult =
+  | {
+      ok: true;
+      combinedHash: string;
+      primarySnapshotId: number;
+      chunks: PreparedExtractionChunk[];
+    }
+  | {
+      ok: false;
+      combinedHash: string;
+      primarySnapshotId: number;
+      reason: string;
+    };
+
+export const MAX_UNIQUE_CHARS_PER_RESTAURANT = 22_000;
+
+export function buildDishExtractionPrompt(
+  restaurantName: string,
+  chunkText: string,
+): string {
+  return [
     `Extract all menu dishes and specialty non-alcoholic drinks/desserts for "${restaurantName}" from the menu text below.`,
     'Return ONLY minified/compact valid JSON of the form {"dishes":[...]} with no markdown fences or extra prose.',
     '',
@@ -484,58 +500,13 @@ async function extractDishesFromChunk(
     'MENU TEXT:',
     chunkText,
   ].join('\n');
+}
 
-  const cmd = new ConverseCommand({
-    modelId: config.bedrockModelId,
-    messages: [{ role: 'user', content: [{ text: prompt }] }],
-    inferenceConfig: {
-      maxTokens: 8192,
-      temperature: 0,
-    },
-  });
-
-  const execute = () =>
-    client.send(cmd, {
-      abortSignal: AbortSignal.timeout(config.bedrockTimeoutMs),
-    });
-
-  let response;
-  const maxRetries = 6;
-  for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    try {
-      response = await execute();
-      break;
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      const isThrottle = /throttl|too many requests|429|rate exceeded|service unavailable/i.test(
-        msg,
-      );
-      if (isThrottle && attempt < maxRetries) {
-        const delayMs = Math.min(60_000, 3_000 * 2 ** attempt) + Math.random() * 1_500;
-        await new Promise((r) => setTimeout(r, delayMs));
-        continue;
-      }
-      throw err;
-    }
-  }
-  if (!response) {
-    throw new Error('Bedrock extract call failed after retries');
-  }
-
-  // Gentle pacing to smooth burst rate while relying on exponential backoff on 429
-  await new Promise((r) => setTimeout(r, 250));
-
-  budget.recordUsage(
-    response.usage?.inputTokens ?? 0,
-    response.usage?.outputTokens ?? 0,
-  );
-
-  const text = (response.output?.message?.content ?? [])
-    .map((b) => ('text' in b && b.text ? b.text : ''))
-    .filter(Boolean)
-    .join('\n');
-
-  const parsed = extractJsonArrayOrObject(text);
+export function parseDishExtractionResponse(
+  rawText: string,
+  sourceUrl: string,
+): ExtractedDish[] {
+  const parsed = extractJsonArrayOrObject(rawText);
   const rawList = Array.isArray(parsed)
     ? parsed
     : parsed &&
@@ -554,6 +525,102 @@ async function extractDishesFromChunk(
     if (normalized) results.push(normalized);
   }
   return results;
+}
+
+export interface BedrockConverseClientLike {
+  send: BedrockRuntimeClient['send'];
+  destroy?: () => void;
+}
+
+async function extractDishesFromChunk(
+  client: BedrockConverseClientLike,
+  restaurantName: string,
+  sourceUrl: string,
+  chunkText: string,
+  budget: BudgetTracker,
+  options: {
+    modelId?: string;
+    serviceTier?: BedrockServiceTier;
+    pacingDelayMs?: number;
+  } = {},
+): Promise<ExtractedDish[]> {
+  budget.assertWithinBudget();
+
+  const modelId = options.modelId || config.bedrockModelId;
+  let effectiveTier: BedrockServiceTier =
+    options.serviceTier ?? config.bedrockServiceTier;
+  const prompt = buildDishExtractionPrompt(restaurantName, chunkText);
+
+  const buildCommand = (includeTier: boolean) =>
+    new ConverseCommand({
+      modelId,
+      messages: [{ role: 'user', content: [{ text: prompt }] }],
+      inferenceConfig: {
+        maxTokens: 8192,
+        temperature: 0,
+      },
+      ...(includeTier && effectiveTier !== 'default'
+        ? { serviceTier: { type: effectiveTier } }
+        : {}),
+    });
+
+  let useServiceTier = effectiveTier !== 'default';
+  const execute = () =>
+    client.send(buildCommand(useServiceTier), {
+      abortSignal: AbortSignal.timeout(config.bedrockTimeoutMs),
+    });
+
+  let response;
+  const maxRetries = 6;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      response = await execute();
+      break;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (
+        useServiceTier &&
+        /serviceTier|service.?tier|validationexception/i.test(msg)
+      ) {
+        // Graceful fallback if a custom model override rejects serviceTier
+        useServiceTier = false;
+        effectiveTier = 'default';
+        continue;
+      }
+      const isThrottle = /throttl|too many requests|429|rate exceeded|service unavailable/i.test(
+        msg,
+      );
+      if (isThrottle && attempt < maxRetries) {
+        const delayMs = Math.min(60_000, 3_000 * 2 ** attempt) + Math.random() * 1_500;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  if (!response) {
+    throw new Error('Bedrock extract call failed after retries');
+  }
+
+  // Gentle pacing to smooth burst rate while relying on exponential backoff on 429
+  const pacingDelayMs = options.pacingDelayMs ?? 250;
+  if (pacingDelayMs > 0) {
+    await new Promise((r) => setTimeout(r, pacingDelayMs));
+  }
+
+  budget.recordUsage(
+    response.usage?.inputTokens ?? 0,
+    response.usage?.outputTokens ?? 0,
+    0,
+    { serviceTier: effectiveTier, modelId },
+  );
+
+  const text = (response.output?.message?.content ?? [])
+    .map((b) => ('text' in b && b.text ? b.text : ''))
+    .filter(Boolean)
+    .join('\n');
+
+  return parseDishExtractionResponse(text, sourceUrl);
 }
 
 const NON_MENU_BOILERPLATE_LINE =
@@ -616,6 +683,98 @@ export function computeSnapshotsCombinedHash(
   return sha256(sig);
 }
 
+/**
+ * Pure $0 snapshot scoring, content-hash/line deduplication, 22,000-char cap,
+ * pre-extraction extractability gate, and 4-chunk cap shared identically by
+ * online `extract`, `--service-tier flex`, and Bedrock Batch `extract-batch`.
+ */
+export function prepareExtractionChunksForRestaurant(
+  snapshots: MenuSnapshotRecord[],
+): PreparedExtractionResult {
+  const combinedHash = computeSnapshotsCombinedHash(snapshots);
+  const primarySnapshotId = snapshots[0].id;
+
+  const preparedSnapshots: Array<{ sourceUrl: string; text: string }> = [];
+  const seenContentHashes = new Set<string>();
+  const seenLines = new Set<string>();
+  let restaurantCharsProcessed = 0;
+
+  const prioritizedSnapshots = [...snapshots].sort(
+    (a, b) => scoreSnapshotForExtraction(b) - scoreSnapshotForExtraction(a),
+  );
+
+  for (const snap of prioritizedSnapshots) {
+    if (seenContentHashes.has(snap.content_hash)) continue;
+    seenContentHashes.add(snap.content_hash);
+
+    // Strip repeated lines (nav/footers or duplicate full-menu JSON payloads across tabs)
+    const freshLines: string[] = [];
+    for (const rawLine of snap.raw_text.split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const isHeader =
+        /^#{1,3}\s+/.test(trimmed) || /^---\s*(PAGE|TAB)/i.test(trimmed);
+      const normLine = normalizeText(trimmed);
+      if (!isHeader && normLine.length >= 6) {
+        if (seenLines.has(normLine)) continue;
+        seenLines.add(normLine);
+      }
+      freshLines.push(trimmed);
+    }
+
+    const uniqueText = freshLines.join('\n').trim();
+    if (uniqueText.length < 40) continue;
+
+    const remainingBudget =
+      MAX_UNIQUE_CHARS_PER_RESTAURANT - restaurantCharsProcessed;
+    if (remainingBudget <= 100) break;
+
+    const boundedText =
+      uniqueText.length > remainingBudget
+        ? uniqueText.slice(0, remainingBudget)
+        : uniqueText;
+    restaurantCharsProcessed += boundedText.length;
+    preparedSnapshots.push({ sourceUrl: snap.source_url, text: boundedText });
+  }
+
+  const combinedPreview = preparedSnapshots.map((p) => p.text).join('\n');
+  const gate = snapshotLooksExtractable(combinedPreview);
+  if (!gate.ok) {
+    return {
+      ok: false,
+      combinedHash,
+      primarySnapshotId,
+      reason: `empty_menu: skipped pre-extract (${gate.reason ?? 'no_menu'})`,
+    };
+  }
+
+  const chunks: PreparedExtractionChunk[] = [];
+  for (const snap of preparedSnapshots) {
+    if (chunks.length >= MAX_CHUNKS_PER_RESTAURANT) break;
+    const splitChunks = chunkMenuText(snap.text);
+    for (const chunk of splitChunks) {
+      if (chunks.length >= MAX_CHUNKS_PER_RESTAURANT) break;
+      chunks.push({ sourceUrl: snap.sourceUrl, text: chunk });
+    }
+  }
+
+  if (chunks.length === 0) {
+    return {
+      ok: false,
+      combinedHash,
+      primarySnapshotId,
+      reason: 'empty_menu: skipped pre-extract (no_chunks)',
+    };
+  }
+
+  return {
+    ok: true,
+    combinedHash,
+    primarySnapshotId,
+    chunks,
+  };
+}
+
 export async function runExtractStage(
   store: MenuStore,
   budget: BudgetTracker,
@@ -626,6 +785,10 @@ export async function runExtractStage(
     force?: boolean;
     concurrency?: number;
     restaurantIds?: number[];
+    modelId?: string;
+    serviceTier?: BedrockServiceTier;
+    bedrockClient?: BedrockConverseClientLike;
+    pacingDelayMs?: number;
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
@@ -656,7 +819,9 @@ export async function runExtractStage(
 
   if (targets.length === 0) return summary;
 
-  const client = new BedrockRuntimeClient({ region: config.awsRegion });
+  const ownsClient = !options.bedrockClient;
+  const client: BedrockConverseClientLike =
+    options.bedrockClient ?? new BedrockRuntimeClient({ region: config.awsRegion });
   const concurrency = Math.max(
     1,
     Math.min(options.concurrency ?? config.extractConcurrency, targets.length),
@@ -721,78 +886,31 @@ export async function runExtractStage(
 
       store.updateJob(r.id, 'extract', 'running');
       try {
-        const preparedSnapshots: Array<{ sourceUrl: string; text: string }> = [];
-        const seenContentHashes = new Set<string>();
-        const seenLines = new Set<string>();
-        let restaurantCharsProcessed = 0;
-        const maxUniqueCharsPerRestaurant = 22_000;
-
-        const prioritizedSnapshots = [...snapshots].sort(
-          (a, b) => scoreSnapshotForExtraction(b) - scoreSnapshotForExtraction(a),
-        );
-
-        for (const snap of prioritizedSnapshots) {
-          if (seenContentHashes.has(snap.content_hash)) continue;
-          seenContentHashes.add(snap.content_hash);
-
-          // Strip repeated lines (nav/footers or duplicate full-menu JSON payloads across tabs)
-          const freshLines: string[] = [];
-          for (const rawLine of snap.raw_text.split('\n')) {
-            const trimmed = rawLine.trim();
-            if (!trimmed) continue;
-            const isHeader =
-              /^#{1,3}\s+/.test(trimmed) || /^---\s*(PAGE|TAB)/i.test(trimmed);
-            const normLine = normalizeText(trimmed);
-            if (!isHeader && normLine.length >= 6) {
-              if (seenLines.has(normLine)) continue;
-              seenLines.add(normLine);
-            }
-            freshLines.push(trimmed);
-          }
-
-          const uniqueText = freshLines.join('\n').trim();
-          if (uniqueText.length < 40) continue;
-
-          const remainingBudget =
-            maxUniqueCharsPerRestaurant - restaurantCharsProcessed;
-          if (remainingBudget <= 100) break;
-
-          const boundedText =
-            uniqueText.length > remainingBudget
-              ? uniqueText.slice(0, remainingBudget)
-              : uniqueText;
-          restaurantCharsProcessed += boundedText.length;
-          preparedSnapshots.push({ sourceUrl: snap.source_url, text: boundedText });
-        }
-
-        const combinedPreview = preparedSnapshots.map((p) => p.text).join('\n');
-        const gate = snapshotLooksExtractable(combinedPreview);
-        if (!gate.ok) {
-          const reason = `empty_menu: skipped pre-extract (${gate.reason ?? 'no_menu'})`;
+        const prepared = prepareExtractionChunksForRestaurant(snapshots);
+        if (!prepared.ok) {
           summary.failed++;
-          store.updateRestaurantCrawlStatus(r.id, 'failed', reason);
-          store.updateJob(r.id, 'extract', 'failed', reason);
-          options.onProgress?.(`[extract:skip-empty] ${r.name} -> ${reason}`);
+          store.updateRestaurantCrawlStatus(r.id, 'failed', prepared.reason);
+          store.updateJob(r.id, 'extract', 'failed', prepared.reason);
+          options.onProgress?.(`[extract:skip-empty] ${r.name} -> ${prepared.reason}`);
           continue;
         }
 
         const allExtracted: ExtractedDish[] = [];
-        let chunksSent = 0;
-        for (const snap of preparedSnapshots) {
-          if (chunksSent >= MAX_CHUNKS_PER_RESTAURANT) break;
-          const chunks = chunkMenuText(snap.text);
-          for (const chunk of chunks) {
-            if (options.shouldStop?.() || chunksSent >= MAX_CHUNKS_PER_RESTAURANT) break;
-            chunksSent++;
-            const dishes = await extractDishesFromChunk(
-              client,
-              r.name,
-              snap.sourceUrl,
-              chunk,
-              budget,
-            );
-            allExtracted.push(...dishes);
-          }
+        for (const chunk of prepared.chunks) {
+          if (options.shouldStop?.()) break;
+          const dishes = await extractDishesFromChunk(
+            client,
+            r.name,
+            chunk.sourceUrl,
+            chunk.text,
+            budget,
+            {
+              modelId: options.modelId,
+              serviceTier: options.serviceTier,
+              pacingDelayMs: options.pacingDelayMs,
+            },
+          );
+          allExtracted.push(...dishes);
         }
 
         const deduped = dedupeDishesAcrossSnapshots(allExtracted);
@@ -809,8 +927,8 @@ export async function runExtractStage(
 
         const savedCount = store.replaceDishesForRestaurant(
           r.id,
-          snapshots[0].id,
-          combinedHash,
+          prepared.primarySnapshotId,
+          prepared.combinedHash,
           deduped,
         );
 
@@ -849,7 +967,9 @@ export async function runExtractStage(
   try {
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
   } finally {
-    client.destroy();
+    if (ownsClient) {
+      client.destroy?.();
+    }
   }
 
   if (budgetTripped) {

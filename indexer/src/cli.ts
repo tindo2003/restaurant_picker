@@ -1,9 +1,21 @@
 #!/usr/bin/env node
 import crypto from 'node:crypto';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { Command } from 'commander';
-import { config, ensureRuntimeDirs } from './config.js';
+import {
+  config,
+  ensureRuntimeDirs,
+  isOvertureRegionPreset,
+  OVERTURE_REGION_PRESETS,
+  parseBboxString,
+  parseBedrockServiceTier,
+  type BedrockServiceTier,
+  type OvertureRegionPreset,
+} from './config.js';
 import { MenuStore } from './db/store.js';
 import { runSeedStage } from './seed/sccSocrata.js';
+import { runOvertureSeedStage } from './seed/overtureSeed.js';
 import {
   buildOvertureSpatialIndex,
   loadOverturePlaces,
@@ -14,6 +26,7 @@ import { runGeoAuditStage } from './discover/geoValidator.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
 import { runExtractStage } from './extract/dishExtractor.js';
+import { runExtractBatchStage } from './extract/batchExtractor.js';
 import { runEnrichStage } from './enrich/dishEnricher.js';
 import { runEmbedStage } from './embed/dishEmbedder.js';
 import {
@@ -24,6 +37,29 @@ import {
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
+
+export type ExtractMode = 'online' | 'flex' | 'batch' | 'skip';
+
+export function parseExtractMode(raw?: string | null): ExtractMode {
+  const norm = (raw ?? 'online').trim().toLowerCase();
+  if (norm === 'online' || norm === 'flex' || norm === 'batch' || norm === 'skip') {
+    return norm;
+  }
+  throw new Error(
+    `Invalid --extract-mode "${raw}". Expected one of: online, flex, batch, skip.`,
+  );
+}
+
+export function resolveServiceTierOption(raw?: string | null): BedrockServiceTier {
+  if (!raw || !raw.trim()) return config.bedrockServiceTier;
+  const parsed = parseBedrockServiceTier(raw);
+  if (!parsed) {
+    throw new Error(
+      `Invalid --service-tier "${raw}". Expected one of: default, flex, priority.`,
+    );
+  }
+  return parsed;
+}
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -77,37 +113,95 @@ function createInterruptController(): {
 const program = new Command();
 program
   .name('indexer')
-  .description('Standalone Bay Area Menu Indexer CLI')
-  .version('0.2.0')
+  .description('Standalone Multi-Region Restaurant Menu Indexer CLI')
+  .version('0.3.0')
   .option('--db <path>', 'Override SQLite database path');
+
+const REGION_PRESET_NAMES = Object.keys(OVERTURE_REGION_PRESETS).join(', ');
 
 program
   .command('seed')
   .description(
-    'Stage 1: Seed 150 stratified San Jose restaurants (default), stratified county canary (--canary <n>), or all Santa Clara County restaurants (--all) + 18 golden edge cases',
+    'Stage 1: Seed restaurants from Santa Clara County DEH (--source scc, default) or Universal Overture Maps Places (--source overture --region <preset> | --bbox <minLng,minLat,maxLng,maxLat>)',
   )
+  .option('--source <source>', 'Seed data source: scc (default) or overture', 'scc')
+  .option(
+    '--region <preset>',
+    `Overture region preset (${REGION_PRESET_NAMES}) when using --source overture`,
+  )
+  .option(
+    '--bbox <minLng,minLat,maxLng,maxLat>',
+    'Custom bounding box (minLng,minLat,maxLng,maxLat) when using --source overture',
+  )
+  .option(
+    '--min-confidence <n>',
+    'Minimum Overture confidence threshold (0-1) when using --source overture',
+    String(config.overtureSeedMinConfidence),
+  )
+  .option('--force-refresh', 'Bypass local Overture S3 JSON cache when using --source overture')
+  .option('--skip-golden', 'Skip merging regional golden benchmark spots when using --source overture')
   .option('--all', 'Seed all eligible Santa Clara County DEH restaurants (no 150-row pilot cap)')
-  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
-  .option('--city <city>', 'Filter SCC DEH seed to a specific city (e.g. SUNNYVALE, CUPERTINO)')
-  .option('--zip <zip>', 'Filter SCC DEH seed to a specific 5-digit ZIP code')
-  .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
-  .option('--skip-scc', 'Only seed the golden edge-case restaurants')
+  .option('--canary <n>', 'Seed a deterministic proportional stratified canary sample of <n> restaurants')
+  .option('--city <city>', 'Filter seed to a specific city (e.g. SUNNYVALE, SAN FRANCISCO)')
+  .option('--zip <zip>', 'Filter seed to a specific 5-digit ZIP code')
+  .option('--include-national-chains', 'Include top ~30 national fast-food/coffee chains (excluded by default)')
+  .option('--skip-scc', 'Only seed the golden edge-case restaurants (scc source only)')
   .option('--salt <seed>', 'Deterministic sampling salt (pilot/canary mode)', 'sj-pilot-v1')
   .action(async (opts) => {
+    const source = String(opts.source ?? 'scc').trim().toLowerCase();
+    if (source !== 'scc' && source !== 'overture') {
+      throw new Error(`Invalid --source "${opts.source}". Expected "scc" or "overture".`);
+    }
+
     const store = openStore(program.opts().db);
     const start = Date.now();
     try {
-      const summary = await runSeedStage(store, {
-        skipScc: Boolean(opts.skipScc),
-        all: Boolean(opts.all),
-        canaryCount: parseIntOpt(opts.canary),
-        city: opts.city,
-        zip: opts.zip,
-        includeNationalChains: Boolean(opts.includeNationalChains),
-        seedSalt: opts.salt,
-      });
-      console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
-      console.log(JSON.stringify(summary, null, 2));
+      if (source === 'overture') {
+        if (!opts.region && !opts.bbox) {
+          throw new Error(
+            `--source overture requires either --region <${REGION_PRESET_NAMES}> or --bbox <minLng,minLat,maxLng,maxLat>.`,
+          );
+        }
+        let region: OvertureRegionPreset | undefined;
+        if (opts.region) {
+          const normalizedRegion = String(opts.region).trim().toLowerCase();
+          if (!isOvertureRegionPreset(normalizedRegion)) {
+            throw new Error(
+              `Unknown --region "${opts.region}". Supported presets: ${REGION_PRESET_NAMES}`,
+            );
+          }
+          region = normalizedRegion;
+        }
+        const bbox = opts.bbox ? parseBboxString(String(opts.bbox)) : undefined;
+        const minConfidence = parseFloatOpt(opts.minConfidence) ?? config.overtureSeedMinConfidence;
+
+        const summary = await runOvertureSeedStage(store, {
+          region,
+          bbox,
+          minConfidence,
+          includeNationalChains: Boolean(opts.includeNationalChains),
+          includeGolden: !opts.skipGolden,
+          city: opts.city,
+          zip: opts.zip,
+          canaryCount: parseIntOpt(opts.canary),
+          seedSalt: opts.salt,
+          forceRefresh: Boolean(opts.forceRefresh),
+        });
+        console.log('Overture seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const summary = await runSeedStage(store, {
+          skipScc: Boolean(opts.skipScc),
+          all: Boolean(opts.all),
+          canaryCount: parseIntOpt(opts.canary),
+          city: opts.city,
+          zip: opts.zip,
+          includeNationalChains: Boolean(opts.includeNationalChains),
+          seedSalt: opts.salt,
+        });
+        console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
+        console.log(JSON.stringify(summary, null, 2));
+      }
     } finally {
       store.close();
     }
@@ -347,8 +441,15 @@ program
   .option('--only-failed', 'Only retry failed extract jobs')
   .option('--force', 'Re-extract even if snapshot hash is unchanged')
   .option('--concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--model <id>', 'Override Bedrock model ID (e.g. global.amazon.nova-2-lite-v1:0)')
+  .option(
+    '--service-tier <tier>',
+    'Bedrock Converse service tier: default, flex (50% off), or priority',
+    config.bedrockServiceTier,
+  )
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const serviceTier = resolveServiceTierOption(opts.serviceTier);
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
@@ -364,13 +465,15 @@ program
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
         concurrency: parseIntOpt(opts.concurrency),
+        modelId: opts.model,
+        serviceTier,
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
       processed = summary.processed;
       console.log('\nExtract summary:', JSON.stringify(summary, null, 2));
       console.log(
-        `Session cost: $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
+        `Session cost (${serviceTier}): $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
       );
     } catch (err) {
       if (err instanceof BudgetCapError) {
@@ -397,6 +500,113 @@ program
     }
   });
 
+program
+  .command('extract-batch')
+  .description(
+    'Stage 4B: 50%-off AWS Bedrock Batch Inference extraction via S3 Converse JSONL with intra-batch chain cloning & automatic Flex fallback below 100 records',
+  )
+  .option('--limit <n>', 'Limit number of pending restaurants to prepare')
+  .option('--golden-only', 'Only extract golden edge-case restaurants')
+  .option('--only-failed', 'Only retry failed extract jobs')
+  .option('--force', 'Re-extract even if snapshot hash is unchanged')
+  .option('--model <id>', 'Bedrock Batch inference profile ID', config.bedrockBatchModelId)
+  .option('--s3-bucket <bucket>', 'S3 bucket for batch input/output JSONL', config.bedrockBatchS3Bucket)
+  .option('--s3-prefix <prefix>', 'S3 prefix for batch artifacts', config.bedrockBatchS3Prefix)
+  .option('--batch-role-arn <arn>', 'IAM role ARN trusting bedrock.amazonaws.com (env BEDROCK_BATCH_ROLE_ARN)')
+  .option('--role-arn <arn>', 'Alias for --batch-role-arn')
+  .option('--job-name-prefix <prefix>', 'Prefix for Bedrock batch job names', 'dishmap')
+  .option('--min-batch-records <n>', 'Minimum records required for Batch before falling back to Flex', String(config.bedrockBatchMinRecords))
+  .option('--fallback-online-below <n>', 'Alias for --min-batch-records')
+  .option('--max-records-per-job <n>', 'Max JSONL records per Bedrock batch shard', String(config.bedrockBatchMaxRecordsPerJob))
+  .option('--poll-interval-sec <n>', 'Polling interval in seconds for GetModelInvocationJob', String(config.bedrockBatchPollIntervalSec))
+  .option('--concurrency <n>', 'Parallel workers if falling back to online Flex tier', String(config.extractConcurrency))
+  .option('--fallback-flex-if-no-role', 'Automatically fall back to online Converse --service-tier flex (50% off) if BEDROCK_BATCH_ROLE_ARN is unset')
+  .option('--strict-batch', 'Fail fast instead of falling back to Flex when record count < min or role ARN is missing')
+  .option('--dry-run', 'Prepare $0 plan, leader/follower dedupe counts, and estimated 50%-off batch cost without calling AWS')
+  .option('--submit-only', 'Upload JSONL, submit Bedrock batch job(s), save state JSON, and exit without polling')
+  .option('--resume <jobArn>', 'Resume polling and ingestion for an existing Bedrock batch job ARN')
+  .option('--ingest-from <path>', 'Ingest local .jsonl.out file or directory against saved batch state manifest')
+  .option('--state-file <path>', 'Path to local batch state manifest JSON')
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
+  .action(async (opts) => {
+    const dbPath = program.opts().db ?? config.dbPath;
+    const store = openStore(dbPath);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const start = Date.now();
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
+    const interrupt = createInterruptController();
+    const defaultStateFile =
+      dbPath !== ':memory:'
+        ? `${path.resolve(dbPath)}.extract-batch-state.json`
+        : undefined;
+    const stateFilePath = opts.stateFile
+      ? path.resolve(String(opts.stateFile))
+      : defaultStateFile;
+    let processed = 0;
+    let metricsStage = 'extract_batch';
+
+    try {
+      const summary = await runExtractBatchStage(store, budget, {
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        onlyFailed: Boolean(opts.onlyFailed),
+        force: Boolean(opts.force),
+        modelId: opts.model,
+        s3Bucket: opts.s3Bucket,
+        s3Prefix: opts.s3Prefix,
+        roleArn: opts.batchRoleArn || opts.roleArn || config.bedrockBatchRoleArn,
+        jobNamePrefix: opts.jobNamePrefix,
+        minBatchRecords:
+          parseIntOpt(opts.minBatchRecords) ??
+          parseIntOpt(opts.fallbackOnlineBelow) ??
+          config.bedrockBatchMinRecords,
+        maxRecordsPerJob: parseIntOpt(opts.maxRecordsPerJob),
+        pollIntervalSec: parseIntOpt(opts.pollIntervalSec),
+        concurrency: parseIntOpt(opts.concurrency),
+        fallbackFlexIfNoRole: Boolean(opts.fallbackFlexIfNoRole),
+        strictBatch: Boolean(opts.strictBatch),
+        dryRun: Boolean(opts.dryRun),
+        submitOnly: Boolean(opts.submitOnly),
+        resumeJobArn: opts.resume,
+        ingestFromPath: opts.ingestFrom,
+        stateFilePath,
+        shouldStop: interrupt.shouldStop,
+        onProgress: (m) => console.log(m),
+      });
+      processed = summary.processed;
+      if (summary.executionMode === 'flex_fallback') {
+        metricsStage = 'extract';
+      }
+      console.log('\nExtract-batch summary:', JSON.stringify(summary, null, 2));
+      console.log(
+        `Session cost (${summary.executionMode}): $${budget.sessionCostUsd.toFixed(4)} | Cumulative spend: $${budget.totalSpentUsd.toFixed(4)} / $${capUsd.toFixed(2)}`,
+      );
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      if (!opts.dryRun && (processed > 0 || budget.sessionCostUsd > 0)) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: metricsStage,
+          restaurants_processed: processed,
+          input_tokens: budget.inputTokens,
+          output_tokens: budget.outputTokens,
+          grounding_calls: 0,
+          estimated_cost_usd: budget.sessionCostUsd,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
+      store.close();
+    }
+  });
+
 async function runSinglePipelineBatch(params: {
   store: MenuStore;
   runId: string;
@@ -406,6 +616,9 @@ async function runSinglePipelineBatch(params: {
   resolveConcurrency?: number;
   crawlConcurrency?: number;
   extractConcurrency?: number;
+  extractServiceTier?: BedrockServiceTier;
+  extractModelId?: string;
+  skipExtract?: boolean;
   preloadedOvertureIndex?: OvertureSpatialIndex | null;
   keepMedia?: boolean;
   useSerpApi?: boolean;
@@ -421,6 +634,9 @@ async function runSinglePipelineBatch(params: {
     resolveConcurrency,
     crawlConcurrency,
     extractConcurrency,
+    extractServiceTier,
+    extractModelId,
+    skipExtract,
     preloadedOvertureIndex,
     keepMedia,
     useSerpApi,
@@ -535,8 +751,10 @@ async function runSinglePipelineBatch(params: {
     }
   }
 
-  if (!shouldStop()) {
-    console.log('\n=== Stage 4: Extract ===');
+  if (!skipExtract && !shouldStop()) {
+    console.log(
+      `\n=== Stage 4: Extract${extractServiceTier && extractServiceTier !== 'default' ? ` (${extractServiceTier})` : ''} ===`,
+    );
     const extractStart = Date.now();
     const extractBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     let processed = 0;
@@ -545,6 +763,8 @@ async function runSinglePipelineBatch(params: {
         limit,
         onlyGolden,
         concurrency: extractConcurrency,
+        serviceTier: extractServiceTier,
+        modelId: extractModelId,
         shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -577,11 +797,13 @@ program
   .option('--golden-only', 'Run only on golden edge-case restaurants')
   .option('--concurrency <n>', 'Parallel crawl workers')
   .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--service-tier <tier>', 'Bedrock Converse service tier for extract: default, flex, priority', config.bedrockServiceTier)
   .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR')
   .option('--use-serpapi', 'Enable quota-capped Tier 4 SerpApi backfill for failed/missed spots')
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls', String(config.maxSerpApiCalls))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const extractServiceTier = resolveServiceTierOption(opts.serviceTier);
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
@@ -600,6 +822,7 @@ program
         onlyGolden: Boolean(opts.goldenOnly),
         crawlConcurrency: parseIntOpt(opts.concurrency),
         extractConcurrency: parseIntOpt(opts.extractConcurrency),
+        extractServiceTier,
         keepMedia: opts.keepMedia ? true : undefined,
         useSerpApi: Boolean(opts.useSerpapi),
         serpApiRemaining: {
@@ -632,25 +855,59 @@ program
 program
   .command('run-all')
   .description(
-    'Resumable chunked Santa Clara County pipeline: seed --all (or --canary <n>) -> batched resolve/crawl/extract with SIGINT checkpointing & rotating SQLite backups -> report & export',
+    'Resumable chunked regional pipeline: seed (SCC DEH or --source overture --region/--bbox) -> batched resolve/crawl + online/flex/batch extract with SIGINT checkpointing & rotating SQLite backups -> report & export',
   )
+  .option('--source <source>', 'Seed data source: scc (default) or overture', 'scc')
+  .option(
+    '--region <preset>',
+    `Overture region preset (${REGION_PRESET_NAMES}) when using --source overture`,
+  )
+  .option(
+    '--bbox <minLng,minLat,maxLng,maxLat>',
+    'Custom bounding box (minLng,minLat,maxLng,maxLat) when using --source overture',
+  )
+  .option(
+    '--min-confidence <n>',
+    'Minimum Overture confidence threshold (0-1) when using --source overture',
+    String(config.overtureSeedMinConfidence),
+  )
+  .option('--skip-golden', 'Skip merging regional golden benchmark spots during Overture seed')
   .option('--batch-size <n>', 'Restaurants processed per resumable batch', '500')
   .option('--max-batches <n>', 'Optional max batches to execute in this invocation')
-  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
-  .option('--city <city>', 'Optional single-city filter for SCC seed')
-  .option('--zip <zip>', 'Optional single-ZIP filter for SCC seed')
-  .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
-  .option('--skip-seed', 'Skip re-fetching SCC DEH seed (resume existing DB directly)')
+  .option('--canary <n>', 'Seed a deterministic proportional stratified canary sample of <n> restaurants')
+  .option('--city <city>', 'Optional single-city filter for seed')
+  .option('--zip <zip>', 'Optional single-ZIP filter for seed')
+  .option('--include-national-chains', 'Include top ~30 national fast-food/coffee chains (excluded by default)')
+  .option('--skip-seed', 'Skip re-fetching seed (resume existing DB directly)')
   .option('--resolve-concurrency <n>', 'Parallel URL resolve workers', String(config.resolveConcurrency))
   .option('--crawl-concurrency <n>', 'Parallel crawl workers', String(config.crawlConcurrency))
   .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--extract-mode <mode>', 'Extraction mode: online (default), flex (50% off), batch (Bedrock Batch 50% off), or skip', 'online')
+  .option('--service-tier <tier>', 'Bedrock Converse service tier when --extract-mode online: default, flex, priority', config.bedrockServiceTier)
+  .option('--model <id>', 'Override Bedrock model ID for extract / extract-batch')
+  .option('--batch-role-arn <arn>', 'IAM role ARN for Bedrock Batch when --extract-mode batch')
+  .option('--s3-bucket <bucket>', 'S3 bucket for Bedrock Batch JSONL when --extract-mode batch', config.bedrockBatchS3Bucket)
+  .option('--s3-prefix <prefix>', 'S3 prefix for Bedrock Batch JSONL when --extract-mode batch', config.bedrockBatchS3Prefix)
+  .option('--min-batch-records <n>', 'Minimum records for Bedrock Batch before Flex fallback', String(config.bedrockBatchMinRecords))
+  .option('--fallback-flex-if-no-role', 'Fall back to Flex (50% off) if --extract-mode batch has no role ARN')
   .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR')
   .option('--no-backup', 'Skip rotating WAL-safe SQLite backup after each batch')
   .option('--use-serpapi', 'Enable quota-capped Tier 4 SerpApi backfill for failed/missed spots')
   .option('--max-serpapi-calls <n>', 'Hard cap on total SerpApi API calls across batches', String(config.maxSerpApiCalls))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
-    const store = openStore(program.opts().db);
+    const source = String(opts.source ?? 'scc').trim().toLowerCase();
+    if (source !== 'scc' && source !== 'overture') {
+      throw new Error(`Invalid --source "${opts.source}". Expected "scc" or "overture".`);
+    }
+    const extractMode = parseExtractMode(opts.extractMode);
+    const extractServiceTier: BedrockServiceTier =
+      extractMode === 'flex'
+        ? 'flex'
+        : resolveServiceTierOption(opts.serviceTier);
+
+    const dbPath = program.opts().db ?? config.dbPath;
+    const store = openStore(dbPath);
     const runId = crypto.randomUUID().slice(0, 8);
     const runStart = Date.now();
     const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
@@ -661,6 +918,10 @@ program
       value: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
     };
     const interrupt = createInterruptController();
+    const backupPrefix =
+      source === 'overture'
+        ? `${String(opts.region || 'overture').toLowerCase()}-batch`
+        : 'scc-batch';
 
     try {
       const recovered = store.recoverStuckRunningJobs();
@@ -669,41 +930,77 @@ program
       }
 
       if (!opts.skipSeed) {
-        console.log(
-          canaryCount
-            ? `=== Stage 1: Seed (Santa Clara County Stratified Canary: ${canaryCount} + 18 golden) ===`
-            : '=== Stage 1: Seed (Santa Clara County All) ===',
-        );
-        const seedRes = await runSeedStage(store, {
-          all: !canaryCount,
-          canaryCount,
-          city: opts.city,
-          zip: opts.zip,
-          includeNationalChains: Boolean(opts.includeNationalChains),
-        });
-        console.log(
-          JSON.stringify(
-            {
-              mode: seedRes.mode,
-              rawFetched: seedRes.rawFetched,
-              filteredOut: seedRes.filteredOut,
-              nationalChainsExcluded: seedRes.nationalChainsExcluded,
-              deduped: seedRes.deduped,
-              eligiblePool: seedRes.eligiblePool,
-              seeded: seedRes.pilotSampled,
-              goldenUpserted: seedRes.goldenUpserted,
-              citiesCount: Object.keys(seedRes.byCity).length,
-            },
-            null,
-            2,
-          ),
-        );
+        if (source === 'overture') {
+          if (!opts.region && !opts.bbox) {
+            throw new Error(
+              `--source overture requires either --region <${REGION_PRESET_NAMES}> or --bbox <minLng,minLat,maxLng,maxLat>.`,
+            );
+          }
+          let region: OvertureRegionPreset | undefined;
+          if (opts.region) {
+            const normalizedRegion = String(opts.region).trim().toLowerCase();
+            if (!isOvertureRegionPreset(normalizedRegion)) {
+              throw new Error(
+                `Unknown --region "${opts.region}". Supported presets: ${REGION_PRESET_NAMES}`,
+              );
+            }
+            region = normalizedRegion;
+          }
+          const bbox = opts.bbox ? parseBboxString(String(opts.bbox)) : undefined;
+          const minConfidence =
+            parseFloatOpt(opts.minConfidence) ?? config.overtureSeedMinConfidence;
+
+          console.log(
+            `=== Stage 1: Seed (Overture Maps: ${region ?? 'custom_bbox'}) ===`,
+          );
+          const seedRes = await runOvertureSeedStage(store, {
+            region,
+            bbox,
+            minConfidence,
+            includeNationalChains: Boolean(opts.includeNationalChains),
+            includeGolden: !opts.skipGolden,
+            city: opts.city,
+            zip: opts.zip,
+            canaryCount,
+          });
+          console.log(JSON.stringify(seedRes, null, 2));
+        } else {
+          console.log(
+            canaryCount
+              ? `=== Stage 1: Seed (Santa Clara County Stratified Canary: ${canaryCount} + 18 golden) ===`
+              : '=== Stage 1: Seed (Santa Clara County All) ===',
+          );
+          const seedRes = await runSeedStage(store, {
+            all: !canaryCount,
+            canaryCount,
+            city: opts.city,
+            zip: opts.zip,
+            includeNationalChains: Boolean(opts.includeNationalChains),
+          });
+          console.log(
+            JSON.stringify(
+              {
+                mode: seedRes.mode,
+                rawFetched: seedRes.rawFetched,
+                filteredOut: seedRes.filteredOut,
+                nationalChainsExcluded: seedRes.nationalChainsExcluded,
+                deduped: seedRes.deduped,
+                eligiblePool: seedRes.eligiblePool,
+                seeded: seedRes.pilotSampled,
+                goldenUpserted: seedRes.goldenUpserted,
+                citiesCount: Object.keys(seedRes.byCity).length,
+              },
+              null,
+              2,
+            ),
+          );
+        }
       }
 
-      // Preload Overture spatial index ONCE across all batches
+      // Preload Overture spatial index ONCE across all batches (only needed for non-Overture seeds like SCC DEH)
       let preloadedOvertureIndex: OvertureSpatialIndex | null = null;
-      const pendingResolveCount = store.getRestaurantsForStage('resolve', { limit: 1 }).length;
-      if (pendingResolveCount > 0) {
+      const pendingResolveTargets = store.getRestaurantsForStage('resolve', { limit: 25 });
+      if (pendingResolveTargets.some((r) => r.source !== 'overture')) {
         try {
           console.log(
             `Preloading Overture Maps Places (${config.overtureRelease}) for Santa Clara County once for all batches...`,
@@ -719,6 +1016,7 @@ program
         }
       }
 
+      const skipPerBatchExtract = extractMode === 'batch' || extractMode === 'skip';
       let batchNum = 0;
       while (!interrupt.shouldStop()) {
         if (maxBatches && batchNum >= maxBatches) {
@@ -728,7 +1026,7 @@ program
         batchNum++;
         const batchStart = Date.now();
         console.log(
-          `\n================ Batch ${batchNum} (size=${batchSize}, spend=$${store.getRunTotals().spendUsd.toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
+          `\n================ Batch ${batchNum} (size=${batchSize}, extractMode=${extractMode}, spend=$${store.getRunTotals().spendUsd.toFixed(4)}/$${capUsd.toFixed(2)}) ================`,
         );
 
         const { workDone, crawlClones, extractClones } = await runSinglePipelineBatch({
@@ -739,6 +1037,9 @@ program
           resolveConcurrency: parseIntOpt(opts.resolveConcurrency),
           crawlConcurrency: parseIntOpt(opts.crawlConcurrency),
           extractConcurrency: parseIntOpt(opts.extractConcurrency),
+          extractServiceTier,
+          extractModelId: opts.model,
+          skipExtract: skipPerBatchExtract,
           preloadedOvertureIndex,
           keepMedia: opts.keepMedia ? true : undefined,
           useSerpApi: Boolean(opts.useSerpapi),
@@ -762,7 +1063,7 @@ program
           if (opts.backup !== false) {
             const backupPath = store.createRotatingBackup(
               config.backupsDir,
-              `scc-batch`,
+              backupPrefix,
               config.maxRollingBackups,
             );
             if (backupPath) {
@@ -770,8 +1071,52 @@ program
             }
           }
         } else {
-          console.log('No remaining pending jobs — full Santa Clara County run complete.');
+          console.log('No remaining pending jobs — all resolve/crawl batches complete.');
           break;
+        }
+      }
+
+      if (extractMode === 'batch' && !interrupt.shouldStop()) {
+        console.log('\n=== Stage 4B: Bedrock Batch Extraction ===');
+        const batchExtractStart = Date.now();
+        const batchBudget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
+        let batchProcessed = 0;
+        let metricsStage = 'extract_batch';
+        try {
+          const batchRes = await runExtractBatchStage(store, batchBudget, {
+            modelId: opts.model,
+            s3Bucket: opts.s3Bucket,
+            s3Prefix: opts.s3Prefix,
+            roleArn: opts.batchRoleArn || config.bedrockBatchRoleArn,
+            jobNamePrefix: `dishmap-${String(opts.region || 'region').toLowerCase()}`,
+            minBatchRecords: parseIntOpt(opts.minBatchRecords),
+            concurrency: parseIntOpt(opts.extractConcurrency),
+            fallbackFlexIfNoRole: Boolean(opts.fallbackFlexIfNoRole),
+            stateFilePath:
+              dbPath !== ':memory:'
+                ? `${path.resolve(dbPath)}.extract-batch-state.json`
+                : undefined,
+            shouldStop: interrupt.shouldStop,
+            onProgress: (m) => console.log(m),
+          });
+          batchProcessed = batchRes.processed;
+          if (batchRes.executionMode === 'flex_fallback') {
+            metricsStage = 'extract';
+          }
+          console.log('\nBatch extract summary:', JSON.stringify(batchRes, null, 2));
+        } finally {
+          if (batchProcessed > 0 || batchBudget.sessionCostUsd > 0) {
+            store.recordRunMetrics({
+              run_id: `${runId}-batch`,
+              stage: metricsStage,
+              restaurants_processed: batchProcessed,
+              input_tokens: batchBudget.inputTokens,
+              output_tokens: batchBudget.outputTokens,
+              grounding_calls: 0,
+              estimated_cost_usd: batchBudget.sessionCostUsd,
+              duration_ms: Date.now() - batchExtractStart,
+            });
+          }
         }
       }
 
@@ -1136,7 +1481,13 @@ program
     }
   });
 
-program.parseAsync(process.argv).catch((err) => {
-  console.error('Fatal error:', err);
-  process.exit(1);
-});
+const isDirectCliExecution =
+  typeof process.argv[1] === 'string' &&
+  pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+
+if (isDirectCliExecution) {
+  program.parseAsync(process.argv).catch((err) => {
+    console.error('Fatal error:', err);
+    process.exit(1);
+  });
+}

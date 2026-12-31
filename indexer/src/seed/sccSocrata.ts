@@ -180,8 +180,10 @@ export async function runSeedStage(
       if (dist > 100) return false;
       const sim = tokenSimilarity(r.name, g.name);
       const prefix =
-        r.normalized_name.startsWith(gNorm) ||
-        gNorm.startsWith(r.normalized_name);
+        r.normalized_name.length > 0 &&
+        gNorm.length > 0 &&
+        (r.normalized_name.startsWith(gNorm) ||
+          gNorm.startsWith(r.normalized_name));
       return sim >= 0.6 || prefix;
     });
 

@@ -6,12 +6,13 @@ import crypto from 'node:crypto';
  */
 export function normalizeText(input: string): string {
   return input
-    .normalize('NFD')
+    .normalize('NFKD')
     .replace(/[\u0300-\u036f]/g, '')
+    .normalize('NFC')
     .replace(/đ/g, 'd')
     .replace(/Đ/g, 'd')
     .toLowerCase()
-    .replace(/[^a-z0-9\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af]+/g, ' ')
+    .replace(/[^\p{L}\p{M}\p{N}]+/gu, ' ')
     .trim()
     .replace(/\s+/g, ' ');
 }
@@ -22,7 +23,7 @@ export function normalizeText(input: string): string {
  */
 export function normalizeBrandKey(name: string): string {
   return normalizeText(name)
-    .replace(/\b(llc|inc|corp|corporation|co|ltd)\b/g, ' ')
+    .replace(/\b(llc|inc|corp|corporation|co|ltd|lp|llp|pllc|pc)\b/g, ' ')
     .replace(/\b(no|store|unit|ste|suite|loc)\s*\d+\b/g, ' ')
     .replace(/\s+#?\d+\s*$/g, '')
     .replace(/\s+/g, ' ')
@@ -65,7 +66,13 @@ export function tokenSimilarity(a: string, b: string): number {
     'inc',
     'llc',
     'corp',
+    'corporation',
     'co',
+    'ltd',
+    'lp',
+    'llp',
+    'pllc',
+    'pc',
     'food',
     'express',
     'san',
@@ -79,6 +86,13 @@ export function tokenSimilarity(a: string, b: string): number {
     'silicon',
     'valley',
     'sanjose',
+    'nyc',
+    'ny',
+    'newyork',
+    'manhattan',
+    'brooklyn',
+    'queens',
+    'bronx',
     'store',
     'center',
     'plaza',

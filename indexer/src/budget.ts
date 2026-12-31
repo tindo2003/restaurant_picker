@@ -1,4 +1,9 @@
-import { estimateBedrockCostUsd, estimateEmbedCostUsd } from './config.js';
+import {
+  estimateBedrockBatchCostUsd,
+  estimateBedrockCostUsd,
+  estimateEmbedCostUsd,
+  type BedrockCostOptions,
+} from './config.js';
 
 function envRate(name: string, fallback: number): number {
   const raw = process.env[name];
@@ -35,14 +40,17 @@ export class BudgetCapError extends Error {
 export class BudgetTracker {
   public inputTokens = 0;
   public outputTokens = 0;
+  public batchInputTokens = 0;
+  public batchOutputTokens = 0;
   public haikuInputTokens = 0;
   public haikuOutputTokens = 0;
   public groundingCalls = 0;
   public embedTokens = 0;
+  private novaTokenCostUsd = 0;
   private readonly baseSpentUsd: number;
 
   constructor(
-    private readonly maxBudgetUsd: number,
+    public readonly maxBudgetUsd: number,
     priorSpentUsd = 0,
   ) {
     this.baseSpentUsd = priorSpentUsd;
@@ -50,11 +58,8 @@ export class BudgetTracker {
 
   public get sessionCostUsd(): number {
     return (
-      estimateBedrockCostUsd(
-        this.inputTokens,
-        this.outputTokens,
-        this.groundingCalls,
-      ) +
+      this.novaTokenCostUsd +
+      estimateBedrockCostUsd(0, 0, this.groundingCalls) +
       estimateHaikuCostUsd(this.haikuInputTokens, this.haikuOutputTokens) +
       estimateEmbedCostUsd(this.embedTokens)
     );
@@ -64,9 +69,20 @@ export class BudgetTracker {
     return this.baseSpentUsd + this.sessionCostUsd;
   }
 
+  public get remainingBudgetUsd(): number {
+    return Math.max(0, this.maxBudgetUsd - this.totalSpentUsd);
+  }
+
   public assertWithinBudget(): void {
     if (this.totalSpentUsd >= this.maxBudgetUsd) {
       throw new BudgetCapError(this.totalSpentUsd, this.maxBudgetUsd);
+    }
+  }
+
+  public assertCanAfford(additionalUsd: number): void {
+    const projected = this.totalSpentUsd + Math.max(0, additionalUsd);
+    if (projected > this.maxBudgetUsd) {
+      throw new BudgetCapError(projected, this.maxBudgetUsd);
     }
   }
 
@@ -74,10 +90,32 @@ export class BudgetTracker {
     inputTokens: number,
     outputTokens: number,
     groundingCalls = 0,
+    options?: BedrockCostOptions,
   ): void {
-    this.inputTokens += Math.max(0, inputTokens);
-    this.outputTokens += Math.max(0, outputTokens);
+    const inTok = Math.max(0, inputTokens);
+    const outTok = Math.max(0, outputTokens);
+    this.inputTokens += inTok;
+    this.outputTokens += outTok;
     this.groundingCalls += Math.max(0, groundingCalls);
+    this.novaTokenCostUsd += estimateBedrockCostUsd(inTok, outTok, 0, options);
+  }
+
+  public recordBatchUsage(
+    inputTokens: number,
+    outputTokens: number,
+    modelId?: string,
+  ): void {
+    const inTok = Math.max(0, inputTokens);
+    const outTok = Math.max(0, outputTokens);
+    this.inputTokens += inTok;
+    this.outputTokens += outTok;
+    this.batchInputTokens += inTok;
+    this.batchOutputTokens += outTok;
+    this.novaTokenCostUsd += estimateBedrockBatchCostUsd(
+      inTok,
+      outTok,
+      modelId,
+    );
   }
 
   public recordHaikuUsage(inputTokens: number, outputTokens: number): void {

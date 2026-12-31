@@ -1,4 +1,4 @@
-import { config } from '../config.js';
+import { config, getNycBoroughFromZip, resolveRestaurantState } from '../config.js';
 import type { MenuStore } from '../db/store.js';
 import type { BudgetTracker } from '../budget.js';
 import { isSantaClaraCountyZip } from '../seed/filters.js';
@@ -135,7 +135,8 @@ function formatPrice(rawPrice: unknown, extractedPrice?: number): string | null 
 }
 
 function isMatchingKnowledgeGraph(
-  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
+  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'> &
+    Partial<Pick<RestaurantRecord, 'lat' | 'lng' | 'source'>>,
   kgTitle: string | null,
   kgAddress: string | null,
 ): boolean {
@@ -152,21 +153,35 @@ function isMatchingKnowledgeGraph(
   }
 
   // If KG address has a 5-digit ZIP and restaurant has a ZIP, reject out-of-county mismatches
-  // while allowing adjacent Santa Clara County border ZIPs (e.g. San Jose 95129 vs Cupertino 95014).
+  // while allowing adjacent Santa Clara County border ZIPs (e.g. San Jose 95129 vs Cupertino 95014)
+  // and same-borough NYC ZIPs (e.g. Queens neighborhood border ZIPs).
   if (kgAddress && restaurant.city) {
     const kgNormAddr = normalizeText(kgAddress);
     const cityNorm = normalizeText(restaurant.city);
-    const zipMatch = kgAddress.match(/\b(\d{5})\b/);
+    const stateZipMatch = kgAddress.match(/\b[A-Z]{2}\s+(\d{5})(?:-\d{4})?\b/);
+    const trailingZipMatch = kgAddress.match(
+      /(?:,\s*|\s)(\d{5})(?:-\d{4})?(?:,?\s*(?:USA|US|United States))?\s*$/i,
+    );
+    const kgZip5 = stateZipMatch?.[1] ?? trailingZipMatch?.[1] ?? null;
+    const restaurantZip5 = restaurant.postal_code?.trim().match(/^(\d{5})/)?.[1] ?? '';
     const sameZip = Boolean(
-      zipMatch && restaurant.postal_code && zipMatch[1] === restaurant.postal_code.slice(0, 5),
+      kgZip5 && restaurantZip5 && kgZip5 === restaurantZip5,
     );
     const sameCity = cityNorm.length >= 3 && kgNormAddr.includes(cityNorm);
     const bothInScc = Boolean(
-      zipMatch &&
-        isSantaClaraCountyZip(zipMatch[1]) &&
+      kgZip5 &&
+        isSantaClaraCountyZip(kgZip5) &&
         (!restaurant.postal_code || isSantaClaraCountyZip(restaurant.postal_code.slice(0, 5))),
     );
-    if (zipMatch && !sameZip && !sameCity && !bothInScc) {
+    const kgNycBorough = kgZip5 ? getNycBoroughFromZip(kgZip5) : null;
+    const restaurantNycBorough = restaurantZip5 ? getNycBoroughFromZip(restaurantZip5) : null;
+    const bothInNyc = Boolean(
+      kgNycBorough &&
+        (restaurantZip5
+          ? restaurantNycBorough !== null && restaurantNycBorough === kgNycBorough
+          : resolveRestaurantState(restaurant) === 'NY'),
+    );
+    if (kgZip5 && !sameZip && !sameCity && !bothInScc && !bothInNyc) {
       return false;
     }
   }
@@ -182,7 +197,8 @@ export interface ParsedSerpApiMenu {
 }
 
 export function parseSerpApiMenuPayload(
-  restaurant: Pick<RestaurantRecord, 'name' | 'address' | 'city' | 'postal_code'>,
+  restaurant: Pick<RestaurantRecord, 'name' | 'address' | 'city' | 'postal_code'> &
+    Partial<Pick<RestaurantRecord, 'lat' | 'lng' | 'source'>>,
   kg: SerpApiGoogleSearchPayload['knowledge_graph'],
   payload: SerpApiGooglePlaceMenuPayload,
 ): ParsedSerpApiMenu | null {
@@ -273,7 +289,16 @@ export function parseSerpApiMenuPayload(
     typeof kg?.menu === 'string'
       ? asHttpUrl(kg.menu)
       : asHttpUrl(kgMenuObj?.link);
-  const fallbackQuery = `${restaurant.name} ${restaurant.address} ${restaurant.city} CA ${restaurant.postal_code}`.trim();
+  const stateCode = resolveRestaurantState(restaurant);
+  const fallbackQuery = [
+    restaurant.name,
+    restaurant.address,
+    restaurant.city,
+    stateCode,
+    restaurant.postal_code,
+  ]
+    .filter(Boolean)
+    .join(' ');
   const fallbackMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(fallbackQuery)}`;
 
   const sourceUrl =
@@ -344,7 +369,8 @@ function isNonFoodMapsPlace(primaryType: string | null, types: string[]): boolea
  * Extracts a matching Google Maps place (including data_id, closed status, and non-food classification).
  */
 export function extractMatchingMapsPlace(
-  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
+  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'> &
+    Partial<Pick<RestaurantRecord, 'lat' | 'lng' | 'source'>>,
   payload: SerpApiGoogleMapsPayload,
 ): MatchedMapsPlace | null {
   const candidates: SerpApiGoogleMapsCandidate[] = [];
@@ -379,7 +405,8 @@ export function extractMatchingMapsPlace(
  * Extracts a matching Google Maps data_id from a google_maps search payload.
  */
 export function extractMatchingMapsDataId(
-  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'>,
+  restaurant: Pick<RestaurantRecord, 'name' | 'city' | 'postal_code'> &
+    Partial<Pick<RestaurantRecord, 'lat' | 'lng' | 'source'>>,
   payload: SerpApiGoogleMapsPayload,
 ): string | null {
   const place = extractMatchingMapsPlace(restaurant, payload);
@@ -656,7 +683,8 @@ export async function runSerpApiBackfillStage(
       }
 
       summary.processed++;
-      const query = [r.name, r.address, r.city, 'CA', r.postal_code]
+      const stateCode = resolveRestaurantState(r);
+      const query = [r.name, r.address, r.city, stateCode, r.postal_code]
         .filter(Boolean)
         .join(' ');
       const fallbackMapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(query)}`;
