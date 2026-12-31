@@ -9,7 +9,14 @@
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "start": "node dist/server/src/index.js",
     "test": "vitest run",
-    "eval": "tsx src/eval/runEval.ts"
+    "eval": "tsx src/eval/runEval.ts",
+    "eval:tier0": "tsx src/eval/runTier0Eval.ts",
+    "eval:tier0:ci": "tsx src/eval/runTier0Eval.ts --fixture --strict --compare-baseline src/eval/baselines/tier0-fixture.baseline.json",
+    "eval:drift": "tsx src/eval/runStageBDrift.ts",
+    "eval:dashboard": "tsx src/eval/buildDashboard.ts",
+    "eval:canary": "tsx src/eval/canary.ts",
+    "eval:online-judge": "tsx src/eval/onlineJudge.ts",
+    "eval:mine": "tsx src/eval/mineFailures.ts"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.758.0",

@@ -13,12 +13,14 @@ export interface DishEmbeddingTextInput {
   raw_name: string;
   canonical_name: string;
   native_name?: string | null;
+  canonical_concept?: string | null;
+  dish_format?: string | null;
   category?: string | null;
   description?: string | null;
   flavor_tags?: string[] | string | null;
   dietary_tags?: string[] | string | null;
   vibe_cues?: string | null;
-  restaurant_name: string;
+  restaurant_name?: string | null;
 }
 
 export interface CohereEmbedBatchResult {
@@ -40,6 +42,7 @@ export interface EmbedStageOptions {
   modelId?: string;
   batchSize?: number;
   batchDelayMs?: number;
+  concurrency?: number;
   restaurantIds?: number[];
   shouldStop?: () => boolean;
   onProgress?: (msg: string) => void;
@@ -82,8 +85,9 @@ function parseStringTags(raw: string[] | string | null | undefined): string[] {
 
 /**
  * Builds deterministic text for Cohere Multilingual v3 embedding of a main dish (`is_addon = 0`).
- * Includes `canonical_name` whenever distinct from `raw_name` so extracted English dish names
- * enrich sparse native-script menu items without needing re-extraction.
+ * Intentionally excludes restaurant names to prevent restaurant-name bleed into dish vectors,
+ * and incorporates Phase 2 enrichment fields (`canonical_concept`, `dish_format`, `vibe_cues`)
+ * so `text_hash` naturally triggers re-embedding whenever a dish is enriched.
  */
 export function buildDishEmbeddingText(dish: DishEmbeddingTextInput): string {
   const parts: string[] = [];
@@ -110,6 +114,16 @@ export function buildDishEmbeddingText(dish: DishEmbeddingTextInput): string {
     parts.push(nativeName);
   }
 
+  const canonicalConcept = dish.canonical_concept?.trim();
+  if (canonicalConcept) {
+    parts.push(`concept: ${canonicalConcept}`);
+  }
+
+  const dishFormat = dish.dish_format?.trim();
+  if (dishFormat) {
+    parts.push(`format: ${dishFormat.replace(/_/g, ' ')}`);
+  }
+
   const category = dish.category?.trim();
   if (category) {
     parts.push(`[${category}]`);
@@ -133,11 +147,6 @@ export function buildDishEmbeddingText(dish: DishEmbeddingTextInput): string {
   const vibeCues = dish.vibe_cues?.trim();
   if (vibeCues) {
     parts.push(`vibe: ${vibeCues}`);
-  }
-
-  const restaurantName = dish.restaurant_name.trim();
-  if (restaurantName) {
-    parts.push(`@ ${restaurantName}`);
   }
 
   const joined = parts.join(' ').replace(/\s+/g, ' ').trim();
@@ -320,16 +329,18 @@ export async function runEmbedStage(
   let skippedUnchanged = 0;
 
   for (const row of candidates) {
+    const effectiveVibeCues = row.vibe_cues ?? row.existing_vibe_cues ?? null;
     const text = buildDishEmbeddingText({
       raw_name: row.raw_name,
       canonical_name: row.canonical_name,
       native_name: row.native_name,
+      canonical_concept: row.canonical_concept,
+      dish_format: row.dish_format,
       category: row.category,
       description: row.description,
       flavor_tags: row.flavor_tags,
       dietary_tags: row.dietary_tags,
-      vibe_cues: row.existing_vibe_cues,
-      restaurant_name: row.restaurant_name,
+      vibe_cues: effectiveVibeCues,
     });
     if (!text) {
       skippedUnchanged++;
@@ -357,68 +368,92 @@ export async function runEmbedStage(
   let dims = 0;
 
   const totalBatches = Math.ceil(toProcess.length / batchSize);
+  const concurrency = Math.max(1, Math.min(options.concurrency ?? 1, Math.max(1, totalBatches)));
   options.onProgress?.(
-    `[embed] Main dishes: ${candidates.length} | Skipped unchanged: ${skippedUnchanged} | To embed: ${toProcess.length} (${totalBatches} batch${totalBatches === 1 ? '' : 'es'} of <=${batchSize}, model=${modelId})`,
+    `[embed] Main dishes: ${candidates.length} | Skipped unchanged: ${skippedUnchanged} | To embed: ${toProcess.length} (${totalBatches} batch${totalBatches === 1 ? '' : 'es'} of <=${batchSize}, concurrency=${concurrency}, model=${modelId})`,
   );
 
-  for (let offset = 0; offset < toProcess.length; offset += batchSize) {
-    if (options.shouldStop?.()) {
-      options.onProgress?.(
-        `[embed] Stop requested — checkpointed ${embedded}/${toProcess.length} dishes.`,
-      );
-      break;
+  let nextBatchIdx = 0;
+  let fatalErr: unknown = null;
+  let stopLogged = false;
+
+  const worker = async () => {
+    while (true) {
+      if (fatalErr) return;
+      if (options.shouldStop?.()) {
+        if (!stopLogged) {
+          stopLogged = true;
+          options.onProgress?.(
+            `[embed] Stop requested — checkpointed ${embedded}/${toProcess.length} dishes.`,
+          );
+        }
+        return;
+      }
+
+      const batchIdx = nextBatchIdx++;
+      if (batchIdx >= totalBatches) return;
+
+      try {
+        budget.assertWithinBudget();
+      } catch (err) {
+        fatalErr = err;
+        return;
+      }
+
+      const offset = batchIdx * batchSize;
+      const batch = toProcess.slice(offset, offset + batchSize);
+      const batchNum = batchIdx + 1;
+
+      try {
+        const result = await embedBatch(
+          batch.map((b) => b.text),
+          'search_document',
+          modelId,
+        );
+
+        if (result.dims > 0) dims = result.dims;
+        estimatedTokens += result.estimatedTokens;
+        budget.recordEmbedUsage(result.estimatedTokens);
+
+        const upserts: DishEmbeddingUpsert[] = batch.map((item, idx) => {
+          const vec = result.vectors[idx];
+          return {
+            dish_id: item.row.dish_id,
+            model_id: modelId,
+            dims: vec.length,
+            text_hash: item.textHash,
+            vector_i8: int8ToBlob(vec),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: item.row.vibe_cues ?? item.row.existing_vibe_cues ?? null,
+          };
+        });
+
+        store.upsertDishEmbeddingsBatch(upserts);
+        embedded += upserts.length;
+        batchesProcessed++;
+
+        options.onProgress?.(
+          `[embed] Batch ${batchNum}/${totalBatches}: +${upserts.length} dishes (total ${embedded}/${toProcess.length}, ~$${budget.sessionCostUsd.toFixed(4)})`,
+        );
+      } catch (err) {
+        failedBatches++;
+        const msg = err instanceof Error ? err.message : String(err);
+        options.onProgress?.(
+          `[embed] Batch ${batchNum}/${totalBatches} FAILED: ${msg}`,
+        );
+        fatalErr = err;
+        return;
+      }
+
+      if (nextBatchIdx < totalBatches && batchDelayMs > 0 && !options.shouldStop?.()) {
+        await sleep(batchDelayMs);
+      }
     }
+  };
 
-    budget.assertWithinBudget();
-
-    const batch = toProcess.slice(offset, offset + batchSize);
-    const batchNum = Math.floor(offset / batchSize) + 1;
-
-    try {
-      const result = await embedBatch(
-        batch.map((b) => b.text),
-        'search_document',
-        modelId,
-      );
-
-      if (result.dims > 0) dims = result.dims;
-      estimatedTokens += result.estimatedTokens;
-      budget.recordEmbedUsage(result.estimatedTokens);
-
-      const upserts: DishEmbeddingUpsert[] = batch.map((item, idx) => {
-        const vec = result.vectors[idx];
-        return {
-          dish_id: item.row.dish_id,
-          model_id: modelId,
-          dims: vec.length,
-          text_hash: item.textHash,
-          vector_i8: int8ToBlob(vec),
-          l2_norm: computeL2NormInt8(vec),
-          vibe_cues: item.row.existing_vibe_cues ?? null,
-        };
-      });
-
-      store.upsertDishEmbeddingsBatch(upserts);
-      embedded += upserts.length;
-      batchesProcessed++;
-
-      options.onProgress?.(
-        `[embed] Batch ${batchNum}/${totalBatches}: +${upserts.length} dishes (total ${embedded}/${toProcess.length}, ~$${budget.sessionCostUsd.toFixed(4)})`,
-      );
-    } catch (err) {
-      failedBatches++;
-      const msg = err instanceof Error ? err.message : String(err);
-      options.onProgress?.(
-        `[embed] Batch ${batchNum}/${totalBatches} FAILED: ${msg}`,
-      );
-      throw err;
-    }
-
-    // Pace requests between batches to stay well below Bedrock Cohere throttling limits
-    const hasMore = offset + batchSize < toProcess.length;
-    if (hasMore && batchDelayMs > 0 && !options.shouldStop?.()) {
-      await sleep(batchDelayMs);
-    }
+  await Promise.all(Array.from({ length: concurrency }, () => worker()));
+  if (fatalErr) {
+    throw fatalErr;
   }
 
   return {

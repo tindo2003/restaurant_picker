@@ -10,7 +10,7 @@
   "scripts": {
     "build": "tsc",
     "indexer": "node dist/cli.js",
-    "test": "npm run build && node --test dist/indexer.test.js",
+    "test": "npm run build && node --test dist/indexer.test.js dist/geoAudit.test.js dist/indexGate.test.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

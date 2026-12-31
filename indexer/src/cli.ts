@@ -1,5 +1,7 @@
 #!/usr/bin/env node
+import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { Command } from 'commander';
 import {
   config,
@@ -18,9 +20,11 @@ import {
   type OvertureSpatialIndex,
 } from './discover/overture.js';
 import { runResolveStage } from './discover/urlResolver.js';
+import { runGeoAuditStage } from './discover/geoValidator.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
 import { runExtractStage } from './extract/dishExtractor.js';
+import { runEnrichStage } from './enrich/dishEnricher.js';
 import { runEmbedStage } from './embed/dishEmbedder.js';
 import {
   formatHybridQueryResultsTable,
@@ -30,6 +34,7 @@ import {
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
+import { formatIndexGateReport, runIndexGate } from './eval/indexGate.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -932,6 +937,7 @@ program
   .option('--model <id>', 'Override Bedrock Cohere embedding model ID', config.cohereEmbedModelId)
   .option('--batch-size <n>', 'Dishes per Bedrock batch (max 96)', String(config.embedBatchSize))
   .option('--delay-ms <ms>', 'Inter-batch pacing delay in milliseconds', String(config.embedBatchDelayMs))
+  .option('--concurrency <n>', 'Parallel Cohere embed workers', '1')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -950,6 +956,7 @@ program
         modelId: opts.model,
         batchSize: parseIntOpt(opts.batchSize),
         batchDelayMs: parseNonNegIntOpt(opts.delayMs),
+        concurrency: parseIntOpt(opts.concurrency),
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -1044,6 +1051,195 @@ program
   });
 
 program
+  .command('dedupe')
+  .description(
+    'Phase 2: Deduplicate (restaurant_id, normalize(raw_name)) duplicate dish rows, preserve richest record, cascade embeddings, and rebuild FTS5',
+  )
+  .option('--dry-run', 'Report duplicate counts and sample groups without modifying SQLite')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = store.dedupeDishes({ dryRun: Boolean(opts.dryRun) });
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const mode = summary.dryRun ? 'DRY RUN' : 'APPLIED';
+        console.log(
+          `[dedupe:${mode}] Dishes: ${summary.totalDishesBefore} -> ${summary.totalDishesAfter} | Duplicate groups: ${summary.duplicateGroups} | Removed: ${summary.duplicatesRemoved} across ${summary.restaurantsAffected} restaurant(s)` +
+            (summary.dryRun ? '' : ` | FTS5 rebuilt: ${summary.ftsRebuiltRows} rows`),
+        );
+        if (summary.sampleDuplicates.length > 0) {
+          console.log('Sample duplicate groups:');
+          for (const s of summary.sampleDuplicates.slice(0, 10)) {
+            console.log(
+              `  rest#${s.restaurant_id} "${s.kept_raw_name}" (kept #${s.kept_dish_id}, removed [${s.removed_dish_ids.join(', ')}])`,
+            );
+          }
+        }
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
+  .command('enrich')
+  .description(
+    'Phase 2: Two-tier offline unique-dish enrichment (Tier 1 Nova 2 Lite for English+description, Tier 2 Claude Haiku 4.5 for non-English/sparse) + FTS5 rebuild',
+  )
+  .option('--limit <n>', 'Limit number of unique dish keys to enrich')
+  .option('--golden-only', 'Only enrich dishes from golden edge-case restaurants')
+  .option('--only-golden', 'Alias for --golden-only')
+  .option('--force', 'Re-enrich dishes even if enriched_at is already set')
+  .option('--dry-run', 'Compute unique dish grouping and Tier 1/Tier 2 split without calling Bedrock or mutating SQLite')
+  .option('--batch-size <n>', 'Unique dishes per LLM batch (1-30)', '22')
+  .option('--concurrency <n>', 'Parallel LLM enrichment workers', '2')
+  .option('--nova-model <id>', 'Override Tier 1 Nova model ID')
+  .option('--haiku-model <id>', 'Override Tier 2 Claude Haiku model ID')
+  .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
+  .option('--json', 'Output raw JSON summary')
+  .action(async (opts) => {
+    const store = openStore(program.opts().db);
+    const runId = crypto.randomUUID().slice(0, 8);
+    const start = Date.now();
+    const capUsd = parseFloatOpt(opts.maxBudget) ?? config.maxBudgetUsd;
+    const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
+    const interrupt = createInterruptController();
+    let enrichedKeys = 0;
+    let estimatedCostUsd = 0;
+    let inputTokens = 0;
+    let outputTokens = 0;
+
+    try {
+      const summary = await runEnrichStage(store, budget, {
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly || opts.onlyGolden),
+        force: Boolean(opts.force),
+        dryRun: Boolean(opts.dryRun),
+        batchSize: parseIntOpt(opts.batchSize),
+        concurrency: parseIntOpt(opts.concurrency),
+        novaModelId: opts.novaModel,
+        haikuModelId: opts.haikuModel,
+        shouldStop: interrupt.shouldStop,
+        onProgress: opts.json ? undefined : (m) => console.log(m),
+      });
+      enrichedKeys = summary.enrichedKeys;
+      estimatedCostUsd = summary.estimatedCostUsd;
+      inputTokens = summary.novaInputTokens + summary.haikuInputTokens;
+      outputTokens = summary.novaOutputTokens + summary.haikuOutputTokens;
+
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        console.log('\nEnrich summary:', JSON.stringify(summary, null, 2));
+        console.log(
+          `Session enrich cost: $${estimatedCostUsd.toFixed(4)} | Cumulative spend: $${(store.getRunTotals().spendUsd + estimatedCostUsd).toFixed(4)} / $${capUsd.toFixed(2)}`,
+        );
+      }
+    } catch (err) {
+      if (err instanceof BudgetCapError) {
+        console.error(err.message);
+        process.exitCode = 2;
+      } else {
+        throw err;
+      }
+    } finally {
+      const recordedIn =
+        inputTokens > 0
+          ? inputTokens
+          : budget.inputTokens + budget.haikuInputTokens;
+      const recordedOut =
+        outputTokens > 0
+          ? outputTokens
+          : budget.outputTokens + budget.haikuOutputTokens;
+      const recordedCost =
+        estimatedCostUsd > 0 ? estimatedCostUsd : budget.sessionCostUsd;
+      if (!opts.dryRun && (enrichedKeys > 0 || recordedCost > 0 || recordedIn > 0)) {
+        store.recordRunMetrics({
+          run_id: runId,
+          stage: 'enrich',
+          restaurants_processed: enrichedKeys,
+          input_tokens: recordedIn,
+          output_tokens: recordedOut,
+          grounding_calls: 0,
+          estimated_cost_usd: recordedCost,
+          duration_ms: Date.now() - start,
+        });
+      }
+      interrupt.detach();
+      store.close();
+    }
+  });
+
+program
+  .command('compact')
+  .description(
+    'Phase 2: Build a clean deployable read-only SQLite artifact (runtime tables only, ANALYZE + VACUUM, omitting menu_snapshots/crawl_jobs/extraction_state/run_metrics)',
+  )
+  .requiredOption('--out <path>', 'Destination path for compacted SQLite database artifact')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = store.compactDatabase(opts.out);
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const toMb = (b: number) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+        console.log(
+          `[compact] ${summary.sourcePath} (${toMb(summary.sourceBytes)}) -> ${summary.outputPath} (${toMb(summary.outputBytes)}) | Saved ${toMb(summary.savedBytes)} (${summary.savedPercent.toFixed(1)}%) in ${(summary.durationMs / 1000).toFixed(2)}s`,
+        );
+        console.log(
+          `  Rows: restaurants=${summary.counts.restaurants}, dishes=${summary.counts.dishes} (main=${summary.counts.mainDishes}), embeddings=${summary.counts.dishEmbeddings}, fts=${summary.counts.dishesFts}, fts_cjk=${summary.counts.dishesFtsCjk}`,
+        );
+        console.log(`  Omitted operational tables: ${summary.omittedTables.join(', ')}`);
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
+  .command('audit-geo')
+  .description(
+    'Phase 2: Audit indexed restaurants & snapshots for wrong-city/out-of-state website resolution (dry-run by default; pass --quarantine to purge rejected rows)',
+  )
+  .option('--quarantine', 'Purge website_url, dishes, and snapshots for rejected out-of-state restaurants and reset crawl_status=pending')
+  .option('--limit <n>', 'Limit number of restaurants to inspect')
+  .option('--golden-only', 'Only audit golden edge-case restaurants')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const store = openStore(program.opts().db);
+    try {
+      const summary = runGeoAuditStage(store, {
+        quarantine: Boolean(opts.quarantine),
+        limit: parseIntOpt(opts.limit),
+        onlyGolden: Boolean(opts.goldenOnly),
+        onProgress: opts.json ? undefined : (m) => console.log(m),
+      });
+      if (opts.json) {
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const mode = summary.dryRun ? 'DRY RUN' : 'QUARANTINE';
+        console.log(
+          `[audit-geo:${mode}] Inspected=${summary.inspected} | Passed=${summary.passed} | Suspicious=${summary.suspicious} | Rejected=${summary.rejected} | Quarantined=${summary.quarantined} (dishesRemoved=${summary.dishesRemoved}, snapshotsRemoved=${summary.snapshotsRemoved})`,
+        );
+        if (summary.flagged.length > 0) {
+          console.log('Flagged restaurants:');
+          for (const f of summary.flagged) {
+            console.log(
+              `  [${f.verdict.toUpperCase()}] #${f.id} ${f.name} (${f.city}) -> ${f.website_url ?? '(none)'} | dishes=${f.dishCount} | reasons: ${f.reasons.join('; ')}`,
+            );
+          }
+        }
+      }
+    } finally {
+      store.close();
+    }
+  });
+
+program
   .command('report')
   .description('Stage 5: Generate reports/pilot-report.md and reports/review-sheet.csv')
   .action(() => {
@@ -1067,6 +1263,103 @@ program
     } finally {
       store.close();
     }
+  });
+
+program
+  .command('gate')
+  .description(
+    '3B Counterfactual Index Release Gate: verify structural DB invariants and optionally run candidate vs prod Tier 0 retrieval A/B diff via server CLI subprocess',
+  )
+  .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
+  .option('--prod <path>', 'Optional path to current production SQLite index DB for A/B counterfactual diff')
+  .option('--offline', 'Run fast $0 offline structural + retrieval-candidate check (--skip-llm)')
+  .option('--structural-only', 'Run structural DB invariants only (< 5s, $0)')
+  .option('--max-duplicate-rate <pct>', 'Hard max duplicate dish rate %', '0.5')
+  .option('--min-vibe-coverage <pct>', 'Hard min vibe_cues coverage % on main dishes', '98')
+  .option('--min-embedding-coverage <pct>', 'Hard min embedding coverage % on main dishes', '99')
+  .option('--min-golden <n>', 'Hard min golden restaurants with >= 1 dish')
+  .option('--max-budget-usd <usd>', 'Bedrock budget cap passed to live counterfactual Tier 0 eval')
+  .option('--json', 'Output raw JSON gate report')
+  .action((opts) => {
+    const report = runIndexGate({
+      candidatePath: opts.candidate,
+      prodPath: opts.prod ?? null,
+      offline: Boolean(opts.offline),
+      structuralOnly: Boolean(opts.structuralOnly),
+      maxDuplicateRatePct: parseFloatOpt(opts.maxDuplicateRate),
+      minVibeCueCoveragePct: parseFloatOpt(opts.minVibeCoverage),
+      minEmbeddingCoveragePct: parseFloatOpt(opts.minEmbeddingCoverage),
+      minGoldenWithDishes: parseNonNegIntOpt(opts.minGolden),
+      maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),
+    });
+
+    if (opts.json) {
+      console.log(JSON.stringify(report, null, 2));
+    } else {
+      console.log(formatIndexGateReport(report));
+    }
+
+    if (!report.passed) {
+      process.exitCode = 1;
+    }
+  });
+
+program
+  .command('publish')
+  .description(
+    'Guarded S3 index release: runs `indexer gate` first and blocks upload to S3 on FAIL unless --force is explicitly passed',
+  )
+  .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
+  .option('--prod <path>', 'Optional current production DB for counterfactual 2x2 A/B diff')
+  .option('--bucket <name>', 'Target S3 bucket', process.env.DISHMAP_INDEX_BUCKET ?? 'dishmap-menu-index-236553837104')
+  .option('--key <key>', 'Target S3 object key', 'scc-menus-compact.db')
+  .option('--region <region>', 'AWS region', process.env.AWS_REGION ?? 'us-west-2')
+  .option('--offline', 'Run offline ($0) gate instead of live Bedrock counterfactual diff')
+  .option('--structural-only', 'Run structural gate only')
+  .option('--max-budget-usd <usd>', 'Bedrock budget cap for live counterfactual gate', '0.50')
+  .option('--force', 'Override gate failures and proceed with S3 upload')
+  .option('--dry-run', 'Run gate and print S3 upload command without uploading')
+  .action((opts) => {
+    if (!fs.existsSync(opts.candidate)) {
+      console.error(`[publish] Candidate DB not found: ${opts.candidate}`);
+      process.exitCode = 1;
+      return;
+    }
+
+    const report = runIndexGate({
+      candidatePath: opts.candidate,
+      prodPath: opts.prod ?? null,
+      offline: Boolean(opts.offline),
+      structuralOnly: Boolean(opts.structuralOnly),
+      maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),
+    });
+    console.log(formatIndexGateReport(report));
+
+    if (!report.passed && !opts.force) {
+      console.error(
+        '\n[publish] BLOCKED: Candidate DB failed release gate. Fix regressions or re-run with --force to override.',
+      );
+      process.exitCode = 1;
+      return;
+    }
+
+    if (!report.passed && opts.force) {
+      console.warn('\n[publish] WARNING: Proceeding despite gate failures because --force was passed.');
+    }
+
+    const s3Uri = `s3://${opts.bucket}/${opts.key}`;
+    if (opts.dryRun) {
+      console.log(
+        `\n[publish:dry-run] Gate passed. Would run: aws s3 cp ${opts.candidate} ${s3Uri} --region ${opts.region}`,
+      );
+      return;
+    }
+
+    console.log(`\n[publish] Uploading ${opts.candidate} -> ${s3Uri} (${opts.region})...`);
+    execFileSync('aws', ['s3', 'cp', opts.candidate, s3Uri, '--region', opts.region], {
+      stdio: 'inherit',
+    });
+    console.log(`[publish] Successfully promoted index artifact to ${s3Uri}`);
   });
 
 program.parseAsync(process.argv).catch((err) => {

@@ -75,7 +75,7 @@ export function SearchBar({
 
   const modeTagLabel =
     searchSource === 'local_index'
-      ? 'South Bay Menu Index'
+      ? 'Local Menu Index'
       : mockMode
         ? 'Sample Bay Area data'
         : 'Live menu check';

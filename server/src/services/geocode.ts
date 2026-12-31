@@ -1,21 +1,42 @@
-import type { BayAreaPreset, GeocodeResult } from '../../../shared/types.js';
+import type {
+  BayAreaPreset,
+  GeocodeResult,
+  LocalIndexBounds,
+} from '../../../shared/types.js';
 import type { DishCacheStore } from '../db/cache.js';
+import { getLocalMenuIndex } from './localMenuIndex.js';
 import { normalizeText } from '../utils/text.js';
 
-const BAY_AREA_BOUNDS = {
+const BAY_AREA_BOUNDS: LocalIndexBounds = {
   minLat: 36.98,
   maxLat: 38.55,
   minLng: -122.65,
   maxLng: -121.45,
 };
 
-function isWithinBayArea(lat: number, lng: number): boolean {
+const SUPPORTED_METRO_BOUNDS: LocalIndexBounds[] = [
+  BAY_AREA_BOUNDS,
+  // Greater Los Angeles & Orange County
+  { minLat: 33.35, maxLat: 34.85, minLng: -119.0, maxLng: -117.45 },
+  // New York City 5 Boroughs
+  { minLat: 40.48, maxLat: 40.93, minLng: -74.27, maxLng: -73.68 },
+];
+
+function isWithinBounds(
+  lat: number,
+  lng: number,
+  bounds: LocalIndexBounds,
+): boolean {
   return (
-    lat >= BAY_AREA_BOUNDS.minLat &&
-    lat <= BAY_AREA_BOUNDS.maxLat &&
-    lng >= BAY_AREA_BOUNDS.minLng &&
-    lng <= BAY_AREA_BOUNDS.maxLng
+    lat >= bounds.minLat &&
+    lat <= bounds.maxLat &&
+    lng >= bounds.minLng &&
+    lng <= bounds.maxLng
   );
+}
+
+function isWithinBayArea(lat: number, lng: number): boolean {
+  return isWithinBounds(lat, lng, BAY_AREA_BOUNDS);
 }
 
 export const BAY_AREA_PRESETS: BayAreaPreset[] = [
@@ -33,35 +54,77 @@ export const BAY_AREA_PRESETS: BayAreaPreset[] = [
   { id: 'daly-city', label: 'Daly City, CA', shortLabel: 'Daly City', lat: 37.6879, lng: -122.4702 },
 ];
 
+export const MULTI_REGION_LOOKUP_PRESETS: Array<
+  BayAreaPreset & { aliases?: string[] }
+> = [
+  ...BAY_AREA_PRESETS.map((p) => ({
+    ...p,
+    aliases:
+      p.id === 'san-francisco'
+        ? ['sf']
+        : p.id === 'san-jose'
+          ? ['sj']
+          : p.id === 'mountain-view'
+            ? ['mtv']
+            : undefined,
+  })),
+  // Greater Los Angeles
+  { id: 'los-angeles', label: 'Los Angeles, CA', shortLabel: 'Los Angeles', lat: 34.0522, lng: -118.2437, aliases: ['la', 'dtla', 'downtown la'] },
+  { id: 'santa-monica', label: 'Santa Monica, CA', shortLabel: 'Santa Monica', lat: 34.0195, lng: -118.4912 },
+  { id: 'pasadena', label: 'Pasadena, CA', shortLabel: 'Pasadena', lat: 34.1478, lng: -118.1445 },
+  { id: 'alhambra', label: 'Alhambra, CA', shortLabel: 'Alhambra', lat: 34.0953, lng: -118.127, aliases: ['sgv', 'san gabriel valley'] },
+  { id: 'long-beach', label: 'Long Beach, CA', shortLabel: 'Long Beach', lat: 33.7701, lng: -118.1937 },
+  // Orange County
+  { id: 'irvine', label: 'Irvine, CA', shortLabel: 'Irvine', lat: 33.6846, lng: -117.8265, aliases: ['oc', 'orange county'] },
+  { id: 'anaheim', label: 'Anaheim, CA', shortLabel: 'Anaheim', lat: 33.8366, lng: -117.9143 },
+  { id: 'westminster', label: 'Westminster, CA', shortLabel: 'Westminster', lat: 33.7592, lng: -117.9897, aliases: ['little saigon', 'garden grove'] },
+  { id: 'costa-mesa', label: 'Costa Mesa, CA', shortLabel: 'Costa Mesa', lat: 33.6411, lng: -117.9187 },
+  // New York City
+  { id: 'new-york', label: 'New York, NY', shortLabel: 'New York', lat: 40.7128, lng: -74.006, aliases: ['nyc', 'new york city'] },
+  { id: 'manhattan', label: 'Manhattan, NY', shortLabel: 'Manhattan', lat: 40.758, lng: -73.9855, aliases: ['midtown', 'midtown manhattan'] },
+  { id: 'brooklyn', label: 'Brooklyn, NY', shortLabel: 'Brooklyn', lat: 40.6782, lng: -73.9442, aliases: ['bk', 'williamsburg'] },
+  { id: 'queens', label: 'Queens, NY', shortLabel: 'Queens', lat: 40.7282, lng: -73.7949 },
+  { id: 'flushing', label: 'Flushing, Queens, NY', shortLabel: 'Flushing', lat: 40.7654, lng: -73.8318, aliases: ['flushing ny', 'flushing queens'] },
+  { id: 'astoria', label: 'Astoria, Queens, NY', shortLabel: 'Astoria', lat: 40.7644, lng: -73.9235, aliases: ['astoria ny', 'astoria queens'] },
+  { id: 'bronx', label: 'Bronx, NY', shortLabel: 'Bronx', lat: 40.8448, lng: -73.8648, aliases: ['the bronx'] },
+  { id: 'staten-island', label: 'Staten Island, NY', shortLabel: 'Staten Island', lat: 40.5795, lng: -74.1502 },
+];
+
 interface NominatimItem {
   display_name: string;
   lat: string;
   lon: string;
 }
 
+export interface GeocodeLocationOptions {
+  fetchFn?: typeof fetch;
+  activeBounds?: LocalIndexBounds[];
+}
+
 /**
- * Resolves a Bay Area city, neighborhood, ZIP code, or street address to coordinates.
- * Checks Bay Area presets -> cache -> OpenStreetMap Nominatim (free, no key).
+ * Resolves a US city, neighborhood, ZIP code, or street address to coordinates.
+ * Checks multi-region presets -> cache -> OpenStreetMap Nominatim (free, no key),
+ * preferring matches inside active loaded shards and supported metros without
+ * hardcoding a California suffix.
  */
 export async function geocodeLocation(
   query: string,
   cache: DishCacheStore,
+  options: GeocodeLocationOptions = {},
 ): Promise<GeocodeResult | null> {
   const trimmed = query.trim();
   if (!trimmed) return null;
 
   const norm = normalizeText(trimmed);
 
-  // 1. Instant match against Bay Area presets
-  const preset = BAY_AREA_PRESETS.find((p) => {
+  // 1. Instant match against multi-region metro presets
+  const preset = MULTI_REGION_LOOKUP_PRESETS.find((p) => {
     const shortNorm = normalizeText(p.shortLabel);
     const fullNorm = normalizeText(p.label);
     return (
       norm === shortNorm ||
       norm === fullNorm ||
-      (norm === 'sf' && p.id === 'san-francisco') ||
-      (norm === 'sj' && p.id === 'san-jose') ||
-      (norm === 'mtv' && p.id === 'mountain-view')
+      Boolean(p.aliases?.some((a) => normalizeText(a) === norm))
     );
   });
 
@@ -70,7 +133,7 @@ export async function geocodeLocation(
       displayName: preset.label,
       lat: preset.lat,
       lng: preset.lng,
-      isBayArea: true,
+      isBayArea: isWithinBayArea(preset.lat, preset.lng),
     };
   }
 
@@ -78,26 +141,22 @@ export async function geocodeLocation(
   const cached = await cache.getGeocode(trimmed);
   if (cached) return cached;
 
-  // 3. Query OpenStreetMap Nominatim biased toward SF Bay Area
-  const searchQuery = trimmed.toLowerCase().includes('ca')
-    ? trimmed
-    : `${trimmed}, California`;
-
-  const viewbox = `${BAY_AREA_BOUNDS.minLng},${BAY_AREA_BOUNDS.maxLat},${BAY_AREA_BOUNDS.maxLng},${BAY_AREA_BOUNDS.minLat}`;
+  // 3. Query OpenStreetMap Nominatim US-wide without forcing ", California"
   const url = new URL('https://nominatim.openstreetmap.org/search');
-  url.searchParams.set('q', searchQuery);
+  url.searchParams.set('q', trimmed);
   url.searchParams.set('format', 'json');
-  url.searchParams.set('limit', '3');
+  url.searchParams.set('limit', '5');
   url.searchParams.set('countrycodes', 'us');
-  url.searchParams.set('viewbox', viewbox);
+
+  const fetchImpl = options.fetchFn ?? fetch;
 
   try {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 5000);
-    const res = await fetch(url.toString(), {
+    const res = await fetchImpl(url.toString(), {
       signal: controller.signal,
       headers: {
-        'User-Agent': 'BayAreaDishFinder/1.0 (local-personal-app)',
+        'User-Agent': 'DishMapFinder/1.0 (local-personal-app)',
         Accept: 'application/json',
       },
     });
@@ -107,16 +166,35 @@ export async function geocodeLocation(
     const items = (await res.json()) as NominatimItem[];
     if (!items || items.length === 0) return null;
 
-    // Prefer a match inside the Bay Area if multiple returned
+    // Prefer a match inside any active loaded shard first, then supported metros (Bay Area / LA / OC / NYC)
+    let activeBounds = options.activeBounds;
+    if (!activeBounds) {
+      try {
+        activeBounds = (getLocalMenuIndex().getStatus().shards ?? [])
+          .filter((s) => s.enabled && s.bounds)
+          .map((s) => s.bounds!);
+      } catch {
+        activeBounds = [];
+      }
+    }
+
     const chosen =
-      items.find((item) =>
-        isWithinBayArea(Number.parseFloat(item.lat), Number.parseFloat(item.lon)),
-      ) ?? items[0];
+      items.find((item) => {
+        const lat = Number.parseFloat(item.lat);
+        const lng = Number.parseFloat(item.lon);
+        return activeBounds!.some((b) => isWithinBounds(lat, lng, b));
+      }) ??
+      items.find((item) => {
+        const lat = Number.parseFloat(item.lat);
+        const lng = Number.parseFloat(item.lon);
+        return SUPPORTED_METRO_BOUNDS.some((b) => isWithinBounds(lat, lng, b));
+      }) ??
+      items[0];
 
     const lat = Number.parseFloat(chosen.lat);
     const lng = Number.parseFloat(chosen.lon);
 
-    // Trim verbose Nominatim display names to readable "Street/Neighborhood, City, CA"
+    // Trim verbose Nominatim display names to readable "Street/Neighborhood, City, State"
     const parts = chosen.display_name.split(',').map((s) => s.trim());
     const shortDisplay = parts.slice(0, Math.min(3, parts.length)).join(', ');
 

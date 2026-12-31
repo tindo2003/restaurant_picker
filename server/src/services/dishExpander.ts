@@ -5,7 +5,7 @@ import { normalizeText } from '../utils/text.js';
 import { invokeBedrockJson, isBedrockConfigured } from './bedrock.js';
 import { invokeGeminiTextJson, isGeminiConfigured } from './gemini.js';
 
-const BROAD_CUISINES = new Set([
+export const BROAD_CUISINES = new Set([
   'vietnamese',
   'chinese',
   'cantonese',
@@ -279,27 +279,66 @@ function looksLikeVibeQuery(norm: string): boolean {
   );
 }
 
-function extractModifiersFromQuery(rawQuery: string): {
+const HOURS_MODIFIER_REGEX = /\b(open late|late night|after midnight)\b/gi;
+
+export function stripHoursModifiers(rawQuery: string): {
+  strippedQuery: string;
+  openLateRequested: boolean;
+} {
+  let working = rawQuery.trim();
+  const openLateRequested = HOURS_MODIFIER_REGEX.test(working);
+  HOURS_MODIFIER_REGEX.lastIndex = 0;
+  if (openLateRequested) {
+    working = working.replace(HOURS_MODIFIER_REGEX, ' ').replace(/\s+/g, ' ').trim();
+  }
+  return {
+    strippedQuery: working || rawQuery.trim(),
+    openLateRequested,
+  };
+}
+
+export function extractModifiersFromQuery(rawQuery: string): {
   baseQuery: string;
   modifiers: string[];
   openLateRequested: boolean;
 } {
-  let working = rawQuery.trim();
+  const { strippedQuery, openLateRequested } = stripHoursModifiers(rawQuery);
+  let working = strippedQuery;
   const modifiers: string[] = [];
-  let openLateRequested = false;
 
-  const lateRegex = /\b(open late|late night|after midnight)\b/gi;
-  if (lateRegex.test(working)) {
-    openLateRequested = true;
+  if (openLateRequested) {
     modifiers.push('open late');
-    working = working.replace(lateRegex, ' ').trim();
   }
 
-  const withRegex = /\bwith\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i;
-  const withMatch = working.match(withRegex);
-  if (withMatch && withMatch[1]) {
-    modifiers.push(withMatch[1].trim());
-    working = working.slice(0, withMatch.index).trim();
+  // Strip trailing ingredient / exclusion modifiers (e.g. "with quail egg", "w/ crab",
+  // "without pork blood", "no cilantro") in up to 3 passes so chained modifiers strip cleanly.
+  for (let pass = 0; pass < 3; pass++) {
+    const withoutMatch = working.match(/\bwithout\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
+    if (withoutMatch && withoutMatch[1] && (withoutMatch.index ?? 0) > 0) {
+      modifiers.push(`without ${withoutMatch[1].trim()}`);
+      working = working.slice(0, withoutMatch.index).trim();
+      continue;
+    }
+
+    const withMatch = working.match(/\b(?:with|w\/)\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
+    if (withMatch && withMatch[1] && (withMatch.index ?? 0) > 0) {
+      modifiers.push(withMatch[1].trim());
+      working = working.slice(0, withMatch.index).trim();
+      continue;
+    }
+
+    const noMatch = working.match(/\bno\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
+    if (noMatch && noMatch[1] && (noMatch.index ?? 0) > 0) {
+      const prefix = working.slice(0, noMatch.index).trim();
+      // Guard Burmese "ohn no khao swe" (coconut noodle soup) from false "no ..." stripping
+      if (prefix && !/^ohn$/i.test(prefix)) {
+        modifiers.push(`no ${noMatch[1].trim()}`);
+        working = prefix;
+        continue;
+      }
+    }
+
+    break;
   }
 
   const leadingModRegex =
@@ -315,6 +354,21 @@ function extractModifiersFromQuery(rawQuery: string): {
     modifiers,
     openLateRequested,
   };
+}
+
+/**
+ * Returns true if the query (after stripping modifiers like "open late") names a
+ * broad cuisine/category rather than a specific dish (e.g. "Vietnamese", "Burmese").
+ */
+export function isBroadCuisineQuery(rawQuery: string): boolean {
+  const { baseQuery } = extractModifiersFromQuery(rawQuery);
+  const normBase = normalizeText(baseQuery);
+  if (!normBase) return false;
+  if (BROAD_CUISINES.has(normBase)) return true;
+  const withoutSuffix = normBase
+    .replace(/\s+(?:food|cuisine|restaurants?)$/, '')
+    .trim();
+  return withoutSuffix.length > 0 && BROAD_CUISINES.has(withoutSuffix);
 }
 
 /**

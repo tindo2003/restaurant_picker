@@ -12,6 +12,8 @@ import type {
   GroundedCandidateInput,
   GroundedVerificationMatch,
 } from './bedrock.js';
+import { recordApiUsage } from '../telemetry/context.js';
+import { estimateGeminiCostUsd } from '../telemetry/pricing.js';
 
 let geminiClient: GoogleGenAI | null = null;
 
@@ -33,6 +35,7 @@ export async function invokeGeminiTextJson<T>(
 ): Promise<T | null> {
   const client = getClient();
   if (!client) return null;
+  const startedAt = performance.now();
 
   try {
     const response = await client.models.generateContent({
@@ -45,8 +48,31 @@ export async function invokeGeminiTextJson<T>(
       },
     });
     const text = response.text ?? '';
-    return extractJsonFromText<T>(text);
+    const parsed = extractJsonFromText<T>(text);
+    recordApiUsage({
+      provider: 'gemini',
+      operation: 'text_json',
+      modelOrSku: config.geminiModelId,
+      inputTokens: response.usageMetadata?.promptTokenCount ?? 0,
+      outputTokens: response.usageMetadata?.candidatesTokenCount ?? 0,
+      requestUnits: 1,
+      estCostUsd: estimateGeminiCostUsd(false, 1),
+      latencyMs: performance.now() - startedAt,
+      status: parsed !== null ? 'ok' : 'error',
+      errorMessage: parsed !== null ? null : 'invalid_json_output',
+    });
+    return parsed;
   } catch (error) {
+    recordApiUsage({
+      provider: 'gemini',
+      operation: 'text_json',
+      modelOrSku: config.geminiModelId,
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: 'error',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
     console.warn('[gemini] Text invocation failed:', (error as Error).message);
     return null;
   }
@@ -120,6 +146,7 @@ export async function verifyBatchWithGeminiGrounding(params: {
     .filter(Boolean)
     .join('\n');
 
+  const startedAt = performance.now();
   try {
     const response = await client.models.generateContent({
       model: config.geminiModelId,
@@ -128,6 +155,18 @@ export async function verifyBatchWithGeminiGrounding(params: {
         temperature: 0.1,
         tools: [{ googleSearch: {} }],
       },
+    });
+
+    recordApiUsage({
+      provider: 'gemini',
+      operation: 'google_search_grounding',
+      modelOrSku: config.geminiModelId,
+      inputTokens: response.usageMetadata?.promptTokenCount ?? 0,
+      outputTokens: response.usageMetadata?.candidatesTokenCount ?? 0,
+      requestUnits: 1,
+      estCostUsd: estimateGeminiCostUsd(true, 1),
+      latencyMs: performance.now() - startedAt,
+      status: params.signal?.aborted ? 'aborted' : 'ok',
     });
 
     if (params.signal?.aborted) {
@@ -216,6 +255,16 @@ export async function verifyBatchWithGeminiGrounding(params: {
 
     return { matches, respondedPlaceIds, succeeded: true };
   } catch (error) {
+    recordApiUsage({
+      provider: 'gemini',
+      operation: 'google_search_grounding',
+      modelOrSku: config.geminiModelId,
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: params.signal?.aborted ? 'aborted' : 'error',
+      errorMessage: error instanceof Error ? error.message : String(error),
+    });
     if (!params.signal?.aborted) {
       console.warn(
         '[gemini] Search grounding batch failed:',

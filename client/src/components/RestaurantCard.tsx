@@ -1,13 +1,42 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
+import { trackClientEvent } from '../telemetry/telemetry';
 
 interface RestaurantCardProps {
   restaurant: VerifiedRestaurant;
+  rank?: number;
+  searchId?: string | null;
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
   onSelect: (placeId: string) => void;
+}
+
+function sendClickBeacon(payload: {
+  searchId: string;
+  targetType: 'menu' | 'maps';
+  placeId: string;
+  restaurantName: string;
+  dishName: string;
+  tier: string;
+}): void {
+  try {
+    const body = JSON.stringify(payload);
+    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
+      const blob = new Blob([body], { type: 'application/json' });
+      navigator.sendBeacon('/api/telemetry/click', blob);
+      return;
+    }
+    void fetch('/api/telemetry/click', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+      keepalive: true,
+    }).catch(() => {});
+  } catch {
+    // telemetry is strictly best-effort
+  }
 }
 
 function normalizeDishLabel(text: string): string {
@@ -35,8 +64,60 @@ function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean 
   );
 }
 
+const LONG_PRICE_CHAR_THRESHOLD = 16;
+
+function splitPriceTiers(price: string): string[] | null {
+  if (!price.includes('/')) return null;
+  const tiers = price
+    .split(/\s*\/\s*/)
+    .map((tier) => tier.trim())
+    .filter(Boolean);
+  return tiers.length >= 2 ? tiers : null;
+}
+
+function isLongPrice(price: string | null | undefined): boolean {
+  if (!price) return false;
+  const trimmed = price.trim();
+  if (!trimmed) return false;
+  if (trimmed.length > LONG_PRICE_CHAR_THRESHOLD) return true;
+  const tiers = splitPriceTiers(trimmed);
+  return tiers !== null && tiers.length >= 3;
+}
+
+function DishPrice({
+  price,
+  stacked,
+  className,
+}: {
+  price: string;
+  stacked: boolean;
+  className: string;
+}) {
+  const trimmed = price.trim();
+  const tiers = stacked ? splitPriceTiers(trimmed) : null;
+  if (tiers) {
+    return (
+      <span className={`${className} price-tiers`}>
+        {tiers.map((tier, idx) => (
+          <span key={`${tier}-${idx}`} className="price-tier">
+            <span>{tier}</span>
+            {idx < tiers.length - 1 && (
+              <span className="price-tier-sep" aria-hidden="true">
+                /
+              </span>
+            )}
+          </span>
+        ))}
+      </span>
+    );
+  }
+  return <span className={className}>{trimmed}</span>;
+}
+
 export function RestaurantCard({
   restaurant,
+  rank,
+  searchId = null,
   selected,
   modifiers,
   activeDishChipId = null,
@@ -84,7 +165,8 @@ export function RestaurantCard({
       ? restaurant.cuisineLabel
       : primaryDish?.name || evidence.matchedItemName || restaurant.cuisineLabel;
 
-  const bandPrice = primaryDish?.price ?? evidence.price;
+  const bandPrice = (primaryDish?.price ?? evidence.price)?.trim() || null;
+  const stackBandPrice = isLongPrice(bandPrice);
 
   const displayAddress = formatDisplayAddress(restaurant.address);
 
@@ -99,15 +181,47 @@ export function RestaurantCard({
       ? 'Menu'
       : evidence.sourceLabel || 'Menu';
 
+  const emitOutboundClick = (target: 'maps' | 'menu') => {
+    trackClientEvent(
+      'outbound_click',
+      {
+        target,
+        rank: rank ?? null,
+        tier: evidence.tier,
+        placeId: restaurant.placeId,
+        sourceType: evidence.sourceType,
+      },
+      searchId,
+    );
+    if (searchId) {
+      sendClickBeacon({
+        searchId,
+        targetType: target,
+        placeId: restaurant.placeId,
+        restaurantName: restaurant.name,
+        dishName: bandTitle,
+        tier: evidence.tier,
+      });
+    }
+  };
+
   return (
     <article
       id={`card-${restaurant.placeId}`}
       className={`clipping ${selected ? 'selected' : ''}`}
       onClick={() => onSelect(restaurant.placeId)}
     >
-      <div className={`dish-band ${evidence.tier}`}>
+      <div
+        className={`dish-band ${evidence.tier}${stackBandPrice ? ' dish-band--stacked' : ''}`}
+      >
         <h3 className="dish-band-title">{bandTitle}</h3>
-        {bandPrice && <span className="dish-band-price">{bandPrice}</span>}
+        {bandPrice && (
+          <DishPrice
+            price={bandPrice}
+            stacked={stackBandPrice}
+            className="dish-band-price"
+          />
+        )}
       </div>
 
       <div className="clipping-body">
@@ -150,7 +264,18 @@ export function RestaurantCard({
               aria-expanded={showExtraDishes}
               onClick={(e) => {
                 e.stopPropagation();
-                setShowExtraDishes((open) => !open);
+                const next = !showExtraDishes;
+                setShowExtraDishes(next);
+                trackClientEvent(
+                  'extra_dishes_expand',
+                  {
+                    expanded: next,
+                    extraCount: extraDishes.length,
+                    placeId: restaurant.placeId,
+                    rank: rank ?? null,
+                  },
+                  searchId,
+                );
               }}
             >
               <span>
@@ -162,14 +287,25 @@ export function RestaurantCard({
 
             {showExtraDishes && (
               <ul className="matched-dishes-list" aria-label="More matching dishes">
-                {extraDishes.map((dish) => (
-                  <li key={dish.dishId} className="matched-dish-item">
-                    <span className="matched-dish-name">{dish.name}</span>
-                    {dish.price && (
-                      <span className="matched-dish-price">{dish.price}</span>
-                    )}
-                  </li>
-                ))}
+                {extraDishes.map((dish) => {
+                  const extraPrice = dish.price?.trim() || null;
+                  const stackExtraPrice = isLongPrice(extraPrice);
+                  return (
+                    <li
+                      key={dish.dishId}
+                      className={`matched-dish-item${stackExtraPrice ? ' matched-dish-item--stacked' : ''}`}
+                    >
+                      <span className="matched-dish-name">{dish.name}</span>
+                      {extraPrice && (
+                        <DishPrice
+                          price={extraPrice}
+                          stacked={stackExtraPrice}
+                          className="matched-dish-price"
+                        />
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </div>
@@ -185,7 +321,10 @@ export function RestaurantCard({
                   href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
                   target="_blank"
                   rel="noopener noreferrer"
-                  onClick={(e) => e.stopPropagation()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    emitOutboundClick('menu');
+                  }}
                 >
                   <ExternalLink size={12} />
                   {sourceLinkLabel}
@@ -195,7 +334,10 @@ export function RestaurantCard({
               href={restaurant.googleMapsUri}
               target="_blank"
               rel="noopener noreferrer"
-              onClick={(e) => e.stopPropagation()}
+              onClick={(e) => {
+                e.stopPropagation();
+                emitOutboundClick('maps');
+              }}
             >
               <MapPin size={12} />
               Maps

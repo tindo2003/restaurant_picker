@@ -6,11 +6,18 @@ import type {
   VerifiedRestaurant,
 } from '../../../shared/types.js';
 import { config } from '../config.js';
-import type { CachedPlace, DishCacheStore } from '../db/cache.js';
+import {
+  DEFAULT_MENU_SHARD_ID,
+  formatPlaceLinkKey,
+  type CachedPlace,
+  type DishCacheStore,
+} from '../db/cache.js';
 import { haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
 import { extractCityFromAddress, isOpenLateHours } from './places.js';
 import type { LocalMatchedRestaurant } from './localMenuIndex.js';
+import { recordApiUsage, recordSpan } from '../telemetry/context.js';
+import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
 
 interface LightGooglePlace {
   id?: string;
@@ -88,11 +95,21 @@ export interface HydrateLocalOptions {
 
 export interface HydrateLocalResult {
   restaurants: VerifiedRestaurant[];
-  placeIdRemap: Map<string, string>; // `local:<id>` -> resolved placeId
-  excludedLocalPlaceIds: Set<string>; // `local:<id>` filtered out (e.g. CLOSED_PERMANENTLY)
+  placeIdRemap: Map<string, string>; // `local:<shard>:<id>` -> resolved placeId
+  excludedLocalPlaceIds: Set<string>; // `local:<shard>:<id>` filtered out (e.g. CLOSED_PERMANENTLY)
   closedFilteredCount: number;
   placesApiCalls: number;
   cacheHits: number;
+}
+
+function getLocalLinkKey(r: LocalMatchedRestaurant): string {
+  if (r.restaurantKey && r.restaurantKey.trim().length > 0) {
+    return r.restaurantKey;
+  }
+  return formatPlaceLinkKey(
+    r.shardId ?? DEFAULT_MENU_SHARD_ID,
+    r.restaurantId,
+  );
 }
 
 function mapPriceLevel(raw?: string): PriceLevel {
@@ -231,7 +248,9 @@ function extractPlaceIdFromClosedLink(googlePlaceId: string): string | null {
   if (!googlePlaceId.startsWith(`${CLOSED_PERMANENTLY_LINK_PREFIX}:`)) {
     return null;
   }
-  const id = googlePlaceId.slice(CLOSED_PERMANENTLY_LINK_PREFIX.length + 1).trim();
+  const id = googlePlaceId
+    .slice(CLOSED_PERMANENTLY_LINK_PREFIX.length + 1)
+    .trim();
   return id.length > 0 ? id : null;
 }
 
@@ -254,6 +273,7 @@ async function reconcileRestaurantToPlace(
     config.placesTimeoutMs,
     externalSignal,
   );
+  const startedAt = performance.now();
   try {
     const textQuery = `${r.name} ${r.address || r.city}`.trim();
     const res = await fetchImpl(
@@ -279,8 +299,28 @@ async function reconcileRestaurantToPlace(
       },
     );
     if (!res.ok) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'reconcile_search',
+        modelOrSku: 'places_search_enterprise',
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        httpStatus: res.status,
+      });
       return { place: null, transientError: true };
     }
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'reconcile_search',
+      modelOrSku: 'places_search_enterprise',
+      requestUnits: 1,
+      estCostUsd: estimatePlacesCostUsd('places_search_enterprise', 1),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      httpStatus: res.status,
+    });
     const data = (await res.json()) as { places?: LightGooglePlace[] };
     const candidates = data.places ?? [];
     const targetPhone = normalizePhoneDigits(r.phone);
@@ -315,7 +355,21 @@ async function reconcileRestaurantToPlace(
       place: best ? lightPlaceToCached(best) : null,
       transientError: false,
     };
-  } catch {
+  } catch (err) {
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'reconcile_search',
+      modelOrSku: 'places_search_enterprise',
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: externalSignal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
     return { place: null, transientError: true };
   } finally {
     cleanup();
@@ -332,6 +386,7 @@ async function fetchLightweightPlaceDetails(
     config.placesTimeoutMs,
     externalSignal,
   );
+  const startedAt = performance.now();
   try {
     const res = await fetchImpl(
       `https://places.googleapis.com/v1/places/${encodeURIComponent(googlePlaceId)}`,
@@ -344,10 +399,46 @@ async function fetchLightweightPlaceDetails(
         },
       },
     );
-    if (!res.ok) return null;
+    if (!res.ok) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'place_details',
+        modelOrSku: 'places_details_enterprise',
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        httpStatus: res.status,
+      });
+      return null;
+    }
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'place_details',
+      modelOrSku: 'places_details_enterprise',
+      requestUnits: 1,
+      estCostUsd: estimatePlacesCostUsd('places_details_enterprise', 1),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      httpStatus: res.status,
+    });
     const item = (await res.json()) as LightGooglePlace;
     return lightPlaceToCached(item);
-  } catch {
+  } catch (err) {
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'place_details',
+      modelOrSku: 'places_details_enterprise',
+      requestUnits: 0,
+      estCostUsd: 0,
+      latencyMs: performance.now() - startedAt,
+      status: externalSignal?.aborted
+        ? 'aborted'
+        : signal.aborted
+          ? 'timeout'
+          : 'error',
+      errorMessage: err instanceof Error ? err.message : String(err),
+    });
     return null;
   } finally {
     cleanup();
@@ -370,6 +461,8 @@ function buildLocalEvidence(
       nm !== 'open late' &&
       nm !== 'late night' &&
       nm !== 'after midnight' &&
+      !nm.startsWith('without ') &&
+      !nm.startsWith('no ') &&
       normCombined.includes(nm)
     );
   });
@@ -381,7 +474,7 @@ function buildLocalEvidence(
       : rawDescription;
 
   return {
-    tier: 'confirmed_menu',
+    tier: r.matchTier,
     matchedItemName: top?.name || top?.canonicalName || null,
     price: top?.price ?? null,
     snippet,
@@ -401,12 +494,16 @@ function toVerifiedFromLocal(
 ): VerifiedRestaurant {
   const evidence = buildLocalEvidence(r, modifiers);
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-    `${r.name} ${r.address} ${r.city} CA`.trim(),
+    `${r.name} ${r.address} ${r.city}`.trim(),
   )}`;
+  const cityZip = [r.city, r.postalCode].filter(Boolean).join(' ').trim();
   const fullLocalAddress = r.address
-    ? `${r.address}, ${r.city}, CA ${r.postalCode}`.trim()
-    : `${r.city}, CA ${r.postalCode}`.trim();
+    ? cityZip
+      ? `${r.address}, ${cityZip}`
+      : r.address
+    : cityZip;
 
+  const shardId = r.shardId ?? DEFAULT_MENU_SHARD_ID;
   return {
     placeId: hydrated?.placeId ?? r.placeId,
     name: hydrated?.name ?? r.name,
@@ -427,20 +524,26 @@ function toVerifiedFromLocal(
     evidence,
     matchedDishes: r.matchedDishes,
     indexerRestaurantId: r.restaurantId,
+    indexerShardId: shardId,
+    indexerRestaurantKey: getLocalLinkKey(r),
   };
 }
 
 /**
  * Hydrates top Tier 0 winning local restaurants with lightweight live Google Places
  * metadata (`rating`, `userRatingCount`, `currentOpeningHours` / `openNow`, `priceLevel`,
- * `businessStatus`), persisting 1-to-1 `restaurant_place_links` so each indexed restaurant
- * is reconciled once and any `CLOSED_PERMANENTLY` spot is cached and filtered out.
+ * `businessStatus`), persisting 1-to-1 shard-safe `restaurant_place_links` (`<shard>:<id>`)
+ * so each indexed restaurant is reconciled once, any `CLOSED_PERMANENTLY` spot is cached
+ * and filtered out, and cross-shard border duplicates resolving to the same Google Place ID
+ * are deduplicated before streaming.
  */
 export async function hydrateLocalRestaurants(
   localRestaurants: LocalMatchedRestaurant[],
   cache: DishCacheStore,
   options: HydrateLocalOptions = {},
 ): Promise<HydrateLocalResult> {
+  const hydrateStartedAt = performance.now();
+  const hydrateWallStart = Date.now();
   const apiKey = (options.apiKey ?? config.googlePlacesApiKey).trim();
   const canCallPlaces = !options.skipNetwork && apiKey.length > 0;
   const fetchImpl = options.fetchImpl ?? fetch;
@@ -462,11 +565,12 @@ export async function hydrateLocalRestaurants(
       if (options.signal?.aborted) return;
       const idx = cursor++;
       const local = localRestaurants[idx];
+      const linkKey = getLocalLinkKey(local);
       let cachedPlace: CachedPlace | null = null;
       let isPermanentlyClosed = false;
 
       try {
-        const link = await cache.getPlaceLink(local.restaurantId);
+        const link = await cache.getPlaceLink(linkKey);
         const isClosedSentinel = Boolean(
           link && isClosedPermanentlyLink(link.googlePlaceId),
         );
@@ -494,13 +598,13 @@ export async function hydrateLocalRestaurants(
               await cache.upsertPlace(cachedPlace);
               if (isPermanentlyClosedPlace(cachedPlace)) {
                 await cache.setPlaceLink(
-                  local.restaurantId,
+                  linkKey,
                   encodeClosedPermanentlyLink(cachedPlace.placeId),
                 );
                 isPermanentlyClosed = true;
               } else {
                 // Reopened / operational again: restore active link
-                await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
+                await cache.setPlaceLink(linkKey, cachedPlace.placeId);
               }
             } else {
               isPermanentlyClosed = true;
@@ -533,7 +637,7 @@ export async function hydrateLocalRestaurants(
           }
           if (isPermanentlyClosedPlace(cachedPlace)) {
             await cache.setPlaceLink(
-              local.restaurantId,
+              linkKey,
               encodeClosedPermanentlyLink(cachedPlace!.placeId),
             );
             isPermanentlyClosed = true;
@@ -551,19 +655,16 @@ export async function hydrateLocalRestaurants(
             await cache.upsertPlace(cachedPlace);
             if (isPermanentlyClosedPlace(cachedPlace)) {
               await cache.setPlaceLink(
-                local.restaurantId,
+                linkKey,
                 encodeClosedPermanentlyLink(cachedPlace.placeId),
               );
               isPermanentlyClosed = true;
             } else {
-              await cache.setPlaceLink(local.restaurantId, cachedPlace.placeId);
+              await cache.setPlaceLink(linkKey, cachedPlace.placeId);
             }
           } else if (!outcome.transientError && !options.signal?.aborted) {
             // Cache genuine no-match for 24h (`negativeCacheTtlMs`) to avoid repeat wasted Places searches
-            await cache.setPlaceLink(
-              local.restaurantId,
-              UNMATCHED_PLACE_LINK_SENTINEL,
-            );
+            await cache.setPlaceLink(linkKey, UNMATCHED_PLACE_LINK_SENTINEL);
           }
         }
       } catch {
@@ -588,13 +689,51 @@ export async function hydrateLocalRestaurants(
     ),
   );
 
-  const finalList = results.filter(
-    (r): r is VerifiedRestaurant => r !== null,
-  );
+  // Deduplicate hydrated results by resolved Google placeId (keeping higher-tier / better-ranked entry)
+  // and merging up to 3 unique same-tier matchedDishes so remapped C3 chips and cards stay consistent.
+  const dedupedByPlaceId = new Map<string, VerifiedRestaurant>();
+  for (const r of results) {
+    if (!r) continue;
+    const existing = dedupedByPlaceId.get(r.placeId);
+    if (!existing) {
+      dedupedByPlaceId.set(r.placeId, r);
+      continue;
+    }
+    const existingIsConfirmed = existing.evidence.tier === 'confirmed_menu';
+    const candidateIsConfirmed = r.evidence.tier === 'confirmed_menu';
+    if (!existingIsConfirmed && candidateIsConfirmed) {
+      dedupedByPlaceId.set(r.placeId, r);
+    } else if (existing.evidence.tier === r.evidence.tier) {
+      const existingDishes = existing.matchedDishes ?? [];
+      const candidateDishes = r.matchedDishes ?? [];
+      const merged = [...existingDishes];
+      const seenNames = new Set(
+        merged.map((d) => normalizeText(d.canonicalName || d.name || '')),
+      );
+      for (const dish of candidateDishes) {
+        if (merged.length >= 3) break;
+        const norm = normalizeText(dish.canonicalName || dish.name || '');
+        if (norm && !seenNames.has(norm)) {
+          seenNames.add(norm);
+          merged.push(dish);
+        }
+      }
+      if (merged.length !== existingDishes.length) {
+        dedupedByPlaceId.set(r.placeId, {
+          ...existing,
+          matchedDishes: merged,
+        });
+      }
+    }
+  }
+  const finalList = Array.from(dedupedByPlaceId.values());
 
-  // Honor open-late requests by promoting verified late-night spots
+  // Honor open-late requests by promoting verified late-night spots within each match tier
   if (options.openLateRequested) {
     finalList.sort((a, b) => {
+      const tierA = a.evidence.tier === 'confirmed_menu' ? 0 : 1;
+      const tierB = b.evidence.tier === 'confirmed_menu' ? 0 : 1;
+      if (tierA !== tierB) return tierA - tierB;
       const lateA = isOpenLateHours(a.todayHours) ? 1 : 0;
       const lateB = isOpenLateHours(b.todayHours) ? 1 : 0;
       if (lateA !== lateB) return lateB - lateA;
@@ -607,6 +746,22 @@ export async function hydrateLocalRestaurants(
     options.onHydrated?.(r);
   }
 
+  recordSpan(
+    'tier0.hydrate',
+    performance.now() - hydrateStartedAt,
+    options.signal?.aborted
+      ? 'aborted'
+      : placesApiCalls === 0 && cacheHits > 0
+        ? 'cache_hit'
+        : 'ok',
+    {
+      restaurants: finalList.length,
+      placesApiCalls,
+      cacheHits,
+    },
+    hydrateWallStart,
+  );
+
   return {
     restaurants: finalList,
     placeIdRemap,
@@ -618,8 +773,8 @@ export async function hydrateLocalRestaurants(
 }
 
 /**
- * Remaps temporary `local:<id>` placeIds inside Choice C3 chips to hydrated Google Place IDs,
- * dropping any excluded (e.g. `CLOSED_PERMANENTLY`) spots and pruning empty chips.
+ * Remaps temporary `local:<shard>:<id>` placeIds inside Choice C3 chips to hydrated Google Place IDs,
+ * dropping any excluded (e.g. `CLOSED_PERMANENTLY`) spots, deduplicating resolved placeIds, and pruning empty chips.
  */
 export function remapGroundedChipPlaceIds(
   chips: GroundedDishChip[],
@@ -628,9 +783,13 @@ export function remapGroundedChipPlaceIds(
 ): GroundedDishChip[] {
   const updated = chips
     .map((chip) => {
-      const placeIds = chip.placeIds
-        .filter((pid) => !excludedLocalPlaceIds?.has(pid))
-        .map((pid) => placeIdRemap.get(pid) ?? pid);
+      const placeIds = Array.from(
+        new Set(
+          chip.placeIds
+            .filter((pid) => !excludedLocalPlaceIds?.has(pid))
+            .map((pid) => placeIdRemap.get(pid) ?? pid),
+        ),
+      );
       return {
         ...chip,
         placeIds,

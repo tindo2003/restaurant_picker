@@ -15,9 +15,11 @@ const EVIDENCE_TIER_RANK: Record<EvidenceTier, number> = {
  * - `distance`: ascending straight-line distance.
  * - `rating`: descending Google rating, tie-broken by distance.
  * - `best`:
- *   - For Tier 0 (`local_index`), preserves the server's semantic/RRF arrival order
- *     (only promoting explicit modifier matches) instead of re-sorting by distance.
- *   - For live/mock searches, ranks by evidence tier -> modifierMatch -> distance.
+ *   - Always ranks by evidence tier (`confirmed_menu` -> `mentioned` -> `similar_dish` -> `cuisine_only`)
+ *     and then explicit modifier matches.
+ *   - For Tier 0 (`local_index`), preserves the server's semantic/RRF arrival order within
+ *     the same tier instead of re-sorting by distance.
+ *   - For live/mock searches, tie-breaks by ascending straight-line distance.
  */
 export function compareRestaurants(
   a: VerifiedRestaurant,
@@ -31,17 +33,14 @@ export function compareRestaurants(
   if (sortBy === 'rating') {
     return (b.rating ?? 0) - (a.rating ?? 0) || a.distanceMiles - b.distanceMiles;
   }
-  if (searchSource === 'local_index') {
-    if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
-      return a.evidence.modifierMatch ? -1 : 1;
-    }
-    return 0;
-  }
   const tDiff =
     EVIDENCE_TIER_RANK[a.evidence.tier] - EVIDENCE_TIER_RANK[b.evidence.tier];
   if (tDiff !== 0) return tDiff;
   if (a.evidence.modifierMatch !== b.evidence.modifierMatch) {
     return a.evidence.modifierMatch ? -1 : 1;
+  }
+  if (searchSource === 'local_index') {
+    return 0;
   }
   return a.distanceMiles - b.distanceMiles;
 }

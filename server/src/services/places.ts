@@ -7,6 +7,8 @@ import type {
 } from '../db/cache.js';
 import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
+import { recordApiUsage } from '../telemetry/context.js';
+import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
 
 /**
  * Checks whether a Google Places `todayHours` string indicates late-night service
@@ -180,6 +182,7 @@ async function runTextSearch(
   externalSignal?.addEventListener('abort', onAbort, { once: true });
 
   const rectangle = circleToBoundingBox(lat, lng, radiusMiles);
+  const startedAt = performance.now();
 
   try {
     const response = await fetch(
@@ -204,15 +207,60 @@ async function runTextSearch(
 
     if (!response.ok) {
       const body = await response.text();
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'text_search',
+        modelOrSku: 'places_search_atmosphere',
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'error',
+        httpStatus: response.status,
+        errorMessage: body.slice(0, 180),
+      });
       throw new Error(
         `Google Places Text Search failed (${response.status}): ${body.slice(0, 200)}`,
       );
     }
 
+    recordApiUsage({
+      provider: 'google_places',
+      operation: 'text_search',
+      modelOrSku: 'places_search_atmosphere',
+      requestUnits: 1,
+      estCostUsd: estimatePlacesCostUsd('places_search_atmosphere', 1),
+      latencyMs: performance.now() - startedAt,
+      status: 'ok',
+      httpStatus: response.status,
+    });
+
     const data = (await response.json()) as { places?: GooglePlaceApiItem[] };
     return data.places ?? [];
   } catch (error) {
-    if (externalSignal?.aborted) return [];
+    if (externalSignal?.aborted) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'text_search',
+        modelOrSku: 'places_search_atmosphere',
+        requestUnits: 0,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: 'aborted',
+      });
+      return [];
+    }
+    if (!(error instanceof Error && error.message.startsWith('Google Places Text Search failed'))) {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'text_search',
+        modelOrSku: 'places_search_atmosphere',
+        requestUnits: 0,
+        estCostUsd: 0,
+        latencyMs: performance.now() - startedAt,
+        status: controller.signal.aborted ? 'timeout' : 'error',
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
+    }
     throw error;
   } finally {
     clearTimeout(timer);

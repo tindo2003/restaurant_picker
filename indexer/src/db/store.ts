@@ -5,10 +5,14 @@ import { initSchema } from './schema.js';
 import {
   computeGeoBoundingBox,
   containsCjk,
+  DISHES_FTS_BM25_WEIGHTS,
+  DISHES_FTS_CJK_CREATE_SQL,
+  DISHES_FTS_CREATE_SQL,
   foldVietnameseD,
+  formatDishFtsEntry,
   HYBRID_FTS_STOP_WORDS,
+  rebuildDishFtsIndexes,
   safeParseStringArray,
-  tokenizeCjkForIndex,
   tokenizeCjkForQuery,
 } from './fts.js';
 import { getRegistrableHost } from '../net/guard.js';
@@ -28,6 +32,7 @@ import type {
   CrawlStatus,
   DishEmbeddingUpsert,
   DishForEmbeddingRow,
+  DishFormat,
   DishRecord,
   EmbeddingStats,
   ExtractedDish,
@@ -79,6 +84,9 @@ export interface DishSearchResult {
   dietary_tags: string[];
   source_url: string;
   source_type: string | null;
+  canonical_concept?: string | null;
+  dish_format?: DishFormat | null;
+  vibe_cues?: string | null;
   rank: number;
 }
 
@@ -113,6 +121,62 @@ export interface SiblingReuseResult {
   count: number;
   sourceRestaurantId: number;
   sourceName: string;
+}
+
+export interface DedupeDishesSummary {
+  dryRun: boolean;
+  totalDishesBefore: number;
+  totalDishesAfter: number;
+  duplicateGroups: number;
+  duplicatesRemoved: number;
+  restaurantsAffected: number;
+  ftsRebuiltRows: number;
+  sampleDuplicates: Array<{
+    restaurant_id: number;
+    normalized_raw_name: string;
+    kept_dish_id: number;
+    kept_raw_name: string;
+    removed_dish_ids: number[];
+  }>;
+}
+
+export interface DishForEnrichmentRow {
+  id: number;
+  restaurant_id: number;
+  raw_name: string;
+  canonical_name: string;
+  native_name: string | null;
+  category: string | null;
+  description: string | null;
+  enriched_at: string | null;
+}
+
+export interface DishEnrichmentUpdate {
+  dishIds: number[];
+  canonical_concept: string | null;
+  aliases: string[];
+  dish_format: DishFormat | null;
+  vibe_cues: string | null;
+  repaired_canonical_name?: string | null;
+}
+
+export interface CompactDatabaseSummary {
+  sourcePath: string;
+  outputPath: string;
+  sourceBytes: number;
+  outputBytes: number;
+  savedBytes: number;
+  savedPercent: number;
+  counts: {
+    restaurants: number;
+    dishes: number;
+    mainDishes: number;
+    dishEmbeddings: number;
+    dishesFts: number;
+    dishesFtsCjk: number;
+  };
+  omittedTables: string[];
+  durationMs: number;
 }
 
 export class MenuStore {
@@ -577,7 +641,8 @@ export class MenuStore {
     try {
       const existingRows = this.db
         .prepare(
-          `SELECT id, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags
+          `SELECT id, raw_name, canonical_name, native_name, description,
+                  flavor_tags, dietary_tags, canonical_concept, aliases_json, dish_format
            FROM dishes WHERE restaurant_id = ?`,
         )
         .all(restaurantId) as Array<{
@@ -588,25 +653,34 @@ export class MenuStore {
         description: string | null;
         flavor_tags: string;
         dietary_tags: string;
+        canonical_concept: string | null;
+        aliases_json: string;
+        dish_format: string | null;
       }>;
 
       const deleteFts = this.db.prepare(
-        `INSERT INTO dishes_fts (dishes_fts, rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
-         VALUES ('delete', ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO dishes_fts (
+           dishes_fts, rowid, raw_name, canonical_name, native_name, description,
+           flavor_tags, dietary_tags, canonical_concept, aliases_json, dish_format
+         ) VALUES ('delete', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       );
       const deleteCjk = this.db.prepare(
         `DELETE FROM dishes_fts_cjk WHERE rowid = ?`,
       );
 
       for (const row of existingRows) {
+        const entry = formatDishFtsEntry(row);
         deleteFts.run(
           row.id,
-          foldVietnameseD(row.raw_name),
-          foldVietnameseD(row.canonical_name),
-          foldVietnameseD(row.native_name ?? ''),
-          foldVietnameseD(row.description ?? ''),
-          foldVietnameseD(safeParseStringArray(row.flavor_tags).join(' ')),
-          foldVietnameseD(safeParseStringArray(row.dietary_tags).join(' ')),
+          entry.raw_name,
+          entry.canonical_name,
+          entry.native_name,
+          entry.description,
+          entry.flavor_tags,
+          entry.dietary_tags,
+          entry.canonical_concept,
+          entry.aliases_json,
+          entry.dish_format,
         );
         deleteCjk.run(row.id);
       }
@@ -620,20 +694,23 @@ export class MenuStore {
           restaurant_id, snapshot_id, raw_name, canonical_name, native_name,
           category, description, price_raw, price_min_cents, price_max_cents,
           variants_json, is_addon, flavor_tags, dietary_tags,
-          source_url, source_urls_json, extracted_at
+          source_url, source_urls_json, extracted_at,
+          canonical_concept, aliases_json, dish_format, vibe_cues, enriched_at
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?,
-          ?, ?, datetime('now')
+          ?, ?, datetime('now'),
+          ?, ?, ?, ?, ?
         )
         RETURNING id
       `);
 
       const insertFts = this.db.prepare(`
         INSERT INTO dishes_fts (
-          rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags
-        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+          rowid, raw_name, canonical_name, native_name, description,
+          flavor_tags, dietary_tags, canonical_concept, aliases_json, dish_format
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `);
 
       const insertCjk = this.db.prepare(`
@@ -644,6 +721,7 @@ export class MenuStore {
         const flavorJson = JSON.stringify(d.flavor_tags);
         const dietaryJson = JSON.stringify(d.dietary_tags);
         const variantsJson = JSON.stringify(d.variants ?? []);
+        const aliasesJson = JSON.stringify(d.aliases ?? []);
         const sourceUrls =
           d.source_urls && d.source_urls.length > 0
             ? d.source_urls
@@ -666,25 +744,41 @@ export class MenuStore {
           dietaryJson,
           d.source_url,
           JSON.stringify(sourceUrls),
+          d.canonical_concept ?? null,
+          aliasesJson,
+          d.dish_format ?? null,
+          d.vibe_cues ?? null,
+          d.enriched_at ?? null,
         ) as { id: number };
 
-        const ftsFlavor = d.flavor_tags.join(' ');
-        const ftsDietary = d.dietary_tags.join(' ');
+        const entry = formatDishFtsEntry({
+          id: inserted.id,
+          raw_name: d.raw_name,
+          canonical_name: d.canonical_name,
+          native_name: d.native_name ?? null,
+          description: d.description ?? null,
+          flavor_tags: d.flavor_tags,
+          dietary_tags: d.dietary_tags,
+          canonical_concept: d.canonical_concept ?? null,
+          aliases_json: d.aliases ?? [],
+          dish_format: d.dish_format ?? null,
+        });
+
         insertFts.run(
           inserted.id,
-          foldVietnameseD(d.raw_name),
-          foldVietnameseD(d.canonical_name),
-          foldVietnameseD(d.native_name ?? ''),
-          foldVietnameseD(d.description ?? ''),
-          foldVietnameseD(ftsFlavor),
-          foldVietnameseD(ftsDietary),
+          entry.raw_name,
+          entry.canonical_name,
+          entry.native_name,
+          entry.description,
+          entry.flavor_tags,
+          entry.dietary_tags,
+          entry.canonical_concept,
+          entry.aliases_json,
+          entry.dish_format,
         );
 
-        const cjkBlob = tokenizeCjkForIndex(
-          `${d.raw_name} ${d.canonical_name} ${d.native_name ?? ''} ${d.description ?? ''}`,
-        );
-        if (cjkBlob.length > 0) {
-          insertCjk.run(inserted.id, cjkBlob);
+        if (entry.cjk_tokens.length > 0) {
+          insertCjk.run(inserted.id, entry.cjk_tokens);
         }
       }
 
@@ -705,6 +799,515 @@ export class MenuStore {
       this.db.exec('ROLLBACK');
       throw err;
     }
+  }
+
+  /**
+   * Cleanly rebuilds both `dishes_fts` and `dishes_fts_cjk` from the `dishes` table.
+   */
+  public rebuildFts(): number {
+    return rebuildDishFtsIndexes(this.db);
+  }
+
+  /**
+   * Repeatable SQLite dish deduplication across `(restaurant_id, normalizeText(raw_name))`.
+   * Preserves the richest row (longer description, has price, more flavor_tags, has native_name,
+   * has enrichment), deletes duplicate rows (cascading `dish_embeddings`), updates
+   * `extraction_state.dish_count`, and rebuilds FTS5 indexes.
+   */
+  public dedupeDishes(options: { dryRun?: boolean } = {}): DedupeDishesSummary {
+    const dryRun = Boolean(options.dryRun);
+    const rows = this.db
+      .prepare(`SELECT * FROM dishes ORDER BY restaurant_id ASC, id ASC`)
+      .all() as unknown as DishRecord[];
+
+    const groups = new Map<string, DishRecord[]>();
+    for (const row of rows) {
+      const normRaw = normalizeText(row.raw_name) || row.raw_name.trim().toLowerCase();
+      if (!normRaw) continue;
+      const groupKey = `${row.restaurant_id}::${normRaw}`;
+      const list = groups.get(groupKey);
+      if (list) list.push(row);
+      else groups.set(groupKey, [row]);
+    }
+
+    const idsToDelete: number[] = [];
+    const affectedRestaurants = new Set<number>();
+    const sampleDuplicates: DedupeDishesSummary['sampleDuplicates'] = [];
+    let duplicateGroups = 0;
+
+    for (const [groupKey, group] of groups.entries()) {
+      if (group.length <= 1) continue;
+      duplicateGroups++;
+
+      const sorted = [...group].sort((a, b) => {
+        const diff = scoreDishRecordRichness(b) - scoreDishRecordRichness(a);
+        if (Math.abs(diff) > 1e-6) return diff;
+        return a.id - b.id;
+      });
+      const keeper = sorted[0];
+      const losers = sorted.slice(1);
+      affectedRestaurants.add(keeper.restaurant_id);
+      for (const loser of losers) {
+        idsToDelete.push(loser.id);
+      }
+
+      if (sampleDuplicates.length < 20) {
+        const sepIdx = groupKey.indexOf('::');
+        sampleDuplicates.push({
+          restaurant_id: keeper.restaurant_id,
+          normalized_raw_name: sepIdx >= 0 ? groupKey.slice(sepIdx + 2) : groupKey,
+          kept_dish_id: keeper.id,
+          kept_raw_name: keeper.raw_name,
+          removed_dish_ids: losers.map((l) => l.id),
+        });
+      }
+    }
+
+    let ftsRebuiltRows = 0;
+    if (!dryRun && idsToDelete.length > 0) {
+      this.runInTransaction(() => {
+        const chunkSize = 500;
+        for (let i = 0; i < idsToDelete.length; i += chunkSize) {
+          const chunk = idsToDelete.slice(i, i + chunkSize);
+          this.db
+            .prepare(
+              `DELETE FROM dishes WHERE id IN (${chunk.map(() => '?').join(',')})`,
+            )
+            .run(...chunk);
+        }
+
+        const updateState = this.db.prepare(`
+          UPDATE extraction_state
+          SET dish_count = (SELECT COUNT(*) FROM dishes WHERE restaurant_id = ?)
+          WHERE restaurant_id = ?
+        `);
+        for (const rid of affectedRestaurants) {
+          updateState.run(rid, rid);
+        }
+
+        ftsRebuiltRows = rebuildDishFtsIndexes(this.db, { inTransaction: true });
+      });
+    }
+
+    return {
+      dryRun,
+      totalDishesBefore: rows.length,
+      totalDishesAfter: rows.length - idsToDelete.length,
+      duplicateGroups,
+      duplicatesRemoved: idsToDelete.length,
+      restaurantsAffected: affectedRestaurants.size,
+      ftsRebuiltRows,
+      sampleDuplicates,
+    };
+  }
+
+  /**
+   * Lists main dishes (`is_addon = 0`) eligible for offline unique-dish enrichment.
+   */
+  public getDishesForEnrichment(
+    options: {
+      force?: boolean;
+      onlyGolden?: boolean;
+      restaurantIds?: number[];
+    } = {},
+  ): DishForEnrichmentRow[] {
+    const clauses: string[] = ['d.is_addon = 0'];
+    const params: Array<string | number> = [];
+
+    if (!options.force) {
+      clauses.push('d.enriched_at IS NULL');
+    }
+    if (options.onlyGolden) {
+      clauses.push('r.is_golden = 1');
+    }
+    if (options.restaurantIds && options.restaurantIds.length > 0) {
+      clauses.push(
+        `d.restaurant_id IN (${options.restaurantIds.map(() => '?').join(',')})`,
+      );
+      params.push(...options.restaurantIds);
+    }
+
+    const sql = `
+      SELECT
+        d.id,
+        d.restaurant_id,
+        d.raw_name,
+        d.canonical_name,
+        d.native_name,
+        d.category,
+        d.description,
+        d.enriched_at
+      FROM dishes d
+      JOIN restaurants r ON r.id = d.restaurant_id
+      WHERE ${clauses.join(' AND ')}
+      ORDER BY r.is_golden DESC, d.id ASC
+    `;
+
+    return this.db
+      .prepare(sql)
+      .all(...params) as unknown as DishForEnrichmentRow[];
+  }
+
+  /**
+   * Applies validated enrichment updates to matching `dishes` rows atomically in one transaction.
+   * Caller should invoke `rebuildFts()` once enrichment batches complete.
+   */
+  public applyDishEnrichmentsBatch(updates: DishEnrichmentUpdate[]): number {
+    if (updates.length === 0) return 0;
+    return this.runInTransaction(() => {
+      const updateBase = this.db.prepare(`
+        UPDATE dishes
+        SET canonical_concept = ?,
+            aliases_json = ?,
+            dish_format = ?,
+            vibe_cues = ?,
+            enriched_at = datetime('now')
+        WHERE id = ?
+      `);
+      const updateWithRepair = this.db.prepare(`
+        UPDATE dishes
+        SET canonical_name = ?,
+            canonical_concept = ?,
+            aliases_json = ?,
+            dish_format = ?,
+            vibe_cues = ?,
+            enriched_at = datetime('now')
+        WHERE id = ?
+      `);
+
+      let updated = 0;
+      for (const u of updates) {
+        const aliasesJson = JSON.stringify(u.aliases);
+        const repaired = u.repaired_canonical_name?.trim() || null;
+        for (const dishId of u.dishIds) {
+          const res = repaired
+            ? updateWithRepair.run(
+                repaired,
+                u.canonical_concept,
+                aliasesJson,
+                u.dish_format,
+                u.vibe_cues,
+                dishId,
+              )
+            : updateBase.run(
+                u.canonical_concept,
+                aliasesJson,
+                u.dish_format,
+                u.vibe_cues,
+                dishId,
+              );
+          updated += Number(res.changes ?? 0);
+        }
+      }
+      return updated;
+    });
+  }
+
+  /**
+   * Builds a clean, deployable read-only SQLite artifact containing ONLY runtime tables
+   * (`restaurants`, `dishes`, `dish_embeddings`, `dishes_fts`, `dishes_fts_cjk`), omitting bulky
+   * operational tables (`menu_snapshots`, `crawl_jobs`, `extraction_state`, `run_metrics`),
+   * then runs `ANALYZE` and `VACUUM`.
+   */
+  public compactDatabase(outPath: string): CompactDatabaseSummary {
+    const start = Date.now();
+    const resolvedOut = path.resolve(outPath);
+    if (this.dbPath !== ':memory:' && path.resolve(this.dbPath) === resolvedOut) {
+      throw new Error(
+        `Refusing to compact database in-place onto active source DB (${resolvedOut}); specify a different --out path.`,
+      );
+    }
+
+    fs.mkdirSync(path.dirname(resolvedOut), { recursive: true });
+    const tmpPath = `${resolvedOut}.tmp-${process.pid}-${Date.now()}`;
+
+    const sourceBytes =
+      this.dbPath !== ':memory:' && fs.existsSync(this.dbPath)
+        ? fs.statSync(this.dbPath).size +
+          (fs.existsSync(`${this.dbPath}-wal`)
+            ? fs.statSync(`${this.dbPath}-wal`).size
+            : 0)
+        : 0;
+
+    const targetDb = new DatabaseSync(tmpPath);
+    let restaurantsCopied = 0;
+    let dishesCopied = 0;
+    let mainDishesCopied = 0;
+    let embeddingsCopied = 0;
+    let ftsRows = 0;
+    let ftsCjkRows = 0;
+
+    try {
+      targetDb.exec(`
+        PRAGMA journal_mode = DELETE;
+        PRAGMA synchronous = OFF;
+        PRAGMA foreign_keys = OFF;
+
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          external_id TEXT NOT NULL UNIQUE,
+          overture_id TEXT,
+          source TEXT NOT NULL DEFAULT 'scc_deh',
+          name TEXT NOT NULL,
+          normalized_name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '',
+          lat REAL,
+          lng REAL,
+          phone TEXT,
+          website_url TEXT,
+          website_source TEXT,
+          source_type TEXT,
+          fallback_url TEXT,
+          is_golden INTEGER NOT NULL DEFAULT 0,
+          golden_note TEXT,
+          crawl_status TEXT NOT NULL DEFAULT 'pending',
+          last_crawled_at TEXT,
+          error_reason TEXT,
+          created_at TEXT NOT NULL DEFAULT (datetime('now')),
+          updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX idx_restaurants_zip ON restaurants(postal_code);
+        CREATE INDEX idx_restaurants_status ON restaurants(crawl_status);
+        CREATE INDEX idx_restaurants_golden ON restaurants(is_golden);
+        CREATE INDEX idx_restaurants_lat_lng ON restaurants(lat, lng);
+
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL REFERENCES restaurants(id) ON DELETE CASCADE,
+          snapshot_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL,
+          native_name TEXT,
+          category TEXT,
+          description TEXT,
+          price_raw TEXT,
+          price_min_cents INTEGER,
+          price_max_cents INTEGER,
+          variants_json TEXT NOT NULL DEFAULT '[]',
+          is_addon INTEGER NOT NULL DEFAULT 0,
+          flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]',
+          source_url TEXT NOT NULL,
+          source_urls_json TEXT NOT NULL DEFAULT '[]',
+          extracted_at TEXT NOT NULL DEFAULT (datetime('now')),
+          canonical_concept TEXT,
+          aliases_json TEXT NOT NULL DEFAULT '[]',
+          dish_format TEXT,
+          vibe_cues TEXT,
+          enriched_at TEXT
+        );
+
+        CREATE INDEX idx_dishes_restaurant ON dishes(restaurant_id);
+        CREATE INDEX idx_dishes_addon ON dishes(is_addon);
+        CREATE INDEX idx_dishes_enriched ON dishes(enriched_at);
+        CREATE INDEX idx_dishes_format ON dishes(dish_format);
+
+        ${DISHES_FTS_CREATE_SQL}
+        ${DISHES_FTS_CJK_CREATE_SQL}
+
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY REFERENCES dishes(id) ON DELETE CASCADE,
+          model_id TEXT NOT NULL,
+          dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL,
+          vector_i8 BLOB NOT NULL,
+          l2_norm REAL NOT NULL,
+          vibe_cues TEXT,
+          embedded_at TEXT NOT NULL DEFAULT (datetime('now'))
+        );
+
+        CREATE INDEX idx_dish_embeddings_model ON dish_embeddings(model_id);
+      `);
+
+      targetDb.exec('BEGIN');
+      try {
+        const insertRest = targetDb.prepare(`
+          INSERT INTO restaurants (
+            id, external_id, overture_id, source, name, normalized_name,
+            address, city, postal_code, lat, lng, phone,
+            website_url, website_source, source_type, fallback_url,
+            is_golden, golden_note, crawl_status, last_crawled_at,
+            error_reason, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const r of this.db
+          .prepare(`SELECT * FROM restaurants ORDER BY id ASC`)
+          .iterate() as IterableIterator<Record<string, unknown>>) {
+          insertRest.run(
+            r.id as number,
+            r.external_id as string,
+            (r.overture_id as string | null) ?? null,
+            r.source as string,
+            r.name as string,
+            r.normalized_name as string,
+            r.address as string,
+            r.city as string,
+            r.postal_code as string,
+            (r.lat as number | null) ?? null,
+            (r.lng as number | null) ?? null,
+            (r.phone as string | null) ?? null,
+            (r.website_url as string | null) ?? null,
+            (r.website_source as string | null) ?? null,
+            (r.source_type as string | null) ?? null,
+            (r.fallback_url as string | null) ?? null,
+            r.is_golden as number,
+            (r.golden_note as string | null) ?? null,
+            r.crawl_status as string,
+            (r.last_crawled_at as string | null) ?? null,
+            (r.error_reason as string | null) ?? null,
+            r.created_at as string,
+            r.updated_at as string,
+          );
+          restaurantsCopied++;
+        }
+
+        const insertDish = targetDb.prepare(`
+          INSERT INTO dishes (
+            id, restaurant_id, snapshot_id, raw_name, canonical_name, native_name,
+            category, description, price_raw, price_min_cents, price_max_cents,
+            variants_json, is_addon, flavor_tags, dietary_tags,
+            source_url, source_urls_json, extracted_at,
+            canonical_concept, aliases_json, dish_format, vibe_cues, enriched_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const d of this.db
+          .prepare(`SELECT * FROM dishes ORDER BY id ASC`)
+          .iterate() as IterableIterator<Record<string, unknown>>) {
+          const isAddon = Number(d.is_addon ?? 0);
+          insertDish.run(
+            d.id as number,
+            d.restaurant_id as number,
+            d.snapshot_id as number,
+            d.raw_name as string,
+            d.canonical_name as string,
+            (d.native_name as string | null) ?? null,
+            (d.category as string | null) ?? null,
+            (d.description as string | null) ?? null,
+            (d.price_raw as string | null) ?? null,
+            (d.price_min_cents as number | null) ?? null,
+            (d.price_max_cents as number | null) ?? null,
+            (d.variants_json as string) ?? '[]',
+            isAddon,
+            (d.flavor_tags as string) ?? '[]',
+            (d.dietary_tags as string) ?? '[]',
+            d.source_url as string,
+            (d.source_urls_json as string) ?? '[]',
+            d.extracted_at as string,
+            (d.canonical_concept as string | null) ?? null,
+            (d.aliases_json as string) ?? '[]',
+            (d.dish_format as string | null) ?? null,
+            (d.vibe_cues as string | null) ?? null,
+            (d.enriched_at as string | null) ?? null,
+          );
+          dishesCopied++;
+          if (isAddon === 0) mainDishesCopied++;
+        }
+
+        const insertEmb = targetDb.prepare(`
+          INSERT INTO dish_embeddings (
+            dish_id, model_id, dims, text_hash, vector_i8, l2_norm, vibe_cues, embedded_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        `);
+
+        for (const e of this.db
+          .prepare(`SELECT * FROM dish_embeddings ORDER BY dish_id ASC`)
+          .iterate() as IterableIterator<Record<string, unknown>>) {
+          insertEmb.run(
+            e.dish_id as number,
+            e.model_id as string,
+            e.dims as number,
+            e.text_hash as string,
+            e.vector_i8 as Uint8Array,
+            e.l2_norm as number,
+            (e.vibe_cues as string | null) ?? null,
+            e.embedded_at as string,
+          );
+          embeddingsCopied++;
+        }
+
+        ftsRows = rebuildDishFtsIndexes(targetDb, { inTransaction: true });
+        targetDb.exec('COMMIT');
+      } catch (err) {
+        targetDb.exec('ROLLBACK');
+        throw err;
+      }
+
+      ftsCjkRows = Number(
+        (
+          targetDb
+            .prepare(`SELECT COUNT(*) AS cnt FROM dishes_fts_cjk`)
+            .get() as { cnt: number }
+        )?.cnt ?? 0,
+      );
+
+      targetDb.exec(`
+        PRAGMA foreign_keys = ON;
+        PRAGMA synchronous = FULL;
+        ANALYZE;
+        VACUUM;
+      `);
+      targetDb.close();
+
+      // Remove any stale WAL/SHM sidecars next to the target file before rename
+      for (const suffix of ['-wal', '-shm']) {
+        try {
+          fs.unlinkSync(`${resolvedOut}${suffix}`);
+        } catch {
+          // ignore if absent
+        }
+      }
+      fs.renameSync(tmpPath, resolvedOut);
+    } catch (err) {
+      try {
+        targetDb.close();
+      } catch {
+        // ignore close failure
+      }
+      try {
+        fs.unlinkSync(tmpPath);
+      } catch {
+        // ignore cleanup failure
+      }
+      throw err;
+    }
+
+    const outputBytes = fs.existsSync(resolvedOut)
+      ? fs.statSync(resolvedOut).size
+      : 0;
+    const savedBytes = Math.max(0, sourceBytes - outputBytes);
+    const savedPercent =
+      sourceBytes > 0
+        ? Math.round((savedBytes / sourceBytes) * 1000) / 10
+        : 0;
+
+    return {
+      sourcePath: this.dbPath,
+      outputPath: resolvedOut,
+      sourceBytes,
+      outputBytes,
+      savedBytes,
+      savedPercent,
+      counts: {
+        restaurants: restaurantsCopied,
+        dishes: dishesCopied,
+        mainDishes: mainDishesCopied,
+        dishEmbeddings: embeddingsCopied,
+        dishesFts: ftsRows,
+        dishesFtsCjk: ftsCjkRows,
+      },
+      omittedTables: [
+        'menu_snapshots',
+        'crawl_jobs',
+        'extraction_state',
+        'run_metrics',
+      ],
+      durationMs: Date.now() - start,
+    };
   }
 
   public getDishesForRestaurant(restaurantId: number): DishRecord[] {
@@ -762,6 +1365,7 @@ export class MenuStore {
                d.native_name, d.category, d.description, d.price_raw,
                d.price_min_cents, d.price_max_cents, d.variants_json,
                d.flavor_tags, d.dietary_tags, d.source_url, r.source_type,
+               d.canonical_concept, d.dish_format, d.vibe_cues,
                bm25(dishes_fts_cjk) AS rank
              FROM dishes_fts_cjk
              JOIN dishes d ON d.id = dishes_fts_cjk.rowid
@@ -796,8 +1400,7 @@ export class MenuStore {
     );
     if (latinPart.length > 0) {
       const terms = latinPart
-        .split(/\s+/)
-        .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
+        .split(/[^\p{L}\p{N}]+/u)
         .filter((t) => t.length > 0);
       if (terms.length > 0) {
         const ftsMatch = terms.map((t) => `"${t}"*`).join(' AND ');
@@ -809,7 +1412,8 @@ export class MenuStore {
                d.native_name, d.category, d.description, d.price_raw,
                d.price_min_cents, d.price_max_cents, d.variants_json,
                d.flavor_tags, d.dietary_tags, d.source_url, r.source_type,
-               bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
+               d.canonical_concept, d.dish_format, d.vibe_cues,
+               bm25(dishes_fts, ${DISHES_FTS_BM25_WEIGHTS}) AS rank
              FROM dishes_fts
              JOIN dishes d ON d.id = dishes_fts.rowid
              JOIN restaurants r ON r.id = d.restaurant_id
@@ -878,6 +1482,9 @@ export class MenuStore {
         d.description,
         d.flavor_tags,
         d.dietary_tags,
+        d.canonical_concept,
+        d.dish_format,
+        d.vibe_cues,
         de.model_id AS existing_model_id,
         de.text_hash AS existing_text_hash,
         de.vibe_cues AS existing_vibe_cues
@@ -1071,6 +1678,9 @@ export class MenuStore {
         dietary_tags: safeParseStringArray(row.dietary_tags),
         source_url: row.source_url,
         source_type: row.source_type,
+        canonical_concept: row.canonical_concept ?? null,
+        dish_format: row.dish_format ?? null,
+        vibe_cues: row.vibe_cues ?? null,
         rank: row.rank,
       };
       hydratedById.set(row.dish_id, { row: hydrated });
@@ -1111,7 +1721,8 @@ export class MenuStore {
                    d.raw_name, d.canonical_name, d.native_name, d.category,
                    d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
                    d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
-                   r.source_type, bm25(dishes_fts_cjk) AS rank
+                   r.source_type, d.canonical_concept, d.dish_format, d.vibe_cues,
+                   bm25(dishes_fts_cjk) AS rank
                  FROM dishes_fts_cjk
                  JOIN dishes d ON d.id = dishes_fts_cjk.rowid
                  JOIN restaurants r ON r.id = d.restaurant_id
@@ -1138,8 +1749,7 @@ export class MenuStore {
       );
       if (latinPart.length > 0) {
         const terms = latinPart
-          .split(/\s+/)
-          .map((t) => t.replace(/[^\p{L}\p{N}]+/gu, ''))
+          .split(/[^\p{L}\p{N}]+/u)
           .filter((t) => t.length > 0);
         if (terms.length > 0) {
           const runLatin = (matchExpr: string) =>
@@ -1151,7 +1761,8 @@ export class MenuStore {
                    d.raw_name, d.canonical_name, d.native_name, d.category,
                    d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
                    d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
-                   r.source_type, bm25(dishes_fts, 3.0, 4.0, 3.0, 1.5, 2.0, 1.0) AS rank
+                   r.source_type, d.canonical_concept, d.dish_format, d.vibe_cues,
+                   bm25(dishes_fts, ${DISHES_FTS_BM25_WEIGHTS}) AS rank
                  FROM dishes_fts
                  JOIN dishes d ON d.id = dishes_fts.rowid
                  JOIN restaurants r ON r.id = d.restaurant_id
@@ -1242,7 +1853,8 @@ export class MenuStore {
                  d.raw_name, d.canonical_name, d.native_name, d.category,
                  d.description, d.price_raw, d.price_min_cents, d.price_max_cents,
                  d.variants_json, d.flavor_tags, d.dietary_tags, d.source_url,
-                 r.source_type, 0 AS rank
+                 r.source_type, d.canonical_concept, d.dish_format, d.vibe_cues,
+                 0 AS rank
                FROM dishes d
                JOIN restaurants r ON r.id = d.restaurant_id
                WHERE d.id IN (${missingIds.map(() => '?').join(',')})`,
@@ -1741,6 +2353,11 @@ export class MenuStore {
       dietary_tags: safeParseStringArray(d.dietary_tags),
       source_url: d.source_url,
       source_urls: safeParseStringArray(d.source_urls_json),
+      canonical_concept: d.canonical_concept ?? null,
+      aliases: safeParseStringArray(d.aliases_json),
+      dish_format: d.dish_format ?? null,
+      vibe_cues: d.vibe_cues ?? null,
+      enriched_at: d.enriched_at ?? null,
     }));
 
     return this.replaceDishesForRestaurant(
@@ -1750,6 +2367,50 @@ export class MenuStore {
       extracted,
     );
   }
+}
+
+function scoreDishRecordRichness(row: DishRecord): number {
+  let score = 0;
+  const desc = row.description?.trim() ?? '';
+  if (desc.length > 0) {
+    score += 20 + Math.min(200, desc.length) * 0.1;
+  }
+  if (row.price_min_cents !== null) {
+    score += 35;
+  } else if (row.price_raw && row.price_raw.trim().length > 0) {
+    score += 25;
+  }
+  const variants = safeParseVariants(row.variants_json);
+  score += Math.min(20, variants.length * 3);
+
+  const flavorTags = safeParseStringArray(row.flavor_tags);
+  score += Math.min(50, flavorTags.length * 5);
+
+  const dietaryTags = safeParseStringArray(row.dietary_tags);
+  score += Math.min(20, dietaryTags.length * 2);
+
+  if (row.native_name && row.native_name.trim().length > 0) {
+    score += 15;
+  }
+  if (row.category && row.category.trim().length > 0) {
+    score += 5;
+  }
+  if (row.is_addon === 0) {
+    score += 10;
+  }
+  if (row.enriched_at) {
+    score += 25;
+  }
+  if (row.canonical_concept && row.canonical_concept.trim().length > 0) {
+    score += 10;
+  }
+  if (row.dish_format) {
+    score += 5;
+  }
+  if (row.vibe_cues && row.vibe_cues.trim().length > 0) {
+    score += 5;
+  }
+  return score;
 }
 
 function safeParseVariants(raw: string): ExtractedDish['variants'] {
