@@ -426,7 +426,7 @@ export async function lookupWebsiteWithNovaGrounding(
     });
 
   let response;
-  const maxRetries = 4;
+  const maxRetries = config.groundingMaxRetries;
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
       response = await execute();
@@ -434,7 +434,8 @@ export async function lookupWebsiteWithNovaGrounding(
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (/throttl|too many requests|429/i.test(msg) && attempt < maxRetries) {
-        const delayMs = 2_500 * 2 ** attempt + Math.random() * 1_000;
+        const delayMs =
+          Math.min(60_000, 2_500 * 2 ** attempt) + Math.random() * 1_500;
         await new Promise((r) => setTimeout(r, delayMs));
         continue;
       }
@@ -573,6 +574,7 @@ export async function runResolveStage(
       : createBedrockClient();
   const hasGrounding = Boolean(options.lookupGroundingFn || bedrockClient);
   const groundingSemaphore = new AsyncSemaphore(config.groundingConcurrency);
+  let lastGroundingStartMs = 0;
 
   const recordType = (t: HostSourceType | null) => {
     const key = t ?? 'none';
@@ -664,11 +666,19 @@ export async function runResolveStage(
       // 2. Fallback to Bedrock nova_grounding when Overture missed, was dead, geo-rejected, or only had marketplace
       if (hasGrounding) {
         try {
-          const grounded = await groundingSemaphore.use(() =>
-            options.lookupGroundingFn
+          const grounded = await groundingSemaphore.use(async () => {
+            if (!options.lookupGroundingFn && config.groundingMinDelayMs > 0) {
+              const waitMs =
+                lastGroundingStartMs + config.groundingMinDelayMs - Date.now();
+              if (waitMs > 0) {
+                await new Promise((resolve) => setTimeout(resolve, waitMs));
+              }
+              lastGroundingStartMs = Date.now();
+            }
+            return options.lookupGroundingFn
               ? options.lookupGroundingFn(r, budget)
-              : lookupWebsiteWithNovaGrounding(bedrockClient!, r, budget),
-          );
+              : lookupWebsiteWithNovaGrounding(bedrockClient!, r, budget);
+          });
 
           const picked = await pickBestLiveCandidate(
             [

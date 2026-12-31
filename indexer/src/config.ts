@@ -868,6 +868,8 @@ export const config = {
   crawlRestaurantDeadlineMs: envNumber('CRAWL_RESTAURANT_DEADLINE_MS', 90_000, 15_000),
   resolveConcurrency: envNumber('RESOLVE_CONCURRENCY', 6, 1),
   groundingConcurrency: envNumber('GROUNDING_CONCURRENCY', 3, 1),
+  groundingMinDelayMs: envNumber('GROUNDING_MIN_DELAY_MS', 0, 0),
+  groundingMaxRetries: envNumber('GROUNDING_MAX_RETRIES', 6, 0),
   crawlConcurrency: envNumber('CRAWL_CONCURRENCY', 8, 1),
   playwrightConcurrency: envNumber('PLAYWRIGHT_CONCURRENCY', 3, 1),
   playwrightRecycleEveryPages: envNumber('PLAYWRIGHT_RECYCLE_EVERY', 100, 10),
