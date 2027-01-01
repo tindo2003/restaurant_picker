@@ -39,6 +39,7 @@ import {
 import {
   extractModifiersFromQuery,
   getCuratedDishVariants,
+  isDeterministicNonFoodQuery,
   stripHoursModifiers,
 } from './dishExpander.js';
 import {
@@ -294,6 +295,7 @@ export interface LocalSearchResult {
   canonicalTitle: string | null;
   indexLabel?: string;
   isVibeQuery: boolean;
+  isNonFood?: boolean;
   hydeText: string | null;
   hydeCacheHit: boolean;
   usedVector: boolean;
@@ -315,7 +317,12 @@ export type QueryEmbedFn = (
 export type HydeExpandFn = (
   rawQuery: string,
   signal?: AbortSignal,
-) => Promise<{ hydeText: string; canonicalTitle: string | null; modelId: string } | null>;
+) => Promise<{
+  hydeText: string;
+  canonicalTitle: string | null;
+  modelId: string;
+  isNonFood?: boolean;
+} | null>;
 
 export type StageBClassifyFn = (
   params: StageBClassifyParams,
@@ -339,6 +346,7 @@ interface LruHydeEntry {
   canonicalTitle: string | null;
   modelId: string;
   queryVector: Int8Array | null;
+  isNonFood?: boolean;
   createdAt: number;
 }
 
@@ -351,6 +359,7 @@ const MAX_LRU_ENTRIES = 256;
 const MAX_STAGE_B_LRU_ENTRIES = 2048;
 const STAGE_B_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STAGE_B_MAX_SIGNATURES = 40;
+const NON_FOOD_HYDE_SENTINEL = '__NON_FOOD__';
 
 interface RawJoinedDishRow {
   dish_id: number;
@@ -1269,6 +1278,7 @@ export class LocalMenuIndex {
   public async searchLocalIndex(params: {
     query: string;
     dishes?: string[];
+    literal?: boolean;
     lat: number;
     lng: number;
     radiusMiles: number;
@@ -1322,6 +1332,13 @@ export class LocalMenuIndex {
 
     const cleanedQuery = params.query.trim();
     const hasSelectedDishes = Boolean(params.dishes && params.dishes.length > 0);
+    if (
+      !params.literal &&
+      !hasSelectedDishes &&
+      isDeterministicNonFoodQuery(cleanedQuery)
+    ) {
+      return { ...emptyResult(), isNonFood: true };
+    }
     const extracted = extractModifiersFromQuery(cleanedQuery);
     const { strippedQuery: hoursStrippedQuery } = stripHoursModifiers(cleanedQuery);
     const hasCuratedDish =
@@ -1429,26 +1446,58 @@ export class LocalMenuIndex {
           handle.hasEmbeddingsTable && handle.status.embeddedDishCount > 0,
       );
       needsHyde = isVibe || totalFtsCount < 5;
-      const cacheKey = `${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
+      const literalPrefix = params.literal ? 'literal::' : '';
+      const cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
 
       if (canUseVectors && embedQueryText && !params.signal?.aborted) {
         if (!params.refresh) {
           const lruHit = this.getFromLru(cacheKey);
           if (lruHit) {
-            hydeText = needsHyde ? (lruHit.hydeText.trim() || null) : null;
-            canonicalTitle = lruHit.canonicalTitle;
-            queryVector = lruHit.queryVector;
-            hydeCacheHit = true;
-            recordCacheLookup('hyde_cache', true);
-            recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
-              layer: 'lru',
-              needsHyde,
-            });
+            if (lruHit.isNonFood || lruHit.hydeText === NON_FOOD_HYDE_SENTINEL) {
+              if (!params.literal && !hasSelectedDishes) {
+                recordCacheLookup('hyde_cache', true);
+                recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                  layer: 'lru',
+                  needsHyde,
+                });
+                return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
+              }
+            } else {
+              hydeText = needsHyde ? (lruHit.hydeText.trim() || null) : null;
+              canonicalTitle = lruHit.canonicalTitle;
+              queryVector = lruHit.queryVector;
+              hydeCacheHit = true;
+              recordCacheLookup('hyde_cache', true);
+              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                layer: 'lru',
+                needsHyde,
+              });
+            }
           } else {
             const dbHit = await params.cache.getHydeEntry(
               cacheKey,
               config.hydeCacheTtlMs,
             );
+            if (
+              dbHit &&
+              dbHit.hydeText === NON_FOOD_HYDE_SENTINEL &&
+              !params.literal &&
+              !hasSelectedDishes
+            ) {
+              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                layer: 'sqlite',
+                needsHyde,
+              });
+              this.setInLru(cacheKey, {
+                hydeText: NON_FOOD_HYDE_SENTINEL,
+                canonicalTitle: null,
+                modelId: dbHit.modelId,
+                queryVector: null,
+                isNonFood: true,
+                createdAt: dbHit.createdAt,
+              });
+              return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
+            }
             if (dbHit && dbHit.queryVector) {
               hydeText = needsHyde ? (dbHit.hydeText.trim() || null) : null;
               canonicalTitle = dbHit.canonicalTitle;
@@ -1471,6 +1520,7 @@ export class LocalMenuIndex {
 
         if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
           let textToEmbed = embedQueryText;
+          let hydeFlaggedNonFood = false;
           if (needsHyde) {
             const hydeStart = performance.now();
             const hydeWallStart = Date.now();
@@ -1481,12 +1531,32 @@ export class LocalMenuIndex {
               performance.now() - hydeStart,
               params.signal?.aborted
                 ? 'aborted'
-                : generatedHydeText
+                : hydeRes?.isNonFood || generatedHydeText
                   ? 'ok'
                   : 'error',
               { layer: 'bedrock', isVibe },
               hydeWallStart,
             );
+            if (hydeRes?.isNonFood) {
+              if (!params.literal && !hasSelectedDishes) {
+                this.setInLru(cacheKey, {
+                  hydeText: NON_FOOD_HYDE_SENTINEL,
+                  canonicalTitle: null,
+                  modelId: hydeRes.modelId,
+                  queryVector: null,
+                  isNonFood: true,
+                  createdAt: Date.now(),
+                });
+                await params.cache.setHydeEntry(cacheKey, {
+                  hydeText: NON_FOOD_HYDE_SENTINEL,
+                  canonicalTitle: null,
+                  modelId: hydeRes.modelId,
+                  queryVector: null,
+                });
+                return { ...emptyResult(), isNonFood: true, usedBedrock: true };
+              }
+              hydeFlaggedNonFood = true;
+            }
             if (generatedHydeText) {
               hydeText = generatedHydeText;
               canonicalTitle = hydeRes?.canonicalTitle ?? null;
@@ -1513,20 +1583,22 @@ export class LocalMenuIndex {
             if (emb && emb.vector.length > 0) {
               queryVector = emb.vector;
               usedBedrock = true;
-              const storedText = needsHyde && hydeText ? hydeText : '';
-              this.setInLru(cacheKey, {
-                hydeText: storedText,
-                canonicalTitle,
-                modelId: this.cohereModelId,
-                queryVector,
-                createdAt: Date.now(),
-              });
-              await params.cache.setHydeEntry(cacheKey, {
-                hydeText: storedText,
-                canonicalTitle,
-                modelId: this.cohereModelId,
-                queryVector,
-              });
+              if (!hydeFlaggedNonFood) {
+                const storedText = needsHyde && hydeText ? hydeText : '';
+                this.setInLru(cacheKey, {
+                  hydeText: storedText,
+                  canonicalTitle,
+                  modelId: this.cohereModelId,
+                  queryVector,
+                  createdAt: Date.now(),
+                });
+                await params.cache.setHydeEntry(cacheKey, {
+                  hydeText: storedText,
+                  canonicalTitle,
+                  modelId: this.cohereModelId,
+                  queryVector,
+                });
+              }
             }
           }
         }

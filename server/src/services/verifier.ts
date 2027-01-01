@@ -159,6 +159,7 @@ export async function verifyCandidateWave(params: {
   signal?: AbortSignal;
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
+  verifyGroundingBatchFn?: typeof verifyBatchWithBedrockGrounding;
 }): Promise<VerifiedRestaurant[]> {
   const {
     candidates,
@@ -169,7 +170,12 @@ export async function verifyCandidateWave(params: {
     signal,
     onResult,
     onProgress,
+    verifyGroundingBatchFn,
   } = params;
+
+  if (expansion.queryType === 'non_food') {
+    return [];
+  }
 
   // Broad cuisine search skips dish-level verification completely
   if (expansion.queryType === 'cuisine') {
@@ -196,7 +202,10 @@ export async function verifyCandidateWave(params: {
   }
 
   const emitted: VerifiedRestaurant[] = [];
-  const hasGroundingProvider = isBedrockConfigured() || isGeminiConfigured();
+  const hasGroundingProvider =
+    Boolean(verifyGroundingBatchFn) ||
+    isBedrockConfigured() ||
+    isGeminiConfigured();
 
   // Streaming Stage 4 grounding queue (dispatches immediately without waiting for slow websites)
   const BATCH_SIZE = config.groundingBatchSize;
@@ -247,20 +256,25 @@ export async function verifyCandidateWave(params: {
       succeeded: false,
     };
 
-    if (bedrockGroundingHealthy && !signal?.aborted) {
+    if (verifyGroundingBatchFn && !signal?.aborted) {
       counters.bedrockCalls += 1;
-      const bedrockRes = await verifyBatchWithBedrockGrounding(batchInput);
-      if (bedrockRes.succeeded) {
-        batchResult = bedrockRes;
-      } else if (!signal?.aborted && isGeminiConfigured()) {
-        // Fall back to Gemini for this batch; keep Bedrock enabled for transient timeouts unless Gemini is configured
-        bedrockGroundingHealthy = false;
+      batchResult = await verifyGroundingBatchFn(batchInput);
+    } else {
+      if (bedrockGroundingHealthy && !signal?.aborted) {
+        counters.bedrockCalls += 1;
+        const bedrockRes = await verifyBatchWithBedrockGrounding(batchInput);
+        if (bedrockRes.succeeded) {
+          batchResult = bedrockRes;
+        } else if (!signal?.aborted && isGeminiConfigured()) {
+          // Fall back to Gemini for this batch; keep Bedrock enabled for transient timeouts unless Gemini is configured
+          bedrockGroundingHealthy = false;
+        }
       }
-    }
 
-    if (!batchResult.succeeded && !signal?.aborted && isGeminiConfigured()) {
-      counters.geminiGroundingCalls += 1;
-      batchResult = await verifyBatchWithGeminiGrounding(batchInput);
+      if (!batchResult.succeeded && !signal?.aborted && isGeminiConfigured()) {
+        counters.geminiGroundingCalls += 1;
+        batchResult = await verifyBatchWithGeminiGrounding(batchInput);
+      }
     }
 
     recordSpan(
@@ -287,7 +301,11 @@ export async function verifyCandidateWave(params: {
       let finalEvidence: DishEvidence;
       let shouldCache = true;
 
-      if (hit && hit.tier !== 'cuisine_only') {
+      // Defense-in-depth: never emit an uncited live web-grounding claim as confirmed_menu
+      const isUncitedConfirmed =
+        hit?.tier === 'confirmed_menu' && !hit.sourceUrl?.trim();
+
+      if (hit && hit.tier !== 'cuisine_only' && !isUncitedConfirmed) {
         finalEvidence = {
           tier: hit.tier,
           matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
@@ -422,7 +440,12 @@ export async function verifyCandidateWave(params: {
                 matchedItemName =
                   refined.result.matchedItemName || matchedItemName;
                 price = refined.result.price || price;
-                snippet = refined.result.snippet || snippet;
+                if (
+                  refined.result.snippet &&
+                  findVariantInText(refined.result.snippet, expansion.variants)
+                ) {
+                  snippet = refined.result.snippet;
+                }
                 modifierMatch = modifierMatch || refined.result.modifierMatch;
               }
             }

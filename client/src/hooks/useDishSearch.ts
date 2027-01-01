@@ -433,6 +433,35 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         activeSearchIdRef.current = resolvedSearchId;
         const suggested = data.expansion.suggestedDishes ?? [];
 
+        if (data.expansion.queryType === 'non_food') {
+          setState((prev) => ({
+            ...prev,
+            searchId: resolvedSearchId,
+            hasSearched: true,
+            expanding: false,
+            loading: false,
+            loadingMore: false,
+            expansion: data.expansion,
+            restaurants: [],
+            groundedChips: [],
+            activeDishChipId: null,
+            effectiveRadiusMiles: params.radiusMiles,
+            requestedRadiusMiles: params.radiusMiles,
+            widenNotice: null,
+            vibePicker: null,
+            stats: null,
+            hasMore: false,
+            nextOffset: 0,
+            checked: 0,
+            total: 0,
+            mockMode: data.mockMode,
+            searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            statusMessage: '',
+            error: null,
+          }));
+          return;
+        }
+
         if (
           !data.inIndexedCoverage &&
           data.expansion.queryType === 'vibe' &&

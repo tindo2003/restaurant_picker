@@ -1,4 +1,7 @@
-import type { EvidenceTier } from '../../../shared/types.js';
+import type {
+  EvidenceTier,
+  VerificationSourceType,
+} from '../../../shared/types.js';
 import { normalizeText } from '../utils/text.js';
 
 export interface TextVariantMatch {
@@ -144,8 +147,8 @@ export function classifyGroundedDishMatch(params: {
   if (proposedTier === 'cuisine_only') return 'cuisine_only';
 
   const normItem = normalizeText(matchedItemName ?? '');
-  const combinedText = `${matchedItemName ?? ''} ${snippet ?? ''}`.trim();
-  if (!combinedText) return 'cuisine_only';
+  const trimmedSnippet = (snippet ?? '').trim();
+  if (!trimmedSnippet) return 'cuisine_only';
 
   const targetAllowsNoodles = variants.some((v) =>
     NOODLE_DISH_MARKERS.test(normalizeText(v)),
@@ -153,20 +156,18 @@ export function classifyGroundedDishMatch(params: {
   if (!targetAllowsNoodles && normItem && NOODLE_DISH_MARKERS.test(normItem)) {
     const matchesCousin =
       relatedCousins.length > 0 &&
-      Boolean(findVariantInText(combinedText, relatedCousins));
+      Boolean(findVariantInText(trimmedSnippet, relatedCousins));
     return matchesCousin ? 'similar_dish' : 'cuisine_only';
   }
 
   if (proposedTier === 'confirmed_menu' || proposedTier === 'mentioned') {
-    const matchesExact =
-      (matchedItemName ? findVariantInText(matchedItemName, variants) : null) ??
-      findVariantInText(combinedText, variants);
-    if (matchesExact) {
-      const normSnippet = normalizeText(snippet ?? '');
+    const snippetMatchesExact = findVariantInText(trimmedSnippet, variants);
+    if (snippetMatchesExact) {
+      const normSnippet = normalizeText(trimmedSnippet);
       if (!targetAllowsNoodles && NOODLE_DISH_MARKERS.test(normSnippet)) {
         const primaryVariants = variants.slice(0, 3);
         const hitsPrimary = Boolean(
-          findVariantInText(snippet ?? '', primaryVariants),
+          findVariantInText(trimmedSnippet, primaryVariants),
         );
         if (!hitsPrimary) {
           return 'cuisine_only';
@@ -175,18 +176,22 @@ export function classifyGroundedDishMatch(params: {
       return proposedTier;
     }
 
-    const matchesCousin =
+    const snippetMatchesCousin =
       relatedCousins.length > 0 &&
-      Boolean(findVariantInText(combinedText, relatedCousins));
-    return matchesCousin ? 'similar_dish' : 'cuisine_only';
+      Boolean(findVariantInText(trimmedSnippet, relatedCousins));
+    return snippetMatchesCousin ? 'similar_dish' : 'cuisine_only';
   }
 
   if (proposedTier === 'similar_dish') {
-    const matchesCousin =
+    const snippetMatchesCousin =
       relatedCousins.length > 0 &&
-      Boolean(findVariantInText(combinedText, relatedCousins));
-    const matchesExact = Boolean(findVariantInText(combinedText, variants));
-    return matchesCousin || matchesExact ? 'similar_dish' : 'cuisine_only';
+      Boolean(findVariantInText(trimmedSnippet, relatedCousins));
+    const snippetMatchesExact = Boolean(
+      findVariantInText(trimmedSnippet, variants),
+    );
+    return snippetMatchesCousin || snippetMatchesExact
+      ? 'similar_dish'
+      : 'cuisine_only';
   }
 
   return 'cuisine_only';
@@ -312,4 +317,107 @@ export function findMatchingCitation(
   }
 
   return best;
+}
+
+export interface RawGroundedCandidateItem {
+  placeId: string;
+  tier?: EvidenceTier | null;
+  matchedItemName?: string | null;
+  price?: string | null;
+  snippet?: string | null;
+  sourceUrl?: string | null;
+  sourceLabel?: string | null;
+  sourceType?: VerificationSourceType | null;
+  modifierMatch?: boolean | null;
+}
+
+export interface FinalizedGroundedMatch {
+  placeId: string;
+  tier: EvidenceTier;
+  matchedItemName: string | null;
+  price: string | null;
+  snippet: string | null;
+  sourceUrl: string | null;
+  sourceLabel: string | null;
+  sourceType: VerificationSourceType;
+  modifierMatch: boolean;
+}
+
+/**
+ * Shared deterministic post-processor for Bedrock & Gemini live web grounding.
+ * Verifies snippet-corroborated dish variants, whitelists citations strictly against
+ * grounded provider URLs, and downgrades uncited `confirmed_menu` claims (`sourceUrl === null`)
+ * to `cuisine_only` so unverified model outputs never surface as "Confirmed on menu".
+ */
+export function finalizeGroundedEvidence(params: {
+  item: RawGroundedCandidateItem;
+  candidateName: string;
+  variants: string[];
+  relatedCousins: string[];
+  citations: CitationCandidate[];
+  verifiedUrlSet?: ReadonlySet<string>;
+}): FinalizedGroundedMatch {
+  const { item, candidateName, variants, relatedCousins, citations } = params;
+  const validCitations = citations
+    .map((c) => ({ ...c, url: c.url.trim() }))
+    .filter((c) => c.url.length > 0);
+  const verifiedUrlSet =
+    params.verifiedUrlSet ?? new Set(validCitations.map((c) => c.url));
+
+  const cuisineOnly: FinalizedGroundedMatch = {
+    placeId: item.placeId,
+    tier: 'cuisine_only',
+    matchedItemName: null,
+    price: null,
+    snippet: null,
+    sourceUrl: null,
+    sourceLabel: null,
+    sourceType: 'none',
+    modifierMatch: false,
+  };
+
+  const tier = classifyGroundedDishMatch({
+    proposedTier: item.tier ?? 'cuisine_only',
+    matchedItemName: item.matchedItemName ?? null,
+    snippet: item.snippet ?? null,
+    variants,
+    relatedCousins,
+  });
+
+  if (tier === 'cuisine_only') {
+    return cuisineOnly;
+  }
+
+  const trimmedUrl = item.sourceUrl?.trim() || null;
+  let sourceUrl: string | null =
+    trimmedUrl && verifiedUrlSet.has(trimmedUrl) ? trimmedUrl : null;
+  let sourceLabel: string | null = item.sourceLabel ?? null;
+
+  if (!sourceUrl && validCitations.length > 0) {
+    const matchingCitation = findMatchingCitation(candidateName, validCitations);
+    const matchedUrl = matchingCitation?.url.trim() || null;
+    if (matchedUrl) {
+      sourceUrl = matchedUrl;
+      sourceLabel = sourceLabel ?? matchingCitation?.title ?? 'Web source';
+    }
+  }
+
+  // Never promote an uncited web-grounding claim to confirmed_menu
+  if (tier === 'confirmed_menu' && !sourceUrl) {
+    return cuisineOnly;
+  }
+
+  return {
+    placeId: item.placeId,
+    tier,
+    matchedItemName: item.matchedItemName ?? null,
+    price: item.price ?? null,
+    snippet: item.snippet ?? null,
+    sourceUrl,
+    sourceLabel: sourceUrl
+      ? sourceLabel ?? 'Web Menu / Reviews'
+      : 'Web Verification',
+    sourceType: item.sourceType ?? 'none',
+    modifierMatch: Boolean(item.modifierMatch),
+  };
 }

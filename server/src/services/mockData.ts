@@ -594,6 +594,9 @@ export function getMockRestaurantsForQuery(params: {
   radiusMiles: number;
 }): VerifiedRestaurant[] {
   const { expansion, lat, lng, radiusMiles } = params;
+  if (expansion.queryType === 'non_food') {
+    return [];
+  }
   const dishKey = normalizeText(expansion.canonicalName);
   const inferredCuisine = normalizeText(expansion.inferredCuisine);
 

@@ -7,10 +7,12 @@ import type {
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import {
+  buildNonFoodExpansion,
   expandDishQuery,
   expandMultipleDishes,
   extractModifiersFromQuery,
   isBroadCuisineQuery,
+  isDeterministicNonFoodQuery,
 } from './dishExpander.js';
 import {
   getLocalMenuIndex,
@@ -166,6 +168,37 @@ export async function runDishSearchStream(
     telemetryCtx.inIndexedCoverage = inIndexedCoverage;
   }
 
+  // Pre-flight deterministic non-food / gibberish guard: exits immediately at zero cost
+  // before Tier 0 index scans, HyDE/Cohere calls, radius widening, or live Places/grounding.
+  if (
+    !req.literal &&
+    !hasSelectedDishes &&
+    isDeterministicNonFoodQuery(req.query)
+  ) {
+    const searchSource = mockMode
+      ? 'mock'
+      : inIndexedCoverage
+        ? 'local_index'
+        : 'live_pipeline';
+    stats.searchSource = searchSource;
+    emit({
+      type: 'expansion',
+      expansion: buildNonFoodExpansion(req.query),
+      mockMode,
+      searchSource,
+    });
+    emit({
+      type: 'done',
+      effectiveRadiusMiles: requestedRadius,
+      requestedRadiusMiles: requestedRadius,
+      widened: false,
+      stats,
+      nextOffset: 0,
+      hasMore: false,
+    });
+    return;
+  }
+
   const canUseTier0 =
     !mockMode &&
     !isBroadCuisine &&
@@ -203,6 +236,7 @@ export async function runDishSearchStream(
       const res = await localIndex.searchLocalIndex({
         query: req.query,
         dishes: req.dishes,
+        literal: req.literal,
         lat: req.lat,
         lng: req.lng,
         radiusMiles: stepRadius,
@@ -220,6 +254,30 @@ export async function runDishSearchStream(
       if (res.usedBedrock) stats.bedrockCalls += 1;
       if (res.hydeCacheHit) stats.cacheHits += 1;
       if (res.stageBCacheHits > 0) stats.cacheHits += res.stageBCacheHits;
+
+      if (res.isNonFood) {
+        stats.searchSource = 'local_index';
+        stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
+        stats.hydeCacheHit = anyHydeCacheHit;
+        stats.usedVector = anyUsedVector;
+        stats.stageBUsed = false;
+        emit({
+          type: 'expansion',
+          expansion: buildNonFoodExpansion(req.query),
+          mockMode: false,
+          searchSource: 'local_index',
+        });
+        emit({
+          type: 'done',
+          effectiveRadiusMiles: requestedRadius,
+          requestedRadiusMiles: requestedRadius,
+          widened: false,
+          stats,
+          nextOffset: 0,
+          hasMore: false,
+        });
+        return;
+      }
 
       // Count ONLY confirmed_menu restaurants toward minMatches for auto-widening
       if (
@@ -460,6 +518,20 @@ export async function runDishSearchStream(
     mockMode,
     searchSource: mockMode ? 'mock' : 'live_pipeline',
   });
+
+  if (expansion.queryType === 'non_food') {
+    stats.searchSource = mockMode ? 'mock' : 'live_pipeline';
+    emit({
+      type: 'done',
+      effectiveRadiusMiles: requestedRadius,
+      requestedRadiusMiles: requestedRadius,
+      widened: false,
+      stats,
+      nextOffset: 0,
+      hasMore: false,
+    });
+    return;
+  }
 
   // Auto-widen only applies on initial search (offset === 0).
   // When Keep-and-Backfill retained Tier 0 hits after widening, start live discovery at
