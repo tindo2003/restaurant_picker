@@ -7,6 +7,7 @@ import {
   getActiveFilterLabels,
   matchesCommonFilters,
   matchesGroundedDishChip,
+  normalizeDishChipId,
   PRICE_TIERS,
   resetNarrowingFilters,
   type FilterState,
@@ -168,37 +169,61 @@ describe('filterResults (Issue 9)', () => {
         activeDishChipId: null,
       });
 
+      // All (totalGroundedCount) must ALWAYS match shownMatchCount when no chip is active
+      expect(base.totalGroundedCount).toBe(base.shownMatchCount);
+
       for (const chip of base.groundedChipsWithCounts) {
         expect(chip.filteredCount).toBeGreaterThanOrEqual(0);
         expect(chip.filteredCount).toBeLessThanOrEqual(base.totalGroundedCount);
 
-        // Selecting any chip must produce the EXACT count advertised by chip.filteredCount
+        // Selecting any chip must produce the EXACT displayed count advertised by chip.filteredCount
         const selected = filterRestaurantResults({
           restaurants,
           filters,
           groundedChips,
           activeDishChipId: chip.id,
         });
-        const displayedPool =
-          base.verifiedBeforeChip.length > 0
-            ? selected.verified
-            : selected.similar;
-        expect(displayedPool).toHaveLength(chip.filteredCount);
+        expect(selected.shownMatchCount).toBe(chip.filteredCount);
       }
     }
 
-    // Specific spot-check: Open now + confirmedOnly -> only p1 and p4 remain in verifiedBeforeChip
+    // Specific spot-check: DEFAULT_FILTERS includes BOTH verified (p1..p4) and similar (p5)
+    const defaultResult = filterRestaurantResults({
+      restaurants,
+      filters: DEFAULT_FILTERS,
+      groundedChips,
+    });
+    expect(defaultResult.totalGroundedCount).toBe(5);
+    expect(defaultResult.shownMatchCount).toBe(5);
+    expect(
+      defaultResult.groundedChipsWithCounts.map((c) => [c.id, c.filteredCount]),
+    ).toEqual([
+      ['bun-bo-hue', 3],
+      ['pho-ga', 2],
+      ['crab-noodle', 1],
+    ]);
+    const phoGaSelected = filterRestaurantResults({
+      restaurants,
+      filters: DEFAULT_FILTERS,
+      groundedChips,
+      activeDishChipId: 'pho-ga',
+    });
+    expect(phoGaSelected.verified.map((r) => r.placeId)).toEqual(['p1']);
+    expect(phoGaSelected.similar.map((r) => r.placeId)).toEqual(['p5']);
+    expect(phoGaSelected.shownMatchCount).toBe(2);
+
+    // Specific spot-check: Open now + confirmedOnly -> p1, p4 (verified) + p5 (similar_dish)
     const openConfirmed = filterRestaurantResults({
       restaurants,
       filters: { ...DEFAULT_FILTERS, openNow: true, confirmedOnly: true },
       groundedChips,
     });
-    expect(openConfirmed.totalGroundedCount).toBe(2);
+    expect(openConfirmed.totalGroundedCount).toBe(3);
     expect(
       openConfirmed.groundedChipsWithCounts.map((c) => [c.id, c.filteredCount]),
     ).toEqual([
       ['bun-bo-hue', 1],
-      ['pho-ga', 1],
+      ['pho-ga', 2],
       ['crab-noodle', 1],
     ]);
 
@@ -215,6 +240,70 @@ describe('filterResults (Issue 9)', () => {
       ['bun-bo-hue', 0],
       ['pho-ga', 0],
       ['crab-noodle', 1],
+    ]);
+  });
+
+  it('keeps chip counts in sync with similar_dish matches across confirmedOnly toggle transitions', () => {
+    const restaurants: VerifiedRestaurant[] = [
+      makeRestaurant({
+        placeId: 'v1',
+        tier: 'mentioned',
+        matchedDishes: [makeDish('chip-a', 'Bún Riêu', 20)],
+      }),
+      makeRestaurant({
+        placeId: 's1',
+        tier: 'similar_dish',
+        matchedDishes: [makeDish('chip-b', 'Canh Chua', 21)],
+      }),
+    ];
+
+    const chips: GroundedDishChip[] = [
+      {
+        id: 'chip-a',
+        label: 'Bún Riêu',
+        restaurantCount: 1,
+        dishIds: [20],
+        placeIds: ['v1'],
+      },
+      {
+        id: 'chip-b',
+        label: 'Canh Chua',
+        restaurantCount: 1,
+        dishIds: [21],
+        placeIds: ['s1'],
+      },
+    ];
+
+    // Step 1: confirmedOnly=true hides v1 (mentioned), leaving only s1 (similar_dish); select chip-b
+    const step1 = filterRestaurantResults({
+      restaurants,
+      filters: { ...DEFAULT_FILTERS, confirmedOnly: true },
+      groundedChips: chips,
+      activeDishChipId: 'chip-b',
+    });
+    expect(step1.totalGroundedCount).toBe(1);
+    expect(step1.shownMatchCount).toBe(1);
+    expect(step1.similar.map((r) => r.placeId)).toEqual(['s1']);
+    expect(
+      step1.groundedChipsWithCounts.find((c) => c.id === 'chip-b')?.filteredCount,
+    ).toBe(1);
+
+    // Step 2: Uncheck confirmedOnly while chip-b stays active — chip-b must NOT flip to 0 while rendering s1
+    const step2 = filterRestaurantResults({
+      restaurants,
+      filters: { ...DEFAULT_FILTERS, confirmedOnly: false },
+      groundedChips: chips,
+      activeDishChipId: 'chip-b',
+    });
+    expect(step2.totalGroundedCount).toBe(2);
+    expect(step2.shownMatchCount).toBe(1);
+    expect(step2.isFilterEmpty).toBe(false);
+    expect(step2.similar.map((r) => r.placeId)).toEqual(['s1']);
+    expect(
+      step2.groundedChipsWithCounts.map((c) => [c.id, c.filteredCount]),
+    ).toEqual([
+      ['chip-a', 1],
+      ['chip-b', 1],
     ]);
   });
 
@@ -418,6 +507,53 @@ describe('filterResults (Issue 9)', () => {
     expect(fallbackLabelResult.activeFilterLabels).toEqual(['Dish: custom-chip']);
   });
 
+  it('normalizes empty/whitespace activeDishChipId and blank chip.label so activeFilterCount always equals activeFilterLabels.length', () => {
+    expect(normalizeDishChipId(null)).toBeNull();
+    expect(normalizeDishChipId(undefined)).toBeNull();
+    expect(normalizeDishChipId('')).toBeNull();
+    expect(normalizeDishChipId('   ')).toBeNull();
+    expect(normalizeDishChipId('pho-ga')).toBe('pho-ga');
+
+    const restaurants = [makeRestaurant({ placeId: 'p1' })];
+
+    // Empty and whitespace-only chip IDs must be treated as inactive (not filtering and not counted)
+    for (const blankId of ['', '   ', '\t\n']) {
+      expect(countActiveFilters(DEFAULT_FILTERS, blankId)).toBe(0);
+      const res = filterRestaurantResults({
+        restaurants,
+        filters: DEFAULT_FILTERS,
+        activeDishChipId: blankId,
+      });
+      expect(res.activeFilterCount).toBe(0);
+      expect(res.hasActiveFilters).toBe(false);
+      expect(res.activeFilterLabels).toEqual([]);
+      expect(res.activeFilterCount).toBe(res.activeFilterLabels.length);
+      expect(res.shownMatchCount).toBe(1);
+      expect(res.isFilterEmpty).toBe(false);
+    }
+
+    // Blank/whitespace chip.label must fall back to trimmed chip.id so activeFilterLabels is never empty
+    const blankLabelChip: GroundedDishChip = {
+      id: 'chip-blank',
+      label: '   ',
+      restaurantCount: 1,
+      dishIds: [1],
+      placeIds: [],
+    };
+    const blankLabelRes = filterRestaurantResults({
+      restaurants,
+      filters: { ...DEFAULT_FILTERS, price: '$$$' },
+      groundedChips: [blankLabelChip],
+      activeDishChipId: 'chip-blank',
+    });
+    expect(blankLabelRes.activeFilterCount).toBe(2);
+    expect(blankLabelRes.activeFilterLabels).toEqual(['Dish: chip-blank', '$$$']);
+    expect(blankLabelRes.activeFilterCount).toBe(
+      blankLabelRes.activeFilterLabels.length,
+    );
+    expect(blankLabelRes.isFilterEmpty).toBe(true);
+  });
+
   it('resets narrowing filters while preserving sortBy and recovers cleanly from filter-empty dead end', () => {
     const narrowed: FilterState = {
       openNow: true,
@@ -615,7 +751,28 @@ describe('filterResults (Issue 9)', () => {
         unfilteredSimilarCount: 3,
         hasActiveFilters: true,
       }),
-    ).toBe('1 of 5 verified spots + 2 similar');
+    ).toBe('1 of 5 verified spots + 2 of 3 similar');
+
+    // Surfaces filtered-out similar spots even when all verified spots pass
+    expect(
+      formatResultSummary({
+        verifiedCount: 2,
+        similarCount: 0,
+        unfilteredVerifiedCount: 2,
+        unfilteredSimilarCount: 3,
+        hasActiveFilters: true,
+      }),
+    ).toBe('2 of 2 verified spots + 0 of 3 similar');
+
+    expect(
+      formatResultSummary({
+        verifiedCount: 2,
+        similarCount: 1,
+        unfilteredVerifiedCount: 2,
+        unfilteredSimilarCount: 3,
+        hasActiveFilters: true,
+      }),
+    ).toBe('2 of 2 verified spots + 1 of 3 similar');
 
     expect(
       formatResultSummary({
@@ -626,6 +783,16 @@ describe('filterResults (Issue 9)', () => {
         hasActiveFilters: true,
       }),
     ).toBe('0 of 5 verified spots + 2 similar');
+
+    expect(
+      formatResultSummary({
+        verifiedCount: 1,
+        similarCount: 1,
+        unfilteredVerifiedCount: 1,
+        unfilteredSimilarCount: 1,
+        hasActiveFilters: true,
+      }),
+    ).toBe('1 of 1 verified spot + 1 similar');
 
     expect(
       formatResultSummary({

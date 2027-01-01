@@ -326,7 +326,7 @@ export function App() {
 
     setFilters(nextFilters);
     if (state.activeDishChipId !== null) {
-      selectDishChip(null);
+      selectDishChip(null, { silent: true });
     }
   }, [
     activeFilterCount,
@@ -339,6 +339,22 @@ export function App() {
     state.searchId,
     state.searchSource,
   ]);
+
+  const handleConfirmVibeSelection = useCallback(() => {
+    if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
+    setSelectedPlaceId(null);
+    setShowUnverified(false);
+    setFilters((prev) => resetNarrowingFilters(prev));
+    confirmVibeSelection(radiusMiles);
+  }, [confirmVibeSelection, radiusMiles, state.vibePicker]);
+
+  const handleSearchVibeAsLiteral = useCallback(() => {
+    if (!state.vibePicker) return;
+    setSelectedPlaceId(null);
+    setShowUnverified(false);
+    setFilters((prev) => resetNarrowingFilters(prev));
+    searchVibeAsLiteral(radiusMiles);
+  }, [radiusMiles, searchVibeAsLiteral, state.vibePicker]);
 
   const effectiveRadius =
     state.hasSearched && !state.vibePicker
@@ -421,12 +437,13 @@ export function App() {
             total={state.total}
             error={geoError || state.error}
             onToggleVibeDish={toggleVibeDish}
-            onConfirmVibeSelection={() => confirmVibeSelection(radiusMiles)}
-            onSearchVibeAsLiteral={() => searchVibeAsLiteral(radiusMiles)}
+            onConfirmVibeSelection={handleConfirmVibeSelection}
+            onSearchVibeAsLiteral={handleSearchVibeAsLiteral}
             onRefreshVibeIdeas={() => refreshVibeIdeas(radiusMiles)}
           />
 
           {state.hasSearched &&
+            !state.expanding &&
             !state.vibePicker &&
             state.expansion?.queryType !== 'non_food' && (
             <FilterBar

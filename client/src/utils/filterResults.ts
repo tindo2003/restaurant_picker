@@ -123,6 +123,16 @@ export function matchesGroundedDishChip(
 }
 
 /**
+ * Normalizes an active dish chip ID so empty or whitespace-only strings are treated as inactive (`null`).
+ */
+export function normalizeDishChipId(
+  activeDishChipId: string | null | undefined,
+): string | null {
+  if (typeof activeDishChipId !== 'string') return null;
+  return activeDishChipId.trim().length > 0 ? activeDishChipId : null;
+}
+
+/**
  * Counts active narrowing filters (excludes `sortBy` since sorting does not hide results).
  */
 export function countActiveFilters(
@@ -134,7 +144,7 @@ export function countActiveFilters(
   if (filters.openNow) count += 1;
   if (filters.price !== 'all' && filters.price !== null) count += 1;
   if (filters.minRating > 0) count += 1;
-  if (activeDishChipId !== null) count += 1;
+  if (normalizeDishChipId(activeDishChipId) !== null) count += 1;
   return count;
 }
 
@@ -210,8 +220,7 @@ export function filterRestaurantResults({
     .filter((r) => r.evidence.tier === 'similar_dish')
     .filter((r) => matchesCommonFilters(r, filters));
 
-  const groundedPool =
-    verifiedBeforeChip.length > 0 ? verifiedBeforeChip : similarBeforeChip;
+  const groundedPool = [...verifiedBeforeChip, ...similarBeforeChip];
   const totalGroundedCount = groundedPool.length;
 
   const groundedChipsWithCounts: GroundedDishChipWithCount[] =
@@ -222,16 +231,17 @@ export function filterRestaurantResults({
       ).length,
     }));
 
-  const activeChip = activeDishChipId
-    ? groundedChips.find((c) => c.id === activeDishChipId) ?? null
+  const normalizedDishChipId = normalizeDishChipId(activeDishChipId);
+  const activeChip = normalizedDishChipId
+    ? groundedChips.find((c) => c.id === normalizedDishChipId) ?? null
     : null;
-  const activeDishChipLabel = activeDishChipId
-    ? activeChip?.label ?? activeDishChipId
+  const activeDishChipLabel = normalizedDishChipId
+    ? activeChip?.label?.trim() || normalizedDishChipId.trim()
     : null;
 
   const passesDishChip = (r: VerifiedRestaurant) => {
-    if (!activeDishChipId) return true;
-    return matchesGroundedDishChip(r, activeDishChipId, activeChip);
+    if (!normalizedDishChipId) return true;
+    return matchesGroundedDishChip(r, normalizedDishChipId, activeChip);
   };
 
   const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) =>
@@ -257,7 +267,7 @@ export function filterRestaurantResults({
     unfilteredUnverifiedCount - unverified.length,
   );
 
-  const activeFilterCount = countActiveFilters(filters, activeDishChipId);
+  const activeFilterCount = countActiveFilters(filters, normalizedDishChipId);
   const hasActiveFilters = activeFilterCount > 0;
   const activeFilterLabels = getActiveFilterLabels(filters, activeDishChipLabel);
 
@@ -334,7 +344,15 @@ export function formatResultSummary({
 
   if (unfilteredVerifiedCount > 0) {
     const base = `${verifiedCount} of ${unfilteredVerifiedCount} verified ${pluralize(unfilteredVerifiedCount, 'spot', 'spots')}`;
-    return similarCount > 0 ? `${base} + ${similarCount} similar` : base;
+    if (unfilteredSimilarCount > 0) {
+      if (similarCount < unfilteredSimilarCount) {
+        return `${base} + ${similarCount} of ${unfilteredSimilarCount} similar`;
+      }
+      if (similarCount > 0) {
+        return `${base} + ${similarCount} similar`;
+      }
+    }
+    return base;
   }
 
   return `${similarCount} of ${unfilteredSimilarCount} similar ${pluralize(unfilteredSimilarCount, 'spot', 'spots')}`;

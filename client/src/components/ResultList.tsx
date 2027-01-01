@@ -138,7 +138,8 @@ export function ResultList({
             >
               {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-              {expansion?.inferredCuisine || ''} spots
+              {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+              {unverified.length === 1 ? 'spot' : 'spots'}
             </button>
             {showUnverified && (
               <div className="clippings-grid">
@@ -233,7 +234,8 @@ export function ResultList({
           >
             {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
             {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-            {expansion?.inferredCuisine || ''} spots
+            {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+            {unverified.length === 1 ? 'spot' : 'spots'}
           </button>
 
           {showUnverified && (
@@ -246,6 +248,7 @@ export function ResultList({
                   searchId={searchId}
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
+                  activeDishChipId={activeDishChipId}
                   onSelect={onSelectPlace}
                 />
               ))}

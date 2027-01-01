@@ -1,6 +1,7 @@
 import { RefreshCw, RotateCcw } from 'lucide-react';
 import {
   formatResultSummary,
+  normalizeDishChipId,
   PRICE_TIERS,
   type FilterState,
   type GroundedDishChipWithCount,
@@ -25,7 +26,10 @@ interface FilterBarProps {
   groundedChips?: GroundedDishChipWithCount[];
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
-  onSelectDishChip?: (chipId: string | null) => void;
+  onSelectDishChip?: (
+    chipId: string | null,
+    options?: { filteredCount?: number },
+  ) => void;
 }
 
 export function FilterBar({
@@ -47,6 +51,7 @@ export function FilterBar({
   onSelectDishChip,
 }: FilterBarProps) {
   const hasActiveFilters = activeFilterCount > 0;
+  const normalizedActiveDishChipId = normalizeDishChipId(activeDishChipId);
   const summaryText = formatResultSummary({
     verifiedCount,
     similarCount,
@@ -101,14 +106,16 @@ export function FilterBar({
           <span className="chip-caption">Dishes</span>
           <button
             type="button"
-            aria-pressed={activeDishChipId === null}
-            className={`zine-chip grounded-dish-chip ${activeDishChipId === null ? 'active' : ''}`}
-            onClick={() => onSelectDishChip(null)}
+            aria-pressed={normalizedActiveDishChipId === null}
+            className={`zine-chip grounded-dish-chip ${normalizedActiveDishChipId === null ? 'active' : ''}`}
+            onClick={() =>
+              onSelectDishChip(null, { filteredCount: totalGroundedCount })
+            }
           >
             All <span className="grounded-chip-count">({totalGroundedCount})</span>
           </button>
           {groundedChips.map((chip) => {
-            const isActive = activeDishChipId === chip.id;
+            const isActive = normalizedActiveDishChipId === chip.id;
             const isZero = chip.filteredCount === 0;
             const isDisabled = isZero && !isActive;
             return (
@@ -125,7 +132,9 @@ export function FilterBar({
                       : undefined
                 }
                 className={`zine-chip grounded-dish-chip ${isActive ? 'active' : ''} ${isZero ? 'is-zero' : ''}`}
-                onClick={() => onSelectDishChip(chip.id)}
+                onClick={() =>
+                  onSelectDishChip(chip.id, { filteredCount: chip.filteredCount })
+                }
               >
                 {chip.label}{' '}
                 <span className="grounded-chip-count">({chip.filteredCount})</span>
