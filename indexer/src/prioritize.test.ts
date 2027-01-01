@@ -1404,28 +1404,45 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
   it('R1-B3: BaseMentionProvider enforces per-request timeout with bounded retries and aborts retry backoff on shouldStop', async () => {
     const nowSec = 1_760_000_000;
 
-    // 1. Per-request AbortSignal timeout + bounded retry count (maxRetries + 1 attempts)
+    // 1. Per-request AbortSignal timeout + bounded retry count (maxRetries + 1 attempts), deterministic without timers
+    const requestedTimeoutMs: number[] = [];
     let timeoutAttempts = 0;
     const timeoutSleepCalls: number[] = [];
+    const controllers: AbortController[] = [];
+
+    const createTimeoutSignal = (ms: number): AbortSignal => {
+      requestedTimeoutMs.push(ms);
+      const ac = new AbortController();
+      controllers.push(ac);
+      return ac.signal;
+    };
+
     const hangingFetch: typeof fetch = (_input, init) =>
       new Promise((_resolve, reject) => {
         timeoutAttempts++;
         const sig = init?.signal;
         assert.ok(sig, 'fetchImpl must receive an AbortSignal');
-        // Keep the event loop ref'd like a real hanging socket until the AbortSignal fires
-        const keepAlive = setTimeout(() => {}, 10_000);
         const onAbort = () => {
-          clearTimeout(keepAlive);
           reject(
             sig.reason ??
-              Object.assign(new Error('Aborted'), { name: 'TimeoutError' }),
+              Object.assign(new Error('Request timed out'), {
+                name: 'TimeoutError',
+              }),
           );
         };
         if (sig.aborted) {
           onAbort();
-        } else {
-          sig.addEventListener('abort', onAbort, { once: true });
+          return;
         }
+        sig.addEventListener('abort', onAbort, { once: true });
+        const activeController = controllers[controllers.length - 1];
+        queueMicrotask(() => {
+          activeController.abort(
+            Object.assign(new Error('The operation was aborted due to timeout'), {
+              name: 'TimeoutError',
+            }),
+          );
+        });
       });
 
     const timeoutProvider = new ArcticShiftProvider({
@@ -1434,6 +1451,7 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
       maxRetries: 2,
       retryBaseDelayMs: 100,
       requestTimeoutMs: 25,
+      createTimeoutSignal,
       fetchImpl: hangingFetch,
       sleepFn: async (ms) => {
         timeoutSleepCalls.push(ms);
@@ -1453,19 +1471,21 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
           },
           () => {},
         ),
-      (err: unknown) => err instanceof Error,
+      (err: unknown) => err instanceof Error && err.name === 'TimeoutError',
     );
+    assert.deepEqual(requestedTimeoutMs, [25, 25, 25]);
     assert.equal(timeoutAttempts, 3); // initial + 2 retries
     assert.deepEqual(timeoutSleepCalls, [100, 200]);
 
-    // 2. shouldStop interrupts retry backoff promptly and avoids extra attempts
+    // 2. shouldStop interrupts 30s retry-after backoff deterministically on first <=100ms chunk
     let stop = false;
     let backoffAttempts = 0;
+    const backoffSleeps: number[] = [];
     const retry429Fetch: typeof fetch = async () => {
       backoffAttempts++;
       return new Response('rate limited', {
         status: 429,
-        headers: { 'retry-after': '30' }, // would sleep 30s if not interrupted!
+        headers: { 'retry-after': '30' },
       });
     };
 
@@ -1475,32 +1495,28 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
       maxRetries: 3,
       requestTimeoutMs: 5_000,
       fetchImpl: retry429Fetch,
+      sleepFn: async (ms) => {
+        backoffSleeps.push(ms);
+        stop = true;
+      },
       nowFn: () => nowSec * 1000,
     });
 
-    const startMs = Date.now();
-    const timer = setTimeout(() => {
-      stop = true;
-    }, 60);
-    try {
-      const stats = await stopProvider.streamSubredditThreads(
-        {
-          subreddit: 'BayAreaFood',
-          isGeneralSub: false,
-          lookbackMonths: 6,
-          maxPostsPerSub: 5,
-          nowSec,
-          shouldStop: () => stop,
-        },
-        () => {},
-      );
-      const elapsedMs = Date.now() - startMs;
-      assert.equal(backoffAttempts, 1);
-      assert.equal(stats.pagesScanned, 0);
-      assert.ok(elapsedMs < 2_000, `expected prompt abort during 30s backoff, took ${elapsedMs}ms`);
-    } finally {
-      clearTimeout(timer);
-    }
+    const stats = await stopProvider.streamSubredditThreads(
+      {
+        subreddit: 'BayAreaFood',
+        isGeneralSub: false,
+        lookbackMonths: 6,
+        maxPostsPerSub: 5,
+        nowSec,
+        shouldStop: () => stop,
+      },
+      () => {},
+    );
+    assert.equal(backoffAttempts, 1);
+    assert.equal(backoffSleeps.length, 1);
+    assert.ok(backoffSleeps[0] <= 100, `expected chunk <= 100ms, got ${backoffSleeps[0]}ms`);
+    assert.equal(stats.pagesScanned, 0);
   });
 
   it('R1-I1: interrupted resetScores preserves existing DB priority scores and completed resetScores atomically clears & replaces scores', async () => {
@@ -1598,16 +1614,19 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
         assert.equal(store.getRestaurantById(idA)!.priority_score, 42.5);
         assert.equal(store.getRestaurantById(idB)!.priority_score, 18.25);
 
-        // 2. Verify replaceRestaurantPriorities rolls back atomically on failure (neither reset nor update persists)
+        // 2. Verify updateRestaurantPriorities({ resetFirst: true }) rolls back atomically on failure (neither reset nor update persists)
         assert.throws(() => {
-          store.replaceRestaurantPriorities([
-            {
-              restaurantId: idA,
-              // Invalid null violates NOT NULL constraint on priority_score -> triggers ROLLBACK
-              priorityScore: null as unknown as number,
-              redditThreadCount: 1,
-            },
-          ]);
+          store.updateRestaurantPriorities(
+            [
+              {
+                restaurantId: idA,
+                // Invalid null violates NOT NULL constraint on priority_score -> triggers ROLLBACK
+                priorityScore: null as unknown as number,
+                redditThreadCount: 1,
+              },
+            ],
+            { resetFirst: true },
+          );
         });
         assert.equal(store.getRestaurantById(idA)!.priority_score, 42.5);
         assert.equal(store.getRestaurantById(idB)!.priority_score, 18.25);

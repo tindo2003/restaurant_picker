@@ -305,7 +305,7 @@ export abstract class BaseCloudBrowserProvider {
   public abstract readonly jsonTier: FetchTier;
   public abstract readonly missTag: string;
 
-  public readonly budget: CloudBrowserSessionBudget;
+  protected readonly budget: CloudBrowserSessionBudget;
   public readonly semaphore: AsyncSemaphore;
 
   protected readonly deps: CloudBrowserProviderDeps;
@@ -353,6 +353,10 @@ export abstract class BaseCloudBrowserProvider {
 
   public get authHalted(): boolean {
     return this.budget.authHalted;
+  }
+
+  public get haltReason(): string | null {
+    return this.budget.haltReason;
   }
 
   public canAttempt(): boolean {

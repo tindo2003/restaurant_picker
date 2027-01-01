@@ -573,8 +573,8 @@ export class MenuStore {
       .all(...params) as unknown as RestaurantRecord[];
   }
 
-  public resetPriorityScores(): number {
-    const res = this.db
+  private resetPriorityScoresTx(): number {
+    const resetRes = this.db
       .prepare(
         `UPDATE restaurants
          SET priority_score = 0,
@@ -582,10 +582,10 @@ export class MenuStore {
              priority_updated_at = NULL`,
       )
       .run();
-    return Number(res.changes ?? 0);
+    return Number(resetRes.changes ?? 0);
   }
 
-  public updateRestaurantPriorities(
+  private applyPriorityUpdatesTx(
     updates: Array<{
       restaurantId: number;
       priorityScore: number;
@@ -593,62 +593,47 @@ export class MenuStore {
     }>,
   ): number {
     if (updates.length === 0) return 0;
-    return this.runInTransaction(() => {
-      const stmt = this.db.prepare(`
-        UPDATE restaurants
-        SET priority_score = ?,
-            reddit_thread_count = ?,
-            priority_updated_at = datetime('now'),
-            updated_at = datetime('now')
-        WHERE id = ?
-      `);
-      let changed = 0;
-      for (const u of updates) {
-        const res = stmt.run(
-          u.priorityScore,
-          u.redditThreadCount,
-          u.restaurantId,
-        );
-        changed += Number(res.changes ?? 0);
-      }
-      return changed;
-    });
+    const stmt = this.db.prepare(`
+      UPDATE restaurants
+      SET priority_score = ?,
+          reddit_thread_count = ?,
+          priority_updated_at = datetime('now'),
+          updated_at = datetime('now')
+      WHERE id = ?
+    `);
+    let updatedRows = 0;
+    for (const u of updates) {
+      const res = stmt.run(
+        u.priorityScore,
+        u.redditThreadCount,
+        u.restaurantId,
+      );
+      updatedRows += Number(res.changes ?? 0);
+    }
+    return updatedRows;
   }
 
   /**
-   * Atomically resets all existing priority scores and writes the new sweep's
-   * priority scores in a single SQLite transaction.
+   * Applies restaurant priority updates atomically in one SQLite transaction.
+   * When `options.resetFirst` is true, clears all existing priority scores first
+   * inside the same transaction so reset + update succeeds or rolls back together.
    */
-  public replaceRestaurantPriorities(
+  public updateRestaurantPriorities(
     updates: Array<{
       restaurantId: number;
       priorityScore: number;
       redditThreadCount: number;
     }>,
+    options?: { resetFirst?: boolean },
   ): { clearedRows: number; updatedRows: number } {
-    return this.runInTransaction(() => {
-      const clearedRows = this.resetPriorityScores();
-      let updatedRows = 0;
-      if (updates.length > 0) {
-        const stmt = this.db.prepare(`
-          UPDATE restaurants
-          SET priority_score = ?,
-              reddit_thread_count = ?,
-              priority_updated_at = datetime('now'),
-              updated_at = datetime('now')
-          WHERE id = ?
-        `);
-        for (const u of updates) {
-          const res = stmt.run(
-            u.priorityScore,
-            u.redditThreadCount,
-            u.restaurantId,
-          );
-          updatedRows += Number(res.changes ?? 0);
-        }
-      }
-      return { clearedRows, updatedRows };
-    });
+    const resetFirst = Boolean(options?.resetFirst);
+    if (updates.length === 0 && !resetFirst) {
+      return { clearedRows: 0, updatedRows: 0 };
+    }
+    return this.runInTransaction(() => ({
+      clearedRows: resetFirst ? this.resetPriorityScoresTx() : 0,
+      updatedRows: this.applyPriorityUpdatesTx(updates),
+    }));
   }
 
   public getRestaurantCoverageStats(

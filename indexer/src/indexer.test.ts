@@ -109,11 +109,7 @@ import {
   quantizeToInt8,
 } from './db/vector.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
-import {
-  parseStrictNonNegFloatOpt,
-  parseStrictNonNegIntOpt,
-  parseStrictPositiveIntOpt,
-} from './cliOptions.js';
+import { parseStrictNumericOpt } from './utils/cliOptions.js';
 import { normalizeBrandKey, normalizeText, sha256 } from './utils/text.js';
 
 describe('Stage 1 — SCC DEH hygiene filter & stratified sampler', () => {
@@ -3889,9 +3885,15 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
       dnsMock.mock.restore();
     }
 
-    // 2. Concurrency capped at 2 via AsyncSemaphore
+    // 2. Concurrency capped at 2 via AsyncSemaphore (deterministic deferred gates, no timers)
     let active = 0;
     let maxActive = 0;
+    const gates: Array<() => void> = [];
+    const flushMicrotasks = async () => {
+      for (let i = 0; i < 32; i++) {
+        await Promise.resolve();
+      }
+    };
     const concProvider = new BrightDataBrowserProvider({
       wss: 'wss://u:p@brd.superproxy.io:9222',
       maxSessions: 10,
@@ -3910,7 +3912,9 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
       collectPageFn: async (_page, targetUrl) => {
         active++;
         maxActive = Math.max(maxActive, active);
-        await new Promise((r) => setTimeout(r, 20));
+        await new Promise<void>((resolve) => {
+          gates.push(resolve);
+        });
         active--;
         return {
           finalUrl: targetUrl,
@@ -3923,11 +3927,23 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
         };
       },
     });
-    await Promise.all(
+    const allFetches = Promise.all(
       Array.from({ length: 5 }, (_, i) =>
         concProvider.fetch(`https://site-${i}.example.com/`, rl, new RobotsCache()),
       ),
     );
+    await flushMicrotasks();
+    assert.equal(active, 2);
+    assert.equal(gates.length, 2);
+
+    while (gates.length > 0) {
+      const release = gates.shift()!;
+      release();
+      await flushMicrotasks();
+      assert.ok(active <= 2);
+    }
+
+    await allFetches;
     assert.equal(maxActive, 2);
     assert.equal(concProvider.sessionsUsed, 5);
 
@@ -4995,33 +5011,33 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
   });
 
   it('R1-B4: strictly rejects invalid numeric CLI flags while respecting valid 0 values and omitted defaults', async () => {
-    // 1. Direct unit tests for strict CLI numeric parsers
-    assert.equal(parseStrictPositiveIntOpt(undefined, '--lookback-months'), undefined);
-    assert.equal(parseStrictPositiveIntOpt('12', '--lookback-months'), 12);
+    // 1. Direct unit tests for strict CLI numeric parser
+    assert.equal(parseStrictNumericOpt(undefined, '--lookback-months', 'positive_int'), undefined);
+    assert.equal(parseStrictNumericOpt('12', '--lookback-months', 'positive_int'), 12);
     for (const bad of ['0', '-1', '1.5', 'NaN', 'abc', '', '  ', '10px', 'Infinity']) {
       assert.throws(
-        () => parseStrictPositiveIntOpt(bad, '--lookback-months'),
+        () => parseStrictNumericOpt(bad, '--lookback-months', 'positive_int'),
         /--lookback-months/,
       );
     }
 
-    assert.equal(parseStrictNonNegIntOpt(undefined, '--max-brightdata-sessions'), undefined);
-    assert.equal(parseStrictNonNegIntOpt('0', '--max-brightdata-sessions'), 0);
-    assert.equal(parseStrictNonNegIntOpt('25', '--max-brightdata-sessions'), 25);
+    assert.equal(parseStrictNumericOpt(undefined, '--max-brightdata-sessions', 'nonneg_int'), undefined);
+    assert.equal(parseStrictNumericOpt('0', '--max-brightdata-sessions', 'nonneg_int'), 0);
+    assert.equal(parseStrictNumericOpt('25', '--max-brightdata-sessions', 'nonneg_int'), 25);
     for (const bad of ['-1', '1.5', 'NaN', 'abc', '', '  ', '5x']) {
       assert.throws(
-        () => parseStrictNonNegIntOpt(bad, '--max-brightdata-sessions'),
+        () => parseStrictNumericOpt(bad, '--max-brightdata-sessions', 'nonneg_int'),
         /--max-brightdata-sessions/,
       );
     }
 
-    assert.equal(parseStrictNonNegFloatOpt(undefined, '--min-priority'), undefined);
-    assert.equal(parseStrictNonNegFloatOpt('0', '--min-priority'), 0);
-    assert.equal(parseStrictNonNegFloatOpt('0.75', '--min-priority'), 0.75);
-    assert.equal(parseStrictNonNegFloatOpt('12', '--min-priority'), 12);
+    assert.equal(parseStrictNumericOpt(undefined, '--min-priority', 'nonneg_float'), undefined);
+    assert.equal(parseStrictNumericOpt('0', '--min-priority', 'nonneg_float'), 0);
+    assert.equal(parseStrictNumericOpt('0.75', '--min-priority', 'nonneg_float'), 0.75);
+    assert.equal(parseStrictNumericOpt('12', '--min-priority', 'nonneg_float'), 12);
     for (const bad of ['-0.1', '-5', 'NaN', 'Infinity', 'abc', '', '  ', '1.2.3']) {
       assert.throws(
-        () => parseStrictNonNegFloatOpt(bad, '--min-priority'),
+        () => parseStrictNumericOpt(bad, '--min-priority', 'nonneg_float'),
         /--min-priority/,
       );
     }

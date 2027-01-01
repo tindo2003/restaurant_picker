@@ -43,11 +43,7 @@ import {
   parseIndexGateRegion,
   runIndexGate,
 } from './eval/indexGate.js';
-import {
-  parseStrictNonNegFloatOpt,
-  parseStrictNonNegIntOpt,
-  parseStrictPositiveIntOpt,
-} from './cliOptions.js';
+import { parseStrictNumericOpt } from './utils/cliOptions.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -208,9 +204,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
-    const minPriority = parseStrictNonNegFloatOpt(
+    const minPriority = parseStrictNumericOpt(
       opts.minPriority,
       '--min-priority',
+      'nonneg_float',
     );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
@@ -280,14 +277,16 @@ program
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls when --use-serpapi is enabled')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
-    const minPriority = parseStrictNonNegFloatOpt(
+    const minPriority = parseStrictNumericOpt(
       opts.minPriority,
       '--min-priority',
+      'nonneg_float',
     );
     const maxBdSessions =
-      parseStrictNonNegIntOpt(
+      parseStrictNumericOpt(
         opts.maxBrightdataSessions,
         '--max-brightdata-sessions',
+        'nonneg_int',
       ) ?? config.brightDataMaxSessions;
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
@@ -407,9 +406,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD (for Google menu photo OCR)')
   .action(async (opts) => {
-    const minPriority = parseStrictNonNegFloatOpt(
+    const minPriority = parseStrictNumericOpt(
       opts.minPriority,
       '--min-priority',
+      'nonneg_float',
     );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
@@ -476,9 +476,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
-    const minPriority = parseStrictNonNegFloatOpt(
+    const minPriority = parseStrictNumericOpt(
       opts.minPriority,
       '--min-priority',
+      'nonneg_float',
     );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
@@ -1526,21 +1527,25 @@ program
           .filter(Boolean)
       : undefined;
 
-    const lookbackMonths = parseStrictPositiveIntOpt(
+    const lookbackMonths = parseStrictNumericOpt(
       opts.lookbackMonths,
       '--lookback-months',
+      'positive_int',
     );
-    const maxPostsPerSub = parseStrictPositiveIntOpt(
+    const maxPostsPerSub = parseStrictNumericOpt(
       opts.maxPostsPerSub,
       '--max-posts-per-sub',
+      'positive_int',
     );
-    const maxCommentsPerSub = parseStrictNonNegIntOpt(
+    const maxCommentsPerSub = parseStrictNumericOpt(
       opts.maxCommentsPerSub,
       '--max-comments-per-sub',
+      'nonneg_int',
     );
-    const minGapThreads = parseStrictPositiveIntOpt(
+    const minGapThreads = parseStrictNumericOpt(
       opts.minGapThreads,
       '--min-gap-threads',
+      'positive_int',
     );
 
     const store = openStore(program.opts().db);

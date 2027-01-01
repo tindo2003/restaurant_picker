@@ -322,7 +322,7 @@ async function crawlSingleRestaurant(
             primaryTaxonomy = wafError?.taxonomy ?? 'blocked_waf';
             primaryErrorMsg =
               wafError?.message ??
-              cloudBrowserProvider.budget.haltReason ??
+              cloudBrowserProvider.haltReason ??
               'Cloud browser session cap or auth halt reached';
           }
           return false;

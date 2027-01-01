@@ -63,6 +63,7 @@ export interface MentionProviderDeps {
   maxRetries?: number;
   retryBaseDelayMs?: number;
   requestTimeoutMs?: number;
+  createTimeoutSignal?: (ms: number) => AbortSignal;
   fetchImpl?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
   nowFn?: () => number;
@@ -110,6 +111,7 @@ export abstract class BaseMentionProvider {
   protected readonly maxRetries: number;
   protected readonly retryBaseDelayMs: number;
   protected readonly requestTimeoutMs: number;
+  protected readonly createTimeoutSignal: (ms: number) => AbortSignal;
   protected readonly fetchImpl: typeof fetch;
   protected readonly sleepFn: (ms: number) => Promise<void>;
   protected readonly nowFn: () => number;
@@ -128,6 +130,8 @@ export abstract class BaseMentionProvider {
       1,
       Math.floor(deps.requestTimeoutMs ?? 20_000),
     );
+    this.createTimeoutSignal =
+      deps.createTimeoutSignal ?? ((ms) => AbortSignal.timeout(ms));
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.sleepFn = deps.sleepFn ?? defaultSleep;
     this.nowFn = deps.nowFn ?? (() => Date.now());
@@ -163,16 +167,17 @@ export abstract class BaseMentionProvider {
   ): Promise<boolean> {
     if (shouldStop?.()) return true;
     if (ms <= 0) return false;
-    if (!shouldStop || this.sleepFn !== defaultSleep) {
+    if (!shouldStop) {
       await this.sleepFn(ms);
-      return Boolean(shouldStop?.());
+      return false;
     }
-    const deadline = Date.now() + ms;
-    while (Date.now() < deadline) {
+    let remaining = ms;
+    while (remaining > 0) {
       if (shouldStop()) return true;
-      const remaining = deadline - Date.now();
-      if (remaining <= 0) break;
-      await defaultSleep(Math.min(50, remaining));
+      const chunkMs = Math.min(50, remaining);
+      await this.sleepFn(chunkMs);
+      remaining -= chunkMs;
+      if (shouldStop()) return true;
     }
     return shouldStop();
   }
@@ -209,7 +214,7 @@ export abstract class BaseMentionProvider {
         throw new MentionProviderAbortedError(`${this.name} request aborted`);
       }
       try {
-        const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
+        const timeoutSignal = this.createTimeoutSignal(this.requestTimeoutMs);
         const signal = init?.signal
           ? AbortSignal.any([init.signal, timeoutSignal])
           : timeoutSignal;

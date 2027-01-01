@@ -305,14 +305,18 @@ export async function runPrioritizeReddit(
         '[prioritize-reddit] Sweep interrupted early; skipping --reset-scores to preserve existing DB priority scores.',
       );
       if (priorityUpdates.length > 0) {
-        updatedRows = store.updateRestaurantPriorities(priorityUpdates);
+        updatedRows =
+          store.updateRestaurantPriorities(priorityUpdates).updatedRows;
       }
     } else if (resetScores) {
-      const replaced = store.replaceRestaurantPriorities(priorityUpdates);
+      const replaced = store.updateRestaurantPriorities(priorityUpdates, {
+        resetFirst: true,
+      });
       resetClearedRows = replaced.clearedRows;
       updatedRows = replaced.updatedRows;
     } else if (priorityUpdates.length > 0) {
-      updatedRows = store.updateRestaurantPriorities(priorityUpdates);
+      updatedRows =
+        store.updateRestaurantPriorities(priorityUpdates).updatedRows;
     }
   }
 
