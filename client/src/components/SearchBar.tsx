@@ -1,6 +1,20 @@
-import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
-import type { FormEvent } from 'react';
+import {
+  ChevronDown,
+  Crosshair,
+  Loader2,
+  MapPin,
+  Search,
+  Utensils,
+  X,
+} from 'lucide-react';
+import { useEffect, useReducer, useRef, type FormEvent } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
+import {
+  formatMobileHeaderSummary,
+  getInitialMobileFormExpanded,
+  reduceMobileFormExpanded,
+  shouldShowCompactMobileBar,
+} from '../utils/mobileHeader';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -52,8 +66,44 @@ export function SearchBar({
   expansion,
   hasSearched,
 }: SearchBarProps) {
+  const [mobileFormExpanded, dispatchMobileForm] = useReducer(
+    reduceMobileFormExpanded,
+    hasSearched,
+    getInitialMobileFormExpanded,
+  );
+  const prevHasSearchedRef = useRef(hasSearched);
+
+  useEffect(() => {
+    if (prevHasSearchedRef.current !== hasSearched) {
+      prevHasSearchedRef.current = hasSearched;
+      dispatchMobileForm({ type: 'sync_has_searched', hasSearched });
+    }
+  }, [hasSearched]);
+
+  useEffect(() => {
+    if (!hasSearched || !mobileFormExpanded) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        dispatchMobileForm({ type: 'collapse' });
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [hasSearched, mobileFormExpanded]);
+
+  const isMobileCompact = shouldShowCompactMobileBar(
+    hasSearched,
+    mobileFormExpanded,
+  );
+  const mobileSummary = formatMobileHeaderSummary({
+    query,
+    locationLabel: locationText,
+    radiusMiles,
+  });
+
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
+    dispatchMobileForm({ type: 'search_submitted' });
     onSubmit();
   };
 
@@ -88,11 +138,68 @@ export function SearchBar({
 
   return (
     <>
-      <header className="zine-top">
+      <header
+        className={`zine-top ${isMobileCompact ? 'mobile-compact' : 'mobile-expanded'}`}
+      >
         <div className="zine-top-inner">
-          <span className="zine-mark">DishMap</span>
+          <div className="zine-brand-row">
+            <div className="zine-mark">DishMap</div>
 
-          <form className="zine-form" onSubmit={handleFormSubmit}>
+            {hasSearched && isMobileCompact && (
+              <button
+                type="button"
+                id="mobile-search-toggle"
+                className="mobile-search-pill"
+                aria-expanded={mobileFormExpanded}
+                aria-controls="zine-search-form"
+                aria-label={mobileSummary.ariaLabel}
+                onClick={() => dispatchMobileForm({ type: 'toggle' })}
+              >
+                <Search
+                  size={15}
+                  className="mobile-pill-icon"
+                  aria-hidden="true"
+                />
+                <span className="mobile-pill-text">
+                  <span className="mobile-pill-query">
+                    {mobileSummary.queryText}
+                  </span>
+                  <span className="mobile-pill-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="mobile-pill-meta">
+                    {mobileSummary.metaText}
+                  </span>
+                </span>
+                <ChevronDown
+                  size={15}
+                  className="mobile-pill-chevron"
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+
+            {hasSearched && mobileFormExpanded && (
+              <button
+                type="button"
+                id="mobile-search-collapse"
+                className="mobile-search-close"
+                aria-expanded={true}
+                aria-controls="zine-search-form"
+                aria-label="Collapse search form"
+                onClick={() => dispatchMobileForm({ type: 'collapse' })}
+              >
+                <X size={16} aria-hidden="true" />
+                <span>Close</span>
+              </button>
+            )}
+          </div>
+
+          <form
+            id="zine-search-form"
+            className={`zine-form ${isMobileCompact ? 'is-mobile-collapsed' : ''}`}
+            onSubmit={handleFormSubmit}
+          >
             <label className="zine-field" htmlFor="dish-query-input">
               <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
               <input
@@ -172,7 +279,10 @@ export function SearchBar({
         </div>
       </header>
 
-      <section className="dish-banner" aria-label="Active dish and Bay Area quick picks">
+      <section
+        className={`dish-banner${hasSearched ? ' is-searched' : ''}`}
+        aria-label="Active dish and Bay Area quick picks"
+      >
         <div className="banner-inner">
           <div className="banner-row">
             <div className="banner-copy">
@@ -191,6 +301,7 @@ export function SearchBar({
                   type="button"
                   className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
                   onClick={() => {
+                    dispatchMobileForm({ type: 'example_chip_selected' });
                     onQueryChange(dish);
                     onSubmit(dish);
                   }}
@@ -207,7 +318,10 @@ export function SearchBar({
                   key={preset.id}
                   type="button"
                   className={`zine-chip ${activePresetId === preset.id ? 'active' : ''}`}
-                  onClick={() => onSelectPreset(preset)}
+                  onClick={() => {
+                    dispatchMobileForm({ type: 'preset_selected' });
+                    onSelectPreset(preset);
+                  }}
                 >
                   {preset.shortLabel}
                 </button>
