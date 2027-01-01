@@ -21,7 +21,7 @@
   --border-subtle: 1.5px solid var(--ink);
   --shadow-sm: 2px 2px 0 var(--ink);
   --shadow-md: 4px 4px 0 var(--ink);
-  --zine-top-height: 67px;
+  --zine-top-height: 76px;
   --transition-fast: 120ms ease;
 }
 
@@ -439,8 +439,8 @@ a:focus-visible {
 .map-side {
   border-right: var(--border-strong);
   position: sticky;
-  top: var(--zine-top-height, 67px);
-  height: calc(100vh - var(--zine-top-height, 67px));
+  top: var(--zine-top-height, 76px);
+  height: calc(100vh - var(--zine-top-height, 76px));
   min-height: 460px;
   background: #ecece6;
   display: flex;
@@ -475,7 +475,7 @@ a:focus-visible {
 }
 
 .leaflet-popup-tip-container {
-  margin-top: -1px;
+  margin-top: -2px;
 }
 
 .leaflet-popup-tip {
@@ -540,7 +540,11 @@ a:focus-visible {
 }
 
 .leaflet-bar a:hover:not(.leaflet-disabled),
-.leaflet-touch .leaflet-bar a:hover:not(.leaflet-disabled) {
+.leaflet-touch .leaflet-bar a:hover:not(.leaflet-disabled),
+.leaflet-bar a:focus:not(.leaflet-disabled),
+.leaflet-touch .leaflet-bar a:focus:not(.leaflet-disabled),
+.leaflet-bar a:focus-visible:not(.leaflet-disabled),
+.leaflet-touch .leaflet-bar a:focus-visible:not(.leaflet-disabled) {
   background: var(--cab);
   color: var(--ink);
 }
@@ -574,9 +578,10 @@ a:focus-visible {
   line-height: 1.28;
   color: var(--ink);
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: baseline;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .map-popup-dish.mentioned {
@@ -974,7 +979,7 @@ a:focus-visible {
   transform: none;
 }
 
-.skeleton-band {
+.dish-band.skeleton-band {
   background: var(--paper-tint);
   align-items: center;
   min-height: 44px;
@@ -1612,8 +1617,13 @@ a:focus-visible {
   .secondary-btn,
   .gps-btn,
   .leaflet-bar a,
-  .leaflet-container a.leaflet-popup-close-button,
-  .zine-radius input[type='range']::-webkit-slider-thumb,
+  .leaflet-touch .leaflet-bar a,
+  .leaflet-container a.leaflet-popup-close-button {
+    transition: none;
+  }
+  .zine-radius input[type='range']::-webkit-slider-thumb {
+    transition: none;
+  }
   .zine-radius input[type='range']::-moz-range-thumb {
     transition: none;
   }

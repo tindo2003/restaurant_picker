@@ -233,10 +233,11 @@ export function RestaurantCard({
       ),
     });
   }
-  if (restaurant.todayHours) {
+  const todayHours = restaurant.todayHours?.trim();
+  if (todayHours) {
     metaItems.push({
       key: 'hours',
-      node: <span className="place-hours">{restaurant.todayHours}</span>,
+      node: <span className="place-hours">{todayHours}</span>,
     });
   }
 

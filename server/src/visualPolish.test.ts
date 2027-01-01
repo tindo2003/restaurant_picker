@@ -173,6 +173,50 @@ describe('mapPopup utility (Issue 12)', () => {
       expect(html).toContain('&quot;$15&quot;');
       expect(html).not.toMatch(/\bstyle\s*=/i);
     });
+
+    it('guards non-finite and runtime-undefined distanceMiles, rating, and isOpenNow', () => {
+      const nanHtml = buildMapPopupHtml(
+        makeRestaurant({
+          distanceMiles: Number.NaN,
+          rating: Number.NaN,
+          isOpenNow: undefined as unknown as null,
+        }),
+      );
+      expect(nanHtml).not.toContain('NaN');
+      expect(nanHtml).not.toContain('map-popup-distance');
+      expect(nanHtml).not.toContain('map-popup-rating');
+      expect(nanHtml).not.toContain('map-popup-status');
+      expect(nanHtml).not.toContain('Closed');
+      expect(nanHtml).not.toContain('map-popup-meta');
+
+      const infAndUndefHtml = buildMapPopupHtml(
+        makeRestaurant({
+          distanceMiles: Number.POSITIVE_INFINITY,
+          rating: undefined as unknown as null,
+          isOpenNow: null,
+        }),
+      );
+      expect(infAndUndefHtml).not.toContain('Infinity');
+      expect(infAndUndefHtml).not.toContain('map-popup-distance');
+      expect(infAndUndefHtml).not.toContain('map-popup-rating');
+
+      const negZeroHtml = buildMapPopupHtml(
+        makeRestaurant({ distanceMiles: -0, rating: -0 }),
+      );
+      expect(negZeroHtml).toContain('<span class="map-popup-distance">0.0 mi</span>');
+      expect(negZeroHtml).toContain('<span class="map-popup-rating">0.0 ★</span>');
+    });
+
+    it('falls back safely to confirmed_menu for Object.prototype tier keys', () => {
+      for (const protoKey of ['toString', 'constructor', '__proto__']) {
+        const html = buildMapPopupHtml(
+          makeRestaurant({}, { tier: protoKey as EvidenceTier }),
+        );
+        expect(html).toContain('class="map-popup-dish confirmed_menu"');
+        expect(html).not.toContain('native code');
+        expect(html).not.toContain('[object');
+      }
+    });
   });
 
   describe('hasUnverifiedPins', () => {
@@ -225,7 +269,7 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
       '--border-subtle: 1.5px solid var(--ink);',
       '--shadow-sm: 2px 2px 0 var(--ink);',
       '--shadow-md: 4px 4px 0 var(--ink);',
-      '--zine-top-height: 67px;',
+      '--zine-top-height: 76px;',
       '--transition-fast: 120ms ease;',
     ]) {
       expect(css).toContain(token);
@@ -259,13 +303,17 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
     expect(restaurantCard).toContain('place-meta-sep');
     expect(restaurantCard).toContain('aria-hidden="true"');
     expect(restaurantCard).toMatch(/idx\s*>\s*0/);
+    expect(restaurantCard).toContain('restaurant.todayHours?.trim()');
   });
 
   it('applies zine styling to Leaflet popups, controls, and unverified legend dots with zero inline popup styles in MapView', () => {
     expect(css).toMatch(/\.leaflet-popup-content-wrapper\s*\{[\s\S]*?border-radius:\s*0;/);
+    expect(css).toMatch(/\.leaflet-popup-tip-container\s*\{\s*margin-top:\s*-2px;\s*\}/);
     expect(css).toMatch(/\.leaflet-popup-tip\s*\{[\s\S]*?border:\s*var\(--border-strong\);/);
     expect(css).toMatch(/\.leaflet-popup-close-button\s*\{/);
     expect(css).toMatch(/\.leaflet-bar[\s\S]*?border-radius:\s*0;[\s\S]*?box-shadow:\s*var\(--shadow-md\);/);
+    expect(css).toMatch(/\.leaflet-bar a:focus-visible:not\(\.leaflet-disabled\)/);
+    expect(css).toMatch(/\.map-popup-dish\s*\{[\s\S]*?flex-wrap:\s*wrap;/);
     expect(css).toMatch(/\.dot\.unverified\s*\{/);
 
     expect(mapView).toContain('buildMapPopupHtml(r)');
@@ -274,7 +322,7 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
     expect(mapView).not.toMatch(/bindPopup\(\s*`/);
   });
 
-  it('renders 4 accessible loading skeletons before !hasSearched and disables motion under prefers-reduced-motion', () => {
+  it('renders 4 accessible loading skeletons with .dish-band.skeleton-band override and valid reduced-motion rules', () => {
     const skeletonIdx = resultList.indexOf('clipping-skeleton');
     const hasSearchedIdx = resultList.indexOf('if (!hasSearched)');
     expect(skeletonIdx).toBeGreaterThan(-1);
@@ -285,15 +333,53 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
     expect(resultList).toContain('[0, 1, 2, 3]');
 
     expect(css).toMatch(/\.clipping-skeleton\s*\{/);
-    expect(css).toMatch(/\.skeleton-bar\s*\{/);
     expect(css).toMatch(
-      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[\s\S]*?\.skeleton-bar[\s\S]*?animation:\s*none;[\s\S]*?\.clipping:hover[\s\S]*?transform:\s*none;/,
+      /\.dish-band\.skeleton-band\s*\{[\s\S]*?background:\s*var\(--paper-tint\);[\s\S]*?align-items:\s*center;/,
     );
+    expect(css).toMatch(/\.skeleton-bar\s*\{/);
+
+    const reducedMotionMatch = css.match(
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{([\s\S]*)\}\s*$/,
+    );
+    expect(reducedMotionMatch).not.toBeNull();
+    const reducedMotionBody = reducedMotionMatch![1];
+
+    expect(reducedMotionBody).toMatch(/\.skeleton-bar[\s\S]*?animation:\s*none;/);
+    expect(reducedMotionBody).toMatch(/\.clipping:hover[\s\S]*?transform:\s*none;/);
+
+    const ruleMatches = [...reducedMotionBody.matchAll(/([^{}]+)\{([^{}]+)\}/g)];
+    expect(ruleMatches.length).toBeGreaterThanOrEqual(5);
+
+    const webkitRules = ruleMatches.filter(([_, sel]) =>
+      sel.includes('::-webkit-slider-thumb'),
+    );
+    const mozRules = ruleMatches.filter(([_, sel]) =>
+      sel.includes('::-moz-range-thumb'),
+    );
+    expect(webkitRules).toHaveLength(1);
+    expect(mozRules).toHaveLength(1);
+    expect(webkitRules[0][1]).not.toContain(',');
+    expect(webkitRules[0][1]).not.toContain('::-moz-range-thumb');
+    expect(webkitRules[0][2]).toContain('transition: none;');
+    expect(mozRules[0][1]).not.toContain(',');
+    expect(mozRules[0][1]).not.toContain('::-webkit-slider-thumb');
+    expect(mozRules[0][2]).toContain('transition: none;');
+
+    const standardTransitionRule = ruleMatches.find(
+      ([_, sel, body]) =>
+        body.includes('transition: none;') &&
+        sel.includes('.progress-fill') &&
+        sel.includes('.clipping') &&
+        sel.includes('.leaflet-touch .leaflet-bar a'),
+    );
+    expect(standardTransitionRule).toBeDefined();
+    expect(standardTransitionRule![1]).not.toContain('::-webkit-');
+    expect(standardTransitionRule![1]).not.toContain('::-moz-');
   });
 
-  it('uses --zine-top-height for desktop .map-side sticky offset and prevents desktop header wrapping', () => {
+  it('uses --zine-top-height (76px) for desktop .map-side sticky offset and prevents desktop header wrapping', () => {
     expect(css).toMatch(
-      /\.map-side\s*\{[\s\S]*?top:\s*var\(--zine-top-height,\s*67px\);[\s\S]*?height:\s*calc\(100vh\s*-\s*var\(--zine-top-height,\s*67px\)\);/,
+      /\.map-side\s*\{[\s\S]*?top:\s*var\(--zine-top-height,\s*76px\);[\s\S]*?height:\s*calc\(100vh\s*-\s*var\(--zine-top-height,\s*76px\)\);/,
     );
     expect(css).toMatch(/\.zine-top-inner\s*\{[\s\S]*?flex-wrap:\s*nowrap;/);
   });
