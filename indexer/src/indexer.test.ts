@@ -1,9 +1,14 @@
+import { execFile } from 'node:child_process';
+import dns from 'node:dns/promises';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { describe, it } from 'node:test';
+import { describe, it, mock } from 'node:test';
 import assert from 'node:assert/strict';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import type { Browser, Page } from 'playwright-core';
 import { MenuStore } from './db/store.js';
 import { mergeCompactedMenuDbs } from './db/merge.js';
 import { DISHES_FTS_COLUMNS } from './db/fts.js';
@@ -45,7 +50,31 @@ import {
   RobotsCache,
   safeFetchBuffer,
 } from './fetch/robots.js';
-import { classifyPlaywrightNavigationError } from './fetch/playwrightFetcher.js';
+import {
+  classifyPlaywrightNavigationError,
+  collectPageMenuOutcome,
+  extractDishesFromJsonPayload,
+  fetchWithPlaywright,
+  type PlaywrightFetchOutcome,
+} from './fetch/playwrightFetcher.js';
+import {
+  BaseCloudBrowserProvider,
+  CloudBrowserAuthError,
+  CloudBrowserCapError,
+  CloudBrowserFetchError,
+  CloudBrowserSessionBudget,
+  redactSecrets,
+  type CloudBrowserErrorKind,
+  type ResolvedCloudBrowserEndpoint,
+} from './fetch/cloudBrowserProvider.js';
+import {
+  BrightDataBrowserProvider,
+  BrightDataSessionBudget,
+  classifyBrightDataError,
+  clearBrightDataEndpointCache,
+  resolveBrightDataCdpEndpoint,
+} from './fetch/brightDataBrowser.js';
+import { runCrawlStage } from './fetch/crawlOrchestrator.js';
 import {
   GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID,
   asHttpUrl,
@@ -3281,6 +3310,1402 @@ describe('Phase 2 — Schema migration, raw_name dedupe, two-tier enrichment, an
       } finally {
         mergedDb.close();
       }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBrowserProvider & WAF Recovery)', () => {
+  function createMockPlaywrightPage(opts: {
+    initialUrl: string;
+    html: string;
+    domText: string;
+    tabDomTexts?: Record<string, string>;
+    buttons?: Array<{ label: string; href?: string | null; visible?: boolean }>;
+    jsonResponses?: Array<{ url: string; headers: Record<string, string>; body: string }>;
+    popupUrl?: string;
+    status?: number;
+  }) {
+    let currentUrl = opts.initialUrl;
+    let activeDomText = opts.domText;
+    const responseListeners = new Set<(res: unknown) => Promise<void> | void>();
+    const pageListeners = new Set<(popup: unknown) => Promise<void> | void>();
+    const routedHandlers: Array<{ pattern: string; handler: (route: unknown) => unknown }> = [];
+    const unroutedHandlers: unknown[] = [];
+    const clickedLabels: string[] = [];
+    let popupClosed = false;
+
+    const fakeContext = {
+      on(event: string, listener: (popup: unknown) => Promise<void> | void) {
+        if (event === 'page') pageListeners.add(listener);
+      },
+      off(event: string, listener: (popup: unknown) => Promise<void> | void) {
+        if (event === 'page') pageListeners.delete(listener);
+      },
+    };
+
+    const buttons = opts.buttons ?? [];
+
+    const fakePage = {
+      context: () => fakeContext,
+      async route(pattern: string, handler: (route: unknown) => unknown) {
+        routedHandlers.push({ pattern, handler });
+      },
+      async unroute(_pattern: string, handler: (route: unknown) => unknown) {
+        unroutedHandlers.push(handler);
+      },
+      on(event: string, listener: (res: unknown) => Promise<void> | void) {
+        if (event === 'response') responseListeners.add(listener);
+      },
+      off(event: string, listener: (res: unknown) => Promise<void> | void) {
+        if (event === 'response') responseListeners.delete(listener);
+      },
+      async goto(targetUrl: string) {
+        currentUrl = targetUrl;
+        return {
+          status: () => opts.status ?? 200,
+          headers: () => ({ 'content-type': 'text/html' }),
+        };
+      },
+      url: () => currentUrl,
+      async waitForLoadState() {
+        for (const res of opts.jsonResponses ?? []) {
+          for (const listener of responseListeners) {
+            await listener({
+              url: () => res.url,
+              headers: () => res.headers,
+              text: async () => res.body,
+            });
+          }
+        }
+        if (opts.popupUrl) {
+          for (const listener of pageListeners) {
+            await listener({
+              waitForLoadState: async () => {},
+              url: () => opts.popupUrl!,
+              close: async () => {
+                popupClosed = true;
+              },
+            });
+          }
+        }
+      },
+      async waitForTimeout() {},
+      async content() {
+        return opts.html;
+      },
+      async evaluate() {
+        return activeDomText;
+      },
+      locator() {
+        return {
+          count: async () => buttons.length,
+          nth(i: number) {
+            const btn = buttons[i];
+            return {
+              isVisible: async () => btn.visible !== false,
+              innerText: async () => btn.label,
+              getAttribute: async (attr: string) =>
+                attr === 'href' ? (btn.href ?? null) : null,
+              click: async () => {
+                clickedLabels.push(btn.label);
+                if (opts.tabDomTexts?.[btn.label]) {
+                  activeDomText = opts.tabDomTexts[btn.label];
+                }
+              },
+            };
+          },
+        };
+      },
+    };
+
+    return {
+      page: fakePage as unknown as Page,
+      state: {
+        get routedCount() {
+          return routedHandlers.length;
+        },
+        get routedHandlers() {
+          return routedHandlers;
+        },
+        get unroutedCount() {
+          return unroutedHandlers.length;
+        },
+        get remainingResponseListeners() {
+          return responseListeners.size;
+        },
+        get remainingPageListeners() {
+          return pageListeners.size;
+        },
+        get clickedLabels() {
+          return clickedLabels;
+        },
+        get popupClosed() {
+          return popupClosed;
+        },
+      },
+    };
+  }
+
+  it('extractDishesFromJsonPayload and collectPageMenuOutcome capture JSON, popups, <=6 tabs, media/font blocking, and clean up listeners', async () => {
+    assert.equal(typeof fetchWithPlaywright, 'function');
+
+    // Cyclic object safety + nested sections + cents/priceMoney extraction
+    const cyclicNode: Record<string, unknown> = { name: 'Cyclic' };
+    cyclicNode.self = cyclicNode;
+    const jsonPayload = {
+      categories: [
+        {
+          name: 'Noodle Soups',
+          items: [
+            { name: 'Pho Tai', price: 1650, description: 'Rare steak rice noodle soup' },
+            { name: 'Pho Bo Vien', priceMoney: { amount: 1595 }, description: 'Beef meatball noodle soup' },
+            { name: 'Bun Bo Hue', formattedPrice: '$18.25', description: 'Spicy central Vietnamese beef soup' },
+            { itemName: 'Com Tam Suon', price: 19.5, description: 'Grilled pork chop broken rice' },
+            { name: 'Bun Rieu', basePrice: 1750, shortDescription: 'Crab and tomato vermicelli soup' },
+          ],
+        },
+      ],
+    };
+    const cyclicPayload = {
+      ...jsonPayload,
+      extra: cyclicNode,
+    };
+    const extracted = extractDishesFromJsonPayload(cyclicPayload);
+    assert.ok(extracted.some((l) => l === '\n## Noodle Soups'));
+    assert.ok(extracted.some((l) => l.includes('Pho Tai — $16.50')));
+    assert.ok(extracted.some((l) => l.includes('Pho Bo Vien — $15.95')));
+    assert.ok(extracted.some((l) => l.includes('Com Tam Suon — $19.50')));
+
+    // Default blockMediaAndFonts=true registers route blocking media/font and cleans up all listeners
+    const mock1 = createMockPlaywrightPage({
+      initialUrl: 'https://pho-demo.example.com/',
+      html: '<html><body><a href="/dinner-menu.pdf">PDF</a><a href="https://order.toasttab.com/online/pho-demo">Order</a></body></html>',
+      domText: 'Pho Demo\nAppetizers\nImperial Rolls $9.50',
+      buttons: [
+        { label: 'Wine List' }, // skipped by filter
+        { label: 'Lunch' },
+        { label: 'Dinner' },
+        { label: 'Menu' },
+        { label: 'Dessert' },
+        { label: 'Order Now' },
+        { label: 'Full Menu' },
+        { label: 'View Menu' },
+        { label: 'Ordering' }, // beyond maxClicks=6
+      ],
+      tabDomTexts: {
+        Lunch: 'Pho Demo\nLunch Pho $14.00',
+        Dinner: 'Pho Demo\nDinner Ribeye Pho $21.00',
+      },
+      jsonResponses: [
+        {
+          url: 'https://www.google-analytics.com/collect',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(jsonPayload),
+        },
+        {
+          url: 'https://api.pho-demo.example.com/menu.json',
+          headers: { 'content-type': 'application/json; charset=utf-8' },
+          body: JSON.stringify(jsonPayload),
+        },
+      ],
+      popupUrl: 'https://squareup.com/store/pho-demo',
+    });
+
+    const outcome = await collectPageMenuOutcome(
+      mock1.page,
+      'https://pho-demo.example.com/',
+      { settleMs: 0, skipSsrfCheck: true },
+    );
+
+    assert.equal(outcome.finalUrl, 'https://pho-demo.example.com/');
+    assert.match(outcome.renderedText, /Imperial Rolls \$9\.50/);
+    assert.match(outcome.renderedText, /--- TAB: Lunch ---/);
+    assert.match(outcome.renderedText, /Lunch Pho \$14\.00/);
+    assert.match(outcome.interceptedMenuJsonText, /Pho Tai — \$16\.50/);
+    assert.ok(outcome.discoveredPdfUrls.includes('https://pho-demo.example.com/dinner-menu.pdf'));
+    assert.ok(outcome.discoveredMenuUrls.includes('https://order.toasttab.com/online/pho-demo'));
+    assert.ok(outcome.discoveredMenuUrls.includes('https://squareup.com/store/pho-demo'));
+    assert.equal(mock1.state.popupClosed, true);
+    assert.ok(mock1.state.clickedLabels.length <= 6);
+    assert.equal(mock1.state.clickedLabels.includes('Wine List'), false);
+    assert.equal(mock1.state.clickedLabels.includes('Ordering'), false);
+
+    // Media/font route handler attached and aborts media/font while continuing document
+    assert.equal(mock1.state.routedCount, 1);
+    const routeActions: string[] = [];
+    await mock1.state.routedHandlers[0].handler({
+      request: () => ({ resourceType: () => 'media' }),
+      abort: async () => routeActions.push('abort:media'),
+      continue: async () => routeActions.push('continue:media'),
+    });
+    await mock1.state.routedHandlers[0].handler({
+      request: () => ({ resourceType: () => 'font' }),
+      abort: async () => routeActions.push('abort:font'),
+      continue: async () => routeActions.push('continue:font'),
+    });
+    await mock1.state.routedHandlers[0].handler({
+      request: () => ({ resourceType: () => 'document' }),
+      abort: async () => routeActions.push('abort:document'),
+      continue: async () => routeActions.push('continue:document'),
+    });
+    assert.deepEqual(routeActions, ['abort:media', 'abort:font', 'continue:document']);
+
+    // Listener cleanup verified in finally
+    assert.equal(mock1.state.remainingResponseListeners, 0);
+    assert.equal(mock1.state.remainingPageListeners, 0);
+    assert.equal(mock1.state.unroutedCount, 1);
+
+    // blockMediaAndFonts=false (cloud browser mode) does NOT attach page.route
+    const mock2 = createMockPlaywrightPage({
+      initialUrl: 'https://pho-demo.example.com/',
+      html: '<html><body></body></html>',
+      domText: 'Pho Demo $15.00',
+    });
+    await collectPageMenuOutcome(mock2.page, 'https://pho-demo.example.com/', {
+      settleMs: 0,
+      skipSsrfCheck: true,
+      blockMediaAndFonts: false,
+    });
+    assert.equal(mock2.state.routedCount, 0);
+    assert.equal(mock2.state.remainingResponseListeners, 0);
+    assert.equal(mock2.state.remainingPageListeners, 0);
+  });
+
+  it('works with a vendor-agnostic BaseCloudBrowserProvider subclass inside runCrawlStage with zero Bright Data coupling', async () => {
+    class CustomCloudProvider extends BaseCloudBrowserProvider {
+      public readonly name = 'custom_cloud';
+      public readonly browserTier = 'playwright' as const;
+      public readonly jsonTier = 'playwright_json' as const;
+      public readonly missTag = 'custom_cloud_miss';
+
+      protected override async resolveEndpointImpl(): Promise<ResolvedCloudBrowserEndpoint> {
+        return { wsEndpoint: 'wss://custom-user:custom-secret@cloud.example.invalid:9222' };
+      }
+
+      protected override classifyProviderError(err: unknown): CloudBrowserErrorKind {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/auth_401/.test(msg)) return 'auth_quota';
+        if (/temp_timeout/.test(msg)) return 'transient';
+        return 'other';
+      }
+    }
+
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r2-custom-'));
+    const dbPath = path.join(tmpDir, 'menus.db');
+    try {
+      const store = new MenuStore(dbPath);
+      try {
+        const okId = store.upsertRestaurant({
+          external_id: 'custom-ok',
+          name: 'Custom Cloud Bistro',
+          city: 'SAN JOSE',
+          website_url: 'https://custom-bistro.example.com/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(okId, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(okId, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        const missId = store.upsertRestaurant({
+          external_id: 'custom-miss',
+          name: 'Custom Cloud Still Blocked',
+          city: 'SAN JOSE',
+          website_url: 'https://still-blocked.example.com/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(missId, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(missId, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        let browserClosedCount = 0;
+        const provider = new CustomCloudProvider({
+          maxSessions: 5,
+          skipSsrfCheck: true,
+          skipRobots: true,
+          sleepFn: async () => {},
+          connectOverCDP: async () =>
+            ({
+              contexts: () => [],
+              newContext: async () => ({
+                newPage: async () => ({}) as Page,
+                close: async () => {},
+              }),
+              close: async () => {
+                browserClosedCount++;
+              },
+            }) as unknown as Browser,
+          collectPageFn: async (_page, targetUrl) => {
+            if (targetUrl.includes('still-blocked')) {
+              throw new CrawlBlockedError('blocked_waf', 'Cloudflare challenge persisted');
+            }
+            return {
+              finalUrl: targetUrl,
+              renderedText: 'Fallback DOM text',
+              interceptedMenuJsonText:
+                '## Chef Specials\n' +
+                Array.from({ length: 18 }, (_, idx) => `Signature Dish ${idx + 1} — $${12 + idx}.00`).join('\n'),
+              html: '<html><body></body></html>',
+              discoveredPdfUrls: [],
+              discoveredImageUrls: [],
+              discoveredMenuUrls: [],
+            };
+          },
+        });
+
+        const budget = new BudgetTracker(50, 0);
+        const summary = await runCrawlStage(store, budget, {
+          onlyWaf: true,
+          cloudBrowserProvider: provider,
+          concurrency: 1,
+        });
+
+        assert.equal(summary.processed, 2);
+        assert.equal(summary.succeeded, 1);
+        assert.equal(summary.failed, 1);
+        assert.equal(summary.brightDataSessionsUsed, 2);
+        assert.equal(summary.brightDataRecovered, 1);
+        assert.equal(browserClosedCount, 2);
+
+        const okRow = store.getRestaurantById(okId)!;
+        assert.equal(okRow.crawl_status, 'crawled');
+        const okSnaps = store.getSnapshotsForRestaurant(okId);
+        assert.equal(okSnaps.length, 1);
+        assert.equal(okSnaps[0].fetch_tier, 'playwright_json'); // provider.jsonTier
+
+        const missRow = store.getRestaurantById(missId)!;
+        assert.equal(missRow.crawl_status, 'failed');
+        assert.match(missRow.error_reason ?? '', /^blocked_waf: custom_cloud_miss /);
+
+        // Re-running with custom provider skips the tagged custom_cloud_miss row
+        const rerun = store.getRestaurantsForStage('crawl', {
+          onlyWaf: true,
+          wafMissTag: provider.missTag,
+        });
+        assert.equal(rerun.length, 0);
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('resolves Bright Data Design A (WSS), Design B (API key + credentials.json + cache), and redacts secrets in errors and logs', async () => {
+    clearBrightDataEndpointCache();
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-bd-creds-'));
+    const credsPath = path.join(tmpDir, 'credentials.json');
+    try {
+      // Design A
+      const wssRes = await resolveBrightDataCdpEndpoint({
+        wss: 'wss://brd-customer-cust1-zone-b1:SuperSecretPass!99@brd.superproxy.io:9222',
+      });
+      assert.equal(
+        wssRes.wsEndpoint,
+        'wss://brd-customer-cust1-zone-b1:SuperSecretPass!99@brd.superproxy.io:9222',
+      );
+      assert.ok(wssRes.secretsToRedact?.includes('SuperSecretPass!99'));
+
+      // Design B via API key + in-memory cache
+      let fetchCount = 0;
+      const apiCalls: string[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        fetchCount++;
+        const url = String(input);
+        apiCalls.push(url);
+        assert.equal(
+          (init?.headers as Record<string, string>)?.Authorization,
+          'Bearer bd_api_secret_12345',
+        );
+        if (url.endsWith('/status')) {
+          return new Response(JSON.stringify({ customer: 'hl_998877' }), { status: 200 });
+        }
+        if (url.endsWith('/zone/get_active_zones')) {
+          return new Response(
+            JSON.stringify([
+              { name: 'serp_zone', type: 'serp' },
+              { name: 'browser_us_zone', type: 'browser_api' },
+            ]),
+            { status: 200 },
+          );
+        }
+        if (url.includes('/zone/passwords?zone=browser_us_zone')) {
+          return new Response(JSON.stringify({ passwords: ['ZoneSecretPass77'] }), {
+            status: 200,
+          });
+        }
+        return new Response('Not found', { status: 404 });
+      };
+
+      const designB1 = await resolveBrightDataCdpEndpoint({
+        apiKey: 'bd_api_secret_12345',
+        country: 'us',
+        fetchImpl: mockFetch,
+      });
+      assert.equal(
+        designB1.wsEndpoint,
+        'wss://brd-customer-hl_998877-zone-browser_us_zone-country-us:ZoneSecretPass77@brd.superproxy.io:9222',
+      );
+      assert.equal(fetchCount, 3);
+      assert.ok(designB1.secretsToRedact?.includes('bd_api_secret_12345'));
+      assert.ok(designB1.secretsToRedact?.includes('ZoneSecretPass77'));
+
+      // Second call uses in-memory cache (still 3 total fetches)
+      const designB2 = await resolveBrightDataCdpEndpoint({
+        apiKey: 'bd_api_secret_12345',
+        country: 'us',
+        fetchImpl: mockFetch,
+      });
+      assert.equal(designB2.wsEndpoint, designB1.wsEndpoint);
+      assert.equal(fetchCount, 3);
+
+      // Design B via credentials.json fallback
+      fs.writeFileSync(
+        credsPath,
+        JSON.stringify({ api_key: 'cli_cred_key_54321' }),
+        'utf8',
+      );
+      let sawCliKey = false;
+      const cliFetch: typeof fetch = async (input, init) => {
+        const auth = (init?.headers as Record<string, string>)?.Authorization ?? '';
+        if (auth === 'Bearer cli_cred_key_54321') sawCliKey = true;
+        const url = String(input);
+        if (url.endsWith('/status')) return new Response(JSON.stringify({ customer_id: 'cli_cust' }), { status: 200 });
+        if (url.endsWith('/zone/get_active_zones')) {
+          return new Response(JSON.stringify({ zones: [{ name: 'cli_browser', type: 'browser_api' }] }), { status: 200 });
+        }
+        return new Response(JSON.stringify(['CliZonePass88']), { status: 200 });
+      };
+      const prevEnvKey = process.env.BRIGHTDATA_API_KEY;
+      const prevEnvWss = process.env.BRIGHTDATA_BROWSER_WSS;
+      try {
+        delete process.env.BRIGHTDATA_API_KEY;
+        delete process.env.BRIGHTDATA_BROWSER_WSS;
+        const cliResolved = await resolveBrightDataCdpEndpoint({
+          credentialsPath: credsPath,
+          fetchImpl: cliFetch,
+          bypassCache: true,
+        });
+        assert.equal(sawCliKey, true);
+        assert.match(cliResolved.wsEndpoint, /^wss:\/\/brd-customer-cli_cust-zone-cli_browser-country-us:CliZonePass88@/);
+      } finally {
+        if (prevEnvKey !== undefined) process.env.BRIGHTDATA_API_KEY = prevEnvKey;
+        if (prevEnvWss !== undefined) process.env.BRIGHTDATA_BROWSER_WSS = prevEnvWss;
+      }
+
+      // Secret redaction utility + provider logs + thrown errors
+      const scrubbed = redactSecrets(
+        'Failed wss://brd-customer-c:MyRawPass123@brd.superproxy.io:9222 with key MyApiKey999',
+        ['MyApiKey999', 'MyRawPass123'],
+      );
+      assert.equal(scrubbed.includes('MyRawPass123'), false);
+      assert.equal(scrubbed.includes('MyApiKey999'), false);
+      assert.match(scrubbed, /wss:\/\/brd-customer-c:\*\*\*@brd\.superproxy\.io:9222/);
+
+      const progressLogs: string[] = [];
+      const provider = new BrightDataBrowserProvider({
+        wss: 'wss://brd-customer-c1-zone-z1:TopSecretWssPw@brd.superproxy.io:9222',
+        skipSsrfCheck: true,
+        skipRobots: true,
+        sleepFn: async () => {},
+        onProgress: (m) => progressLogs.push(m),
+        connectOverCDP: async () => {
+          throw new Error(
+            'no_free_workers connecting wss://brd-customer-c1-zone-z1:TopSecretWssPw@brd.superproxy.io:9222',
+          );
+        },
+      });
+      await assert.rejects(
+        () =>
+          provider.fetch(
+            'https://waf-site.example.com/',
+            new DomainRateLimiter(0),
+            new RobotsCache(),
+          ),
+        (err: unknown) => {
+          assert.ok(err instanceof CloudBrowserFetchError);
+          assert.equal(err.cdpSessionRan, false);
+          assert.equal(err.message.includes('TopSecretWssPw'), false);
+          return true;
+        },
+      );
+      assert.ok(progressLogs.length >= 1);
+      for (const line of progressLogs) {
+        assert.equal(line.includes('TopSecretWssPw'), false);
+      }
+    } finally {
+      clearBrightDataEndpointCache();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('enforces pre-session SSRF/robots checks, concurrency <= 2, maxSessions cap, transient retry once, and auth/quota circuit breaker', async () => {
+    assert.equal(BrightDataSessionBudget, CloudBrowserSessionBudget);
+    assert.equal(classifyBrightDataError(new Error('no_free_workers')), 'transient');
+    assert.equal(classifyBrightDataError(new Error('Timeout 60000ms exceeded')), 'transient');
+    assert.equal(classifyBrightDataError(new Error('worker_disconnect')), 'transient');
+    assert.equal(classifyBrightDataError(new Error('HTTP 401 unauthorized')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('HTTP 403 forbidden')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('407 Proxy Authentication Required')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('zone_not_found')), 'auth_quota');
+
+    // 1. Pre-session SSRF (127.0.0.1) & robots.txt disallow happen BEFORE consuming a session slot
+    let cdpCalled = 0;
+    const guardProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 5,
+      connectOverCDP: async () => {
+        cdpCalled++;
+        throw new Error('should not be called');
+      },
+    });
+    const rl = new DomainRateLimiter(0);
+    const disallowRobots = {
+      isAllowed: async () => false,
+    } as unknown as RobotsCache;
+
+    await assert.rejects(
+      () => guardProvider.fetch('http://127.0.0.1/menu', rl, disallowRobots),
+      (err: unknown) => err instanceof CrawlBlockedError && err.taxonomy === 'ssrf_blocked',
+    );
+    assert.equal(guardProvider.sessionsUsed, 0);
+    assert.equal(cdpCalled, 0);
+
+    const dnsMock = mock.method(dns, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]);
+    try {
+      await assert.rejects(
+        () => guardProvider.fetch('https://robots-blocked.example.com/menu', rl, disallowRobots),
+        (err: unknown) => err instanceof CrawlBlockedError && err.taxonomy === 'blocked_robots',
+      );
+      assert.equal(guardProvider.sessionsUsed, 0);
+      assert.equal(cdpCalled, 0);
+    } finally {
+      dnsMock.mock.restore();
+    }
+
+    // 2. Concurrency capped at 2 via AsyncSemaphore
+    let active = 0;
+    let maxActive = 0;
+    const concProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 10,
+      concurrency: 2,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      connectOverCDP: async () =>
+        ({
+          contexts: () => [],
+          newContext: async () => ({
+            newPage: async () => ({}) as Page,
+            close: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as Browser,
+      collectPageFn: async (_page, targetUrl) => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        await new Promise((r) => setTimeout(r, 20));
+        active--;
+        return {
+          finalUrl: targetUrl,
+          renderedText: 'Pho $15.00\nBun Bo Hue $17.00\nCom Tam $18.00\n' + 'x'.repeat(200),
+          interceptedMenuJsonText: '',
+          html: '<html></html>',
+          discoveredPdfUrls: [],
+          discoveredImageUrls: [],
+          discoveredMenuUrls: [],
+        };
+      },
+    });
+    await Promise.all(
+      Array.from({ length: 5 }, (_, i) =>
+        concProvider.fetch(`https://site-${i}.example.com/`, rl, new RobotsCache()),
+      ),
+    );
+    assert.equal(maxActive, 2);
+    assert.equal(concProvider.sessionsUsed, 5);
+
+    // 3. Transient retry once succeeds on 2nd connect attempt without double-consuming session slot
+    let attempts = 0;
+    const retryProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 5,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      retryBackoffMs: 0,
+      sleepFn: async () => {},
+      connectOverCDP: async () => {
+        attempts++;
+        if (attempts === 1) {
+          throw new Error('no_free_workers');
+        }
+        return {
+          contexts: () => [],
+          newContext: async () => ({
+            newPage: async () => ({}) as Page,
+            close: async () => {},
+          }),
+          close: async () => {},
+        } as unknown as Browser;
+      },
+      collectPageFn: async (_page, targetUrl) => ({
+        finalUrl: targetUrl,
+        renderedText: 'Recovered Menu $14.00\nDish 2 $15.00\nDish 3 $16.00\n' + 'a'.repeat(200),
+        interceptedMenuJsonText: '',
+        html: '<html></html>',
+        discoveredPdfUrls: [],
+        discoveredImageUrls: [],
+        discoveredMenuUrls: [],
+      }),
+    });
+    const retriedOutcome = await retryProvider.fetch('https://retry.example.com/', rl, new RobotsCache());
+    assert.equal(attempts, 2);
+    assert.equal(retryProvider.sessionsUsed, 1);
+    assert.match(retriedOutcome.renderedText, /Recovered Menu/);
+
+    // 4. Auth/quota error (401/403/407/zone_not_found) fails fast (no retry) and trips authHalted
+    for (const authErrMsg of ['HTTP 401', 'HTTP 403', '407 Proxy Auth', 'zone_not_found']) {
+      let authAttempts = 0;
+      let retrySleepCalls = 0;
+      const authProvider = new BrightDataBrowserProvider({
+        wss: 'wss://u:p@brd.superproxy.io:9222',
+        maxSessions: 5,
+        skipSsrfCheck: true,
+        skipRobots: true,
+        sleepFn: async () => {
+          retrySleepCalls++;
+        },
+        connectOverCDP: async () => {
+          authAttempts++;
+          throw new Error(authErrMsg);
+        },
+      });
+      await assert.rejects(
+        () => authProvider.fetch('https://auth-err.example.com/', rl, new RobotsCache()),
+        (err: unknown) => err instanceof CloudBrowserAuthError,
+      );
+      assert.equal(authAttempts, 1);
+      assert.equal(retrySleepCalls, 0);
+      assert.equal(authProvider.authHalted, true);
+      assert.equal(authProvider.canAttempt(), false);
+
+      // Subsequent fetch throws CloudBrowserAuthError immediately without consuming session
+      await assert.rejects(
+        () => authProvider.fetch('https://auth-err-2.example.com/', rl, new RobotsCache()),
+        (err: unknown) => err instanceof CloudBrowserAuthError,
+      );
+      assert.equal(authProvider.sessionsUsed, 1);
+    }
+
+    // 5. Session cap halts runCrawlStage early and preserves untouched spots as plain blocked_waf
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r2-cap-'));
+    try {
+      const store = new MenuStore(path.join(tmpDir, 'menus.db'));
+      try {
+        const ids: number[] = [];
+        const capDomains = ['alpha-cafe', 'beta-bistro', 'gamma-grill', 'delta-pho'];
+        for (let i = 0; i < capDomains.length; i++) {
+          const id = store.upsertRestaurant({
+            external_id: `cap-${i}`,
+            name: capDomains[i].replace('-', ' ').toUpperCase(),
+            city: 'SAN JOSE',
+            website_url: `https://${capDomains[i]}.test/`,
+            source_type: 'official_site',
+          });
+          store.updateRestaurantCrawlStatus(id, 'failed', 'blocked_waf: Cloudflare 403');
+          store.updateJob(id, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+          ids.push(id);
+        }
+
+        const cappedProvider = new BrightDataBrowserProvider({
+          wss: 'wss://u:p@brd.superproxy.io:9222',
+          maxSessions: 2,
+          skipSsrfCheck: true,
+          skipRobots: true,
+          connectOverCDP: async () =>
+            ({
+              contexts: () => [],
+              newContext: async () => ({
+                newPage: async () => ({}) as Page,
+                close: async () => {},
+              }),
+              close: async () => {},
+            }) as unknown as Browser,
+          collectPageFn: async (_page, targetUrl) => ({
+            finalUrl: targetUrl,
+            renderedText: 'Pho $15.00\nBun $16.00\nCom $17.00\n' + 'z'.repeat(200),
+            interceptedMenuJsonText: '',
+            html: '<html></html>',
+            discoveredPdfUrls: [],
+            discoveredImageUrls: [],
+            discoveredMenuUrls: [],
+          }),
+        });
+
+        const summary = await runCrawlStage(store, new BudgetTracker(50, 0), {
+          onlyWaf: true,
+          cloudBrowserProvider: cappedProvider,
+          concurrency: 1,
+        });
+        assert.equal(summary.brightDataSessionsUsed, 2);
+        assert.equal(summary.brightDataRecovered, 2);
+        assert.equal(summary.stoppedAtBrightDataCap, true);
+
+        assert.equal(store.getRestaurantById(ids[0])!.crawl_status, 'crawled');
+        assert.equal(store.getRestaurantById(ids[1])!.crawl_status, 'crawled');
+        // Untouched spots remain plain blocked_waf without brightdata_miss
+        for (const untouchedId of [ids[2], ids[3]]) {
+          const r = store.getRestaurantById(untouchedId)!;
+          assert.equal(r.crawl_status, 'failed');
+          assert.equal(r.error_reason, 'blocked_waf: Cloudflare 403');
+        }
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('follows up to 2 same-origin sub-links in 1 CDP session and hands off cross-origin discoveredMenuUrls through local Tier 1/2 up to 2 cloud sessions per restaurant', async () => {
+    // Part A: Same-origin sub-link hops (<= 2) inside 1 CDP session
+    const visitedInSession: string[] = [];
+    const sameOriginProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 5,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      connectOverCDP: async () =>
+        ({
+          contexts: () => [],
+          newContext: async () => ({
+            newPage: async () => ({}) as Page,
+            close: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as Browser,
+      collectPageFn: async (_page, targetUrl) => {
+        visitedInSession.push(targetUrl);
+        if (targetUrl === 'https://pho-home.example.com/') {
+          return {
+            finalUrl: 'https://pho-home.example.com/',
+            renderedText: 'Welcome to Pho Home (only 1 price $9.00)',
+            interceptedMenuJsonText: '',
+            html: `
+              <html><body>
+                <a href="/menu-lunch">Lunch Menu</a>
+                <a href="/menu-dinner">Dinner Menu</a>
+                <a href="/order">Order</a>
+                <a href="https://order.toasttab.com/online/pho-home">Toast Online</a>
+              </body></html>
+            `,
+            discoveredPdfUrls: [],
+            discoveredImageUrls: [],
+            discoveredMenuUrls: ['https://order.toasttab.com/online/pho-home'],
+          };
+        }
+        return {
+          finalUrl: targetUrl,
+          renderedText: `${targetUrl} Dish A $14.00\nDish B $15.00\nDish C $16.00`,
+          interceptedMenuJsonText: '',
+          html: '<html></html>',
+          discoveredPdfUrls: [],
+          discoveredImageUrls: [],
+          discoveredMenuUrls: [],
+        };
+      },
+    });
+
+    const sameOriginOutcome = await sameOriginProvider.fetch(
+      'https://pho-home.example.com/',
+      new DomainRateLimiter(0),
+      new RobotsCache(),
+    );
+    assert.equal(sameOriginProvider.sessionsUsed, 1);
+    assert.deepEqual(visitedInSession, [
+      'https://pho-home.example.com/',
+      'https://pho-home.example.com/menu-lunch',
+      'https://pho-home.example.com/menu-dinner',
+    ]);
+    assert.match(sameOriginOutcome.renderedText, /menu-lunch Dish A \$14\.00/);
+    assert.match(sameOriginOutcome.renderedText, /menu-dinner Dish A \$14\.00/);
+    assert.deepEqual(sameOriginOutcome.discoveredMenuUrls, [
+      'https://order.toasttab.com/online/pho-home',
+    ]);
+
+    // Part B: Cross-origin discoveredMenuUrls tries local Tier 1/2 first, escalates to 2nd cloud session on blocked_waf, capped at 2 sessions/restaurant
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r2-cross-'));
+    const dnsMock = mock.method(dns, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]);
+    const localFetchAttempts: string[] = [];
+    const fetchMock = mock.method(
+      globalThis,
+      'fetch',
+      async (input: string | URL | Request) => {
+        const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.endsWith('/robots.txt')) {
+          return new Response('', { status: 404 });
+        }
+        localFetchAttempts.push(url);
+        if (url.includes('orders-blocked.test')) {
+          return new Response('<html><title>Attention Required! | Cloudflare</title></html>', {
+            status: 403,
+            headers: { 'content-type': 'text/html' },
+          });
+        }
+        return new Response('Not Found', { status: 404 });
+      },
+    );
+
+    try {
+      const store = new MenuStore(path.join(tmpDir, 'menus.db'));
+      try {
+        const restId = store.upsertRestaurant({
+          external_id: 'cross-origin-waf',
+          name: 'Cross Origin Bistro',
+          city: 'SAN JOSE',
+          website_url: 'https://primary-waf.test/',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(restId, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(restId, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        const cdpTargets: string[] = [];
+        const crossProvider = new BrightDataBrowserProvider({
+          wss: 'wss://u:p@brd.superproxy.io:9222',
+          maxSessions: 5,
+          connectOverCDP: async () =>
+            ({
+              contexts: () => [],
+              newContext: async () => ({
+                newPage: async () => ({}) as Page,
+                close: async () => {},
+              }),
+              close: async () => {},
+            }) as unknown as Browser,
+          collectPageFn: async (_page, targetUrl) => {
+            cdpTargets.push(targetUrl);
+            if (targetUrl === 'https://primary-waf.test/') {
+              // Thin landing page pointing to two cross-origin ordering URLs
+              return {
+                finalUrl: targetUrl,
+                renderedText: 'Order online via our partner.',
+                interceptedMenuJsonText: '',
+                html: '<html><body><a href="https://orders-blocked.test/menu">Order</a><a href="https://orders-third.test/menu">Order 2</a></body></html>',
+                discoveredPdfUrls: [],
+                discoveredImageUrls: [],
+                discoveredMenuUrls: [
+                  'https://orders-blocked.test/menu',
+                  'https://orders-third.test/menu',
+                ],
+              };
+            }
+            // 2nd cloud session on cross-origin link yields rich JSON menu (>= 250 chars)
+            return {
+              finalUrl: targetUrl,
+              renderedText: 'Cross-origin menu DOM',
+              interceptedMenuJsonText:
+                '## Cross Origin Menu\n' +
+                Array.from({ length: 16 }, (_, idx) => `House Special ${idx + 1} — $${14 + idx}.00`).join('\n'),
+              html: '<html></html>',
+              discoveredPdfUrls: [],
+              discoveredImageUrls: [],
+              discoveredMenuUrls: [],
+            };
+          },
+        });
+
+        const summary = await runCrawlStage(store, new BudgetTracker(50, 0), {
+          onlyWaf: true,
+          cloudBrowserProvider: crossProvider,
+          concurrency: 1,
+        });
+
+        // Local Tier 1 tried on cross-origin link BEFORE escalating to 2nd cloud session
+        assert.ok(localFetchAttempts.includes('https://orders-blocked.test/menu'));
+        assert.deepEqual(cdpTargets, [
+          'https://primary-waf.test/',
+          'https://orders-blocked.test/menu',
+        ]);
+        assert.equal(summary.brightDataSessionsUsed, 2);
+        assert.equal(summary.brightDataRecovered, 1);
+
+        const snaps = store.getSnapshotsForRestaurant(restId);
+        assert.equal(snaps.length, 1);
+        assert.equal(snaps[0].fetch_tier, 'brightdata_json');
+      } finally {
+        store.close();
+      }
+    } finally {
+      fetchMock.mock.restore();
+      dnsMock.mock.restore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('--only-waf orders by priority_score ahead of overture_id, respects minPriority, handles recovery/chain_clone/brightdata_miss, and supports serpapi_backfill minPriority', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r2-onlywaf-'));
+    try {
+      const store = new MenuStore(path.join(tmpDir, 'menus.db'));
+      try {
+        // 1. High priority_score WITHOUT overture_id should beat lower priority_score WITH overture_id
+        const idHighPrioNoOverture = store.upsertRestaurant({
+          external_id: 'waf-high-prio',
+          overture_id: null,
+          name: 'Reddit Favorite Spot',
+          city: 'SAN JOSE',
+          website_url: 'https://reddit-fav.test/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(idHighPrioNoOverture, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(idHighPrioNoOverture, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateRestaurantPriorities([
+          { restaurantId: idHighPrioNoOverture, priorityScore: 25.5, redditThreadCount: 8 },
+        ]);
+
+        // 2. Sibling of #1 sharing brand + domain -> should $0 chain_clone after #1 recovers!
+        const idSibling = store.upsertRestaurant({
+          external_id: 'waf-sibling',
+          overture_id: null,
+          name: 'Reddit Favorite Spot',
+          city: 'SUNNYVALE',
+          website_url: 'https://reddit-fav.test/sunnyvale',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(idSibling, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(idSibling, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateRestaurantPriorities([
+          { restaurantId: idSibling, priorityScore: 10.0, redditThreadCount: 3 },
+        ]);
+
+        // 3. Lower priority WITH overture_id (priority 5.0)
+        const idOvertureLower = store.upsertRestaurant({
+          external_id: 'waf-overture-low',
+          overture_id: 'ov-123',
+          name: 'Overture Lower Prio',
+          city: 'SAN JOSE',
+          website_url: 'https://overture-low.test/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(idOvertureLower, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(idOvertureLower, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateRestaurantPriorities([
+          { restaurantId: idOvertureLower, priorityScore: 5.0, redditThreadCount: 2 },
+        ]);
+
+        // 4. Below minPriority=4 (priority 1.0) -> excluded when minPriority: 4
+        const idBelowMin = store.upsertRestaurant({
+          external_id: 'waf-below-min',
+          overture_id: 'ov-999',
+          name: 'Below Min Spot',
+          city: 'SAN JOSE',
+          website_url: 'https://below-min.test/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(idBelowMin, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(idBelowMin, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateRestaurantPriorities([
+          { restaurantId: idBelowMin, priorityScore: 1.0, redditThreadCount: 1 },
+        ]);
+
+        // 5. Transient CDP connect failure (cdpSessionRan=false) -> must NOT get brightdata_miss tag
+        const idConnectFail = store.upsertRestaurant({
+          external_id: 'waf-connect-fail',
+          name: 'Connect Fail Spot',
+          city: 'SAN JOSE',
+          website_url: 'https://connect-fail.test/menu',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(idConnectFail, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(idConnectFail, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateRestaurantPriorities([
+          { restaurantId: idConnectFail, priorityScore: 4.5, redditThreadCount: 1 },
+        ]);
+
+        // Verify exact queue order with minPriority=4
+        const selected = store.getRestaurantsForStage('crawl', {
+          onlyWaf: true,
+          wafMissTag: 'brightdata_miss',
+          minPriority: 4,
+        });
+        assert.deepEqual(
+          selected.map((r) => r.id),
+          [idHighPrioNoOverture, idSibling, idOvertureLower, idConnectFail],
+        );
+
+        // Pre-mark extract job as 'done' on idHighPrioNoOverture to prove recovery resets extract -> 'pending'
+        store.updateJob(idHighPrioNoOverture, 'extract', 'done');
+
+        let cdpCallIdx = 0;
+        const provider = new BrightDataBrowserProvider({
+          wss: 'wss://u:p@brd.superproxy.io:9222',
+          maxSessions: 10,
+          skipSsrfCheck: true,
+          skipRobots: true,
+          retryBackoffMs: 0,
+          sleepFn: async () => {},
+          connectOverCDP: async () => {
+            cdpCallIdx++;
+            // #1: idHighPrioNoOverture (call 1)
+            // #2: idSibling -> $0 chain_clone (no CDP!)
+            // #3: idOvertureLower (call 2)
+            // #4: idConnectFail (calls 3 & 4 -> transient connect failure, cdpSessionRan=false)
+            if (cdpCallIdx >= 3) {
+              throw new Error('worker_disconnect during CDP connect');
+            }
+            return {
+              contexts: () => [],
+              newContext: async () => ({
+                newPage: async () => ({}) as Page,
+                close: async () => {},
+              }),
+              close: async () => {},
+            } as unknown as Browser;
+          },
+          collectPageFn: async (_page, targetUrl) => {
+            if (targetUrl.includes('overture-low')) {
+              throw new CrawlBlockedError('blocked_waf', 'Still challenged by Cloudflare');
+            }
+            return {
+              finalUrl: targetUrl,
+              renderedText:
+                '## Pho Menu\n' +
+                'Pho Dac Biet $17.50 — House special beef noodle soup with brisket and tendon\n' +
+                'Pho Tai $15.50 — Eye of round rare steak beef noodle soup\n' +
+                'Cha Gio $9.50 — Crispy pork and taro imperial rolls\n' +
+                'Banh Mi Thit Nuong $11.00 — Grilled pork Vietnamese baguette',
+              interceptedMenuJsonText: '',
+              html: '<html></html>',
+              discoveredPdfUrls: [],
+              discoveredImageUrls: [],
+              discoveredMenuUrls: [],
+            };
+          },
+        });
+
+        const summary = await runCrawlStage(store, new BudgetTracker(50, 0), {
+          onlyWaf: true,
+          minPriority: 4,
+          cloudBrowserProvider: provider,
+          concurrency: 1,
+        });
+
+        assert.equal(summary.processed, 4);
+        assert.equal(summary.succeeded, 2); // #1 recovered + #2 chain_clone
+        assert.equal(summary.clonedFromSibling, 1);
+        assert.equal(summary.brightDataSessionsUsed, 3); // #1, #3, #4 (sibling skipped CDP)
+        assert.equal(summary.brightDataRecovered, 1);
+        assert.equal(summary.byTier['brightdata_browser'], 1);
+        assert.equal(summary.byTier['chain_clone'], 1);
+
+        // #1 recovered: crawl_status='crawled', extract job reset to 'pending'
+        assert.equal(store.getRestaurantById(idHighPrioNoOverture)!.crawl_status, 'crawled');
+        const extractJob1 = store.db
+          .prepare(`SELECT status FROM crawl_jobs WHERE restaurant_id = ? AND stage = 'extract'`)
+          .get(idHighPrioNoOverture) as { status: string };
+        assert.equal(extractJob1.status, 'pending');
+
+        // #2 sibling cloned snapshot with fetch_tier='chain_clone' and extract job='pending'
+        const sibSnaps = store.getSnapshotsForRestaurant(idSibling);
+        assert.equal(sibSnaps.length, 1);
+        assert.equal(sibSnaps[0].fetch_tier, 'chain_clone');
+
+        // #3 CDP ran & failed -> tagged with brightdata_miss
+        const missRow = store.getRestaurantById(idOvertureLower)!;
+        assert.equal(missRow.crawl_status, 'failed');
+        assert.match(missRow.error_reason ?? '', /^blocked_waf: brightdata_miss /);
+
+        // #4 cdpSessionRan === false -> plain blocked_waf preserved (NO brightdata_miss)
+        const connFailRow = store.getRestaurantById(idConnectFail)!;
+        assert.equal(connFailRow.crawl_status, 'failed');
+        assert.equal(connFailRow.error_reason, 'blocked_waf: Cloudflare 403');
+
+        // Verify serpapi_backfill minPriority selection + ordering
+        const serpQueue = store.getRestaurantsForStage('serpapi_backfill', {
+          verifiedOnly: true,
+          minPriority: 4,
+        });
+        assert.deepEqual(
+          serpQueue.map((r) => r.id),
+          [idOvertureLower, idConnectFail],
+        );
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('continues !onlyWaf crawls after cloud browser cap is hit while stopping onlyWaf early', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r2-nonwaf-cont-'));
+    const dnsMock = mock.method(dns, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]);
+    const fetchMock = mock.method(
+      globalThis,
+      'fetch',
+      async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith('/robots.txt')) {
+          return new Response('', { status: 404 });
+        }
+        if (url.includes('waf-cap-r1.test')) {
+          return new Response(
+            '<html><title>Attention Required! | Cloudflare</title></html>',
+            {
+              status: 403,
+              headers: { 'content-type': 'text/html' },
+            },
+          );
+        }
+        if (url.includes('static-ok-r2.test')) {
+          return new Response(
+            `<html><body><h1>Pho Garden Full Menu</h1>
+              <p>Pho Tai — $15.50 — Traditional Vietnamese beef noodle soup with eye of round steak and herbs</p>
+              <p>Pho Dac Biet — $17.50 — House special combination beef noodle soup with brisket, flank, tendon, and meatballs</p>
+              <p>Cha Gio — $9.50 — Crispy fried pork, shrimp, and taro imperial rolls served with lettuce and nuoc cham</p>
+              <p>Banh Mi Thit Nuong — $11.50 — Charbroiled pork baguette with pickled daikon, carrots, cilantro, and jalapeno</p>
+              <p>Bun Thit Nuong — $16.25 — Vermicelli rice noodles topped with grilled lemongrass pork and crispy egg rolls</p>
+              <p>Com Tam Suon Bi Cha — $18.00 — Broken jasmine rice with grilled pork chop, shredded pork skin, and steamed egg cake</p>
+            </body></html>`,
+            {
+              status: 200,
+              headers: { 'content-type': 'text/html; charset=utf-8' },
+            },
+          );
+        }
+        return new Response('Not found', { status: 404 });
+      },
+    );
+
+    try {
+      // 1. !onlyWaf: r1 hits WAF -> maxSessions=0 halts cloud escalation, r2 STILL crawls & succeeds
+      const store = new MenuStore(path.join(tmpDir, 'nonwaf.db'));
+      try {
+        const r1Id = store.upsertRestaurant({
+          external_id: 'nonwaf-r1',
+          name: 'WAF Cap Restaurant',
+          city: 'SAN JOSE',
+          website_url: 'https://waf-cap-r1.test/menu',
+          source_type: 'official_site',
+        });
+        const r2Id = store.upsertRestaurant({
+          external_id: 'nonwaf-r2',
+          name: 'Static Ok Restaurant',
+          city: 'SAN JOSE',
+          website_url: 'https://static-ok-r2.test/menu',
+          source_type: 'official_site',
+        });
+
+        const summary = await runCrawlStage(store, new BudgetTracker(50, 0), {
+          onlyWaf: false,
+          cloudBrowserProvider: new BrightDataBrowserProvider({
+            wss: 'wss://u:p@brd.superproxy.io:9222',
+            maxSessions: 0,
+          }),
+          concurrency: 1,
+        });
+
+        assert.equal(summary.processed, 2);
+        assert.equal(summary.succeeded, 1);
+        assert.equal(summary.failed, 1);
+        assert.equal(summary.stoppedAtBrightDataCap, true);
+
+        const r1 = store.getRestaurantById(r1Id)!;
+        assert.equal(r1.crawl_status, 'failed');
+        assert.match(r1.error_reason ?? '', /^blocked_waf/);
+        assert.equal((r1.error_reason ?? '').includes('brightdata_miss'), false);
+
+        const r2 = store.getRestaurantById(r2Id)!;
+        assert.equal(r2.crawl_status, 'crawled');
+        assert.equal(store.getSnapshotsForRestaurant(r2Id).length, 1);
+      } finally {
+        store.close();
+      }
+
+      // 2. onlyWaf: true with maxSessions=0 stops early without touching remaining WAF rows
+      const wafStore = new MenuStore(path.join(tmpDir, 'onlywaf.db'));
+      try {
+        const w1 = wafStore.upsertRestaurant({
+          external_id: 'waf-stop-1',
+          name: 'WAF Stop One',
+          city: 'SAN JOSE',
+          website_url: 'https://waf-stop-1.test/menu',
+          source_type: 'official_site',
+        });
+        wafStore.updateRestaurantCrawlStatus(w1, 'failed', 'blocked_waf: Cloudflare 403');
+        wafStore.updateJob(w1, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        const w2 = wafStore.upsertRestaurant({
+          external_id: 'waf-stop-2',
+          name: 'WAF Stop Two',
+          city: 'SAN JOSE',
+          website_url: 'https://waf-stop-2.test/menu',
+          source_type: 'official_site',
+        });
+        wafStore.updateRestaurantCrawlStatus(w2, 'failed', 'blocked_waf: Cloudflare 403');
+        wafStore.updateJob(w2, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        const wafSummary = await runCrawlStage(wafStore, new BudgetTracker(50, 0), {
+          onlyWaf: true,
+          cloudBrowserProvider: new BrightDataBrowserProvider({
+            wss: 'wss://u:p@brd.superproxy.io:9222',
+            maxSessions: 0,
+          }),
+          concurrency: 1,
+        });
+
+        assert.equal(wafSummary.processed, 0);
+        assert.equal(wafSummary.stoppedAtBrightDataCap, true);
+        assert.equal(wafStore.getRestaurantById(w1)!.error_reason, 'blocked_waf: Cloudflare 403');
+        assert.equal(wafStore.getRestaurantById(w2)!.error_reason, 'blocked_waf: Cloudflare 403');
+      } finally {
+        wafStore.close();
+      }
+    } finally {
+      fetchMock.mock.restore();
+      dnsMock.mock.restore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('redactSecrets scrubs full passwords containing literal @ in malformed WSS URLs', async () => {
+    const malformed =
+      'Invalid Bright Data WSS URL: wss://brd-customer-c1-zone-z1:p@ss%21@bad host:9222';
+    const scrubbed = redactSecrets(malformed);
+    assert.equal(scrubbed.includes('ss%21'), false);
+    assert.equal(scrubbed.includes('p@ss%21'), false);
+    assert.equal(
+      scrubbed,
+      'Invalid Bright Data WSS URL: wss://brd-customer-c1-zone-z1:***@bad host:9222',
+    );
+
+    await assert.rejects(
+      () =>
+        resolveBrightDataCdpEndpoint({
+          wss: 'wss://brd-customer-c1-zone-z1:p@ss%21@bad host:9222',
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof CloudBrowserAuthError);
+        assert.equal(err.message.includes('ss%21'), false);
+        assert.equal(err.message.includes('p@ss%21'), false);
+        return true;
+      },
+    );
+  });
+
+  it('forwards --min-priority from CLI crawl --use-serpapi and runSerpApiBackfillStage', async () => {
+    const execFileAsync = promisify(execFile);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-cli-serp-prio-'));
+    const dbPath = path.join(tmpDir, 'menus.db');
+    const logPath = path.join(tmpDir, 'serpapi-urls.log');
+
+    try {
+      const store = new MenuStore(dbPath);
+      let highId = 0;
+      let lowId = 0;
+      try {
+        highId = store.upsertRestaurant({
+          external_id: 'cli-serp-high',
+          name: 'Alpha HighSpot',
+          address: '100 Main St',
+          city: 'SAN JOSE',
+          postal_code: '95112',
+          website_url: 'https://alpha-highspot.test/',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(highId, 'failed', 'blocked_waf: 403');
+        store.updateJob(highId, 'crawl', 'failed', 'blocked_waf: 403');
+
+        lowId = store.upsertRestaurant({
+          external_id: 'cli-serp-low',
+          name: 'Beta LowSpot',
+          address: '200 Second St',
+          city: 'SAN JOSE',
+          postal_code: '95112',
+          website_url: 'https://beta-lowspot.test/',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(lowId, 'failed', 'blocked_waf: 403');
+        store.updateJob(lowId, 'crawl', 'failed', 'blocked_waf: 403');
+
+        store.updateRestaurantPriorities([
+          { restaurantId: highId, priorityScore: 15, redditThreadCount: 5 },
+          { restaurantId: lowId, priorityScore: 2, redditThreadCount: 1 },
+        ]);
+
+        // Direct runSerpApiBackfillStage minPriority check
+        const directUrls: string[] = [];
+        await runSerpApiBackfillStage(store, new BudgetTracker(50, 0), {
+          apiKey: 'direct-test-key',
+          minPriority: 10,
+          maxCalls: 5,
+          fetchImpl: async (input) => {
+            directUrls.push(String(input));
+            return new Response('{}', {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          },
+        });
+        assert.ok(directUrls.some((u) => u.includes('Alpha')));
+        assert.equal(directUrls.some((u) => u.includes('Beta')), false);
+
+        // Reset error_reason for CLI subprocess run (since direct run marked serpapi_miss)
+        store.updateRestaurantCrawlStatus(highId, 'failed', 'blocked_waf: 403');
+        store.updateRestaurantCrawlStatus(lowId, 'failed', 'blocked_waf: 403');
+      } finally {
+        store.close();
+      }
+
+      const preloadScript =
+        `import fs from 'node:fs';` +
+        `globalThis.fetch = async (input) => {` +
+        `  const u = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;` +
+        `  if (process.env.SERPAPI_LOG_PATH) fs.appendFileSync(process.env.SERPAPI_LOG_PATH, u + '\\n');` +
+        `  return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } });` +
+        `};`;
+      const preloadUrl = `data:text/javascript;base64,${Buffer.from(preloadScript, 'utf8').toString('base64')}`;
+      const cliPath = path.resolve(
+        path.dirname(fileURLToPath(import.meta.url)),
+        'cli.js',
+      );
+
+      await execFileAsync(
+        process.execPath,
+        [
+          '--import',
+          preloadUrl,
+          cliPath,
+          '--db',
+          dbPath,
+          'crawl',
+          '--use-serpapi',
+          '--min-priority',
+          '10',
+          '--max-serpapi-calls',
+          '5',
+        ],
+        {
+          env: {
+            ...process.env,
+            SERPAPI_API_KEY: 'cli-test-serp-key',
+            SERPAPI_LOG_PATH: logPath,
+          },
+        },
+      );
+
+      const logged = fs.readFileSync(logPath, 'utf8');
+      assert.match(logged, /Alpha\+HighSpot|Alpha%20HighSpot/);
+      assert.equal(/Beta|LowSpot/.test(logged), false);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

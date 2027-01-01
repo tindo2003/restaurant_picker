@@ -363,6 +363,9 @@ export class MenuStore {
       force?: boolean;
       verifiedOnly?: boolean;
       restaurantIds?: number[];
+      onlyWaf?: boolean;
+      wafMissTag?: string;
+      minPriority?: number;
     } = {},
   ): RestaurantRecord[] {
     if (stage === 'serpapi_backfill') {
@@ -383,6 +386,13 @@ export class MenuStore {
       clauses.push('r.is_golden = 1');
     }
 
+    if (options.minPriority !== undefined) {
+      clauses.push('r.priority_score >= ?');
+      params.push(options.minPriority);
+    }
+
+    let orderBySql = 'ORDER BY r.is_golden DESC, r.priority_score DESC, r.id ASC';
+
     if (stage === 'resolve') {
       if (!options.force) {
         if (options.onlyFailed) {
@@ -395,7 +405,16 @@ export class MenuStore {
       clauses.push(
         `(r.website_url IS NOT NULL AND COALESCE(r.source_type, 'official_site') <> 'third_party_marketplace')`,
       );
-      if (!options.force) {
+      if (options.onlyWaf) {
+        clauses.push(`r.crawl_status = 'failed'`);
+        clauses.push(`COALESCE(r.error_reason, '') LIKE 'blocked_waf%'`);
+        if (options.wafMissTag && !options.force) {
+          clauses.push(`COALESCE(r.error_reason, '') NOT LIKE ?`);
+          params.push(`%${options.wafMissTag}%`);
+        }
+        orderBySql =
+          'ORDER BY r.is_golden DESC, r.priority_score DESC, r.overture_id IS NOT NULL DESC, r.id ASC';
+      } else if (!options.force) {
         if (options.onlyFailed) {
           clauses.push(`j.status = 'failed'`);
         } else {
@@ -424,7 +443,7 @@ export class MenuStore {
       FROM restaurants r
       LEFT JOIN crawl_jobs j ON j.restaurant_id = r.id AND j.stage = ?
       ${whereSql}
-      ORDER BY r.is_golden DESC, r.id ASC
+      ${orderBySql}
       ${limitSql}
     `;
 
@@ -474,6 +493,7 @@ export class MenuStore {
       force?: boolean;
       verifiedOnly?: boolean;
       restaurantIds?: number[];
+      minPriority?: number;
     } = {},
   ): RestaurantRecord[] {
     const clauses: string[] = [
@@ -490,6 +510,10 @@ export class MenuStore {
     }
     if (options.onlyGolden) {
       clauses.push('r.is_golden = 1');
+    }
+    if (options.minPriority !== undefined) {
+      clauses.push('r.priority_score >= ?');
+      params.push(options.minPriority);
     }
     if (options.verifiedOnly) {
       clauses.push(
@@ -526,6 +550,7 @@ export class MenuStore {
       ${whereSql}
       ORDER BY
         r.is_golden DESC,
+        r.priority_score DESC,
         CASE
           WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
             OR COALESCE(r.error_reason, '') LIKE 'probe_blocked%'
@@ -546,6 +571,116 @@ export class MenuStore {
     return this.db
       .prepare(sql)
       .all(...params) as unknown as RestaurantRecord[];
+  }
+
+  public resetPriorityScores(): number {
+    const res = this.db
+      .prepare(
+        `UPDATE restaurants
+         SET priority_score = 0,
+             reddit_thread_count = 0,
+             priority_updated_at = NULL`,
+      )
+      .run();
+    return Number(res.changes ?? 0);
+  }
+
+  public updateRestaurantPriorities(
+    updates: Array<{
+      restaurantId: number;
+      priorityScore: number;
+      redditThreadCount: number;
+    }>,
+  ): number {
+    if (updates.length === 0) return 0;
+    return this.runInTransaction(() => {
+      const stmt = this.db.prepare(`
+        UPDATE restaurants
+        SET priority_score = ?,
+            reddit_thread_count = ?,
+            priority_updated_at = datetime('now'),
+            updated_at = datetime('now')
+        WHERE id = ?
+      `);
+      let changed = 0;
+      for (const u of updates) {
+        const res = stmt.run(
+          u.priorityScore,
+          u.redditThreadCount,
+          u.restaurantId,
+        );
+        changed += Number(res.changes ?? 0);
+      }
+      return changed;
+    });
+  }
+
+  public getRestaurantCoverageStats(
+    restaurantIds: number[],
+  ): Map<
+    number,
+    { dishCount: number; mainDishCount: number; snapshotCount: number }
+  > {
+    const result = new Map<
+      number,
+      { dishCount: number; mainDishCount: number; snapshotCount: number }
+    >();
+    const uniqueIds = Array.from(new Set(restaurantIds));
+    if (uniqueIds.length === 0) return result;
+
+    for (const id of uniqueIds) {
+      result.set(id, { dishCount: 0, mainDishCount: 0, snapshotCount: 0 });
+    }
+
+    const chunkSize = 500;
+    for (let i = 0; i < uniqueIds.length; i += chunkSize) {
+      const chunk = uniqueIds.slice(i, i + chunkSize);
+      const placeholders = chunk.map(() => '?').join(',');
+
+      const dishRows = this.db
+        .prepare(
+          `SELECT restaurant_id,
+                  COUNT(*) AS dish_count,
+                  SUM(CASE WHEN is_addon = 0 THEN 1 ELSE 0 END) AS main_dish_count
+           FROM dishes
+           WHERE restaurant_id IN (${placeholders})
+           GROUP BY restaurant_id`,
+        )
+        .all(...chunk) as Array<{
+        restaurant_id: number;
+        dish_count: number;
+        main_dish_count: number | null;
+      }>;
+
+      for (const row of dishRows) {
+        const entry = result.get(row.restaurant_id);
+        if (entry) {
+          entry.dishCount = Number(row.dish_count ?? 0);
+          entry.mainDishCount = Number(row.main_dish_count ?? 0);
+        }
+      }
+
+      const snapRows = this.db
+        .prepare(
+          `SELECT restaurant_id, COUNT(*) AS snapshot_count
+           FROM menu_snapshots
+           WHERE restaurant_id IN (${placeholders})
+           GROUP BY restaurant_id`,
+        )
+        .all(...chunk) as Array<{
+        restaurant_id: number;
+        snapshot_count: number;
+      }>;
+
+      for (const row of snapRows) {
+        const entry = result.get(row.restaurant_id);
+        if (entry) {
+          entry.snapshotCount = Number(row.snapshot_count ?? 0);
+        }
+      }
+    }
+
+    return result;
   }
 
   public getAllRestaurants(): RestaurantRecord[] {
@@ -1951,8 +2086,8 @@ export class MenuStore {
         `INSERT INTO run_metrics (
            run_id, stage, restaurants_processed,
            input_tokens, output_tokens, grounding_calls, serpapi_calls,
-           estimated_cost_usd, duration_ms
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+           brightdata_sessions, estimated_cost_usd, duration_ms
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         input.run_id,
@@ -1962,6 +2097,7 @@ export class MenuStore {
         input.output_tokens,
         input.grounding_calls ?? 0,
         input.serpapi_calls ?? 0,
+        input.brightdata_sessions ?? 0,
         input.estimated_cost_usd,
         input.duration_ms,
       );

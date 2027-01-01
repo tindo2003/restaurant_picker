@@ -413,6 +413,7 @@ export async function runSerpApiBackfillStage(
     keepMedia?: boolean;
     enableMapsPhotosFallback?: boolean;
     restaurantIds?: number[];
+    minPriority?: number;
     fetchImpl?: FetchLike;
     ocrPhotoImpl?: (
       restaurantId: number,
@@ -460,6 +461,7 @@ export async function runSerpApiBackfillStage(
     force: options.force,
     verifiedOnly: options.verifiedOnly,
     restaurantIds: options.restaurantIds,
+    minPriority: options.minPriority,
   });
 
   if (targets.length === 0) return summary;

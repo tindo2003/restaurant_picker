@@ -23,7 +23,10 @@ import {
 import { runResolveStage } from './discover/urlResolver.js';
 import { runGeoAuditStage } from './discover/geoValidator.js';
 import { runCrawlStage } from './fetch/crawlOrchestrator.js';
+import { BrightDataBrowserProvider } from './fetch/brightDataBrowser.js';
 import { runSerpApiBackfillStage } from './fetch/serpapiFallback.js';
+import { type MentionProviderMode } from './prioritize/providers.js';
+import { runPrioritizeReddit } from './prioritize/redditPrioritizer.js';
 import { runExtractStage } from './extract/dishExtractor.js';
 import { runEnrichStage } from './enrich/dishEnricher.js';
 import { runEmbedStage } from './embed/dishEmbedder.js';
@@ -62,6 +65,12 @@ function parseFloatOpt(val?: string): number | undefined {
   if (!val) return undefined;
   const n = Number(val);
   return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function parseNonNegFloatOpt(val?: string): number | undefined {
+  if (val === undefined || val.trim() === '') return undefined;
+  const n = Number(val);
+  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 function createInterruptController(): {
@@ -197,6 +206,7 @@ program
   .option('--concurrency <n>', 'Parallel resolve workers', String(config.resolveConcurrency))
   .option('--skip-overture', 'Skip Overture Maps DuckDB S3 lookup')
   .option('--skip-grounding', 'Skip Bedrock nova_grounding fallback')
+  .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -216,6 +226,7 @@ program
         concurrency: parseIntOpt(opts.concurrency),
         skipOverture: Boolean(opts.skipOverture),
         skipGrounding: Boolean(opts.skipGrounding),
+        minPriority: parseNonNegFloatOpt(opts.minPriority),
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -258,6 +269,10 @@ program
   .option('--force', 'Re-crawl even if already crawled')
   .option('--concurrency <n>', 'Parallel restaurant workers')
   .option('--keep-media', 'Keep raw PDF/image cache binaries after OCR transcript is saved')
+  .option('--only-waf', 'Only retry failed blocked_waf restaurants (respecting priority_score)')
+  .option('--use-brightdata', 'Enable opt-in quota-capped Tier 2.5 Bright Data Cloud Browser retry on blocked_waf URLs')
+  .option('--max-brightdata-sessions <n>', 'Hard cap on Bright Data Cloud Browser sessions', String(config.brightDataMaxSessions))
+  .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--use-serpapi', 'Run quota-capped Tier 4 SerpApi backfill for failed/missed restaurants after crawl')
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls when --use-serpapi is enabled')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
@@ -269,8 +284,19 @@ program
     const budget = new BudgetTracker(capUsd, store.getRunTotals().spendUsd);
     const interrupt = createInterruptController();
     let processed = 0;
+    let cloudBrowserProvider: BrightDataBrowserProvider | undefined;
 
     try {
+      const minPriority = parseNonNegFloatOpt(opts.minPriority);
+      if (opts.useBrightdata || config.brightDataBrowserEnabled) {
+        const maxBdSessions =
+          parseNonNegIntOpt(opts.maxBrightdataSessions) ?? config.brightDataMaxSessions;
+        cloudBrowserProvider = new BrightDataBrowserProvider({
+          maxSessions: maxBdSessions,
+          onProgress: (m) => console.log(m),
+        });
+      }
+
       const summary = await runCrawlStage(store, budget, {
         limit: parseIntOpt(opts.limit),
         onlyGolden: Boolean(opts.goldenOnly),
@@ -278,11 +304,19 @@ program
         force: Boolean(opts.force),
         concurrency: parseIntOpt(opts.concurrency),
         keepMedia: opts.keepMedia ? true : undefined,
+        onlyWaf: Boolean(opts.onlyWaf),
+        minPriority,
+        cloudBrowserProvider,
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
       processed = summary.processed;
       console.log('\nCrawl summary:', JSON.stringify(summary, null, 2));
+      if (cloudBrowserProvider || summary.brightDataSessionsUsed > 0) {
+        console.log(
+          `Cloud browser (${cloudBrowserProvider?.name ?? 'brightdata'}): sessionsUsed=${summary.brightDataSessionsUsed}, recovered=${summary.brightDataRecovered}, stoppedAtBrightDataCap=${summary.stoppedAtBrightDataCap}`,
+        );
+      }
 
       if (opts.useSerpapi && !interrupt.shouldStop()) {
         const serpStart = Date.now();
@@ -293,6 +327,7 @@ program
           const serpRes = await runSerpApiBackfillStage(store, serpBudget, {
             limit: parseIntOpt(opts.limit),
             onlyGolden: Boolean(opts.goldenOnly),
+            minPriority,
             maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
             keepMedia: opts.keepMedia ? true : undefined,
             shouldStop: interrupt.shouldStop,
@@ -329,7 +364,8 @@ program
         throw err;
       }
     } finally {
-      if (processed > 0 || budget.sessionCostUsd > 0) {
+      const brightDataSessions = cloudBrowserProvider?.sessionsUsed ?? 0;
+      if (processed > 0 || budget.sessionCostUsd > 0 || brightDataSessions > 0) {
         store.recordRunMetrics({
           run_id: runId,
           stage: 'crawl',
@@ -337,6 +373,7 @@ program
           input_tokens: budget.inputTokens,
           output_tokens: budget.outputTokens,
           grounding_calls: 0,
+          brightdata_sessions: brightDataSessions,
           estimated_cost_usd: budget.sessionCostUsd,
           duration_ms: Date.now() - start,
         });
@@ -358,6 +395,7 @@ program
   .option('--force', 'Re-attempt even if previously missed or already has a SerpApi snapshot')
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls for this run', String(config.maxSerpApiCalls))
   .option('--keep-media', 'Keep raw downloaded Google menu photos after OCR')
+  .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD (for Google menu photo OCR)')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -378,6 +416,7 @@ program
         force: Boolean(opts.force),
         maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
         keepMedia: opts.keepMedia ? true : undefined,
+        minPriority: parseNonNegFloatOpt(opts.minPriority),
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -421,6 +460,7 @@ program
   .option('--only-failed', 'Only retry failed extract jobs')
   .option('--force', 'Re-extract even if snapshot hash is unchanged')
   .option('--concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
+  .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
     const store = openStore(program.opts().db);
@@ -438,6 +478,7 @@ program
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
         concurrency: parseIntOpt(opts.concurrency),
+        minPriority: parseNonNegFloatOpt(opts.minPriority),
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -1406,6 +1447,110 @@ program
       stdio: 'inherit',
     });
     console.log(`[publish] Successfully promoted index artifact to ${s3Uri}`);
+  });
+
+program
+  .command('prioritize-reddit')
+  .description(
+    'Stream-and-discard Reddit/Arctic Shift mention prioritization and zero-prose seed-gap reporting',
+  )
+  .option(
+    '--region <preset>',
+    'Region preset (bay_area_core5, scc, sf, alameda, san_mateo, contra_costa, la, oc, nyc)',
+  )
+  .option(
+    '--subreddits <list>',
+    'Comma-separated subreddits (overrides preset subreddit list when combined with --region)',
+  )
+  .option(
+    '--provider <mode>',
+    'Mention provider: auto | arctic_shift | reddit',
+    'auto',
+  )
+  .option(
+    '--lookback-months <n>',
+    'Lookback window in months',
+    String(config.redditLookbackMonths),
+  )
+  .option(
+    '--max-posts-per-sub <n>',
+    'Max posts (or food-filtered threads on general subs) per subreddit',
+    String(config.redditMaxPostsPerSub),
+  )
+  .option('--skip-comments', 'Skip fetching thread comments (scan titles + selftext only)')
+  .option(
+    '--max-comments-per-sub <n>',
+    'Hard cap on total comments fetched per subreddit',
+  )
+  .option(
+    '--min-gap-threads <n>',
+    'Minimum unique threads required for unmatched seed-gap candidates',
+    '3',
+  )
+  .option('--dry-run', 'Compute scores and write reports without updating SQLite')
+  .option('--reset-scores', 'Reset all existing restaurant priority scores before applying this sweep')
+  .option('--json', 'Output raw JSON summary')
+  .action(async (opts) => {
+    const providerRaw = String(opts.provider ?? 'auto').trim().toLowerCase();
+    if (
+      providerRaw !== 'auto' &&
+      providerRaw !== 'arctic_shift' &&
+      providerRaw !== 'reddit'
+    ) {
+      throw new Error(
+        `Invalid --provider "${opts.provider}". Expected "auto", "arctic_shift", or "reddit".`,
+      );
+    }
+
+    const subreddits = opts.subreddits
+      ? String(opts.subreddits)
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : undefined;
+
+    const store = openStore(program.opts().db);
+    const interrupt = createInterruptController();
+    try {
+      const result = await runPrioritizeReddit(store, {
+        region: opts.region,
+        subreddits,
+        provider: providerRaw as MentionProviderMode,
+        lookbackMonths: parseIntOpt(opts.lookbackMonths),
+        maxPostsPerSub: parseIntOpt(opts.maxPostsPerSub),
+        skipComments: Boolean(opts.skipComments),
+        maxCommentsPerSub: parseNonNegIntOpt(opts.maxCommentsPerSub),
+        minGapThreads: parseIntOpt(opts.minGapThreads),
+        dryRun: Boolean(opts.dryRun),
+        resetScores: Boolean(opts.resetScores),
+        shouldStop: interrupt.shouldStop,
+        onProgress: opts.json ? undefined : (m) => console.log(m),
+      });
+
+      if (opts.json) {
+        console.log(
+          JSON.stringify(
+            {
+              summary: result.summary,
+              reportJsonPath: result.reportJsonPath,
+              reportMdPath: result.reportMdPath,
+            },
+            null,
+            2,
+          ),
+        );
+      } else {
+        console.log(
+          '\nPrioritize-reddit summary:',
+          JSON.stringify(result.summary, null, 2),
+        );
+        console.log(`JSON report: ${result.reportJsonPath}`);
+        console.log(`Markdown report: ${result.reportMdPath}`);
+      }
+    } finally {
+      interrupt.detach();
+      store.close();
+    }
   });
 
 program.parseAsync(process.argv).catch((err) => {

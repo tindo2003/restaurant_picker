@@ -626,6 +626,7 @@ export async function runExtractStage(
     force?: boolean;
     concurrency?: number;
     restaurantIds?: number[];
+    minPriority?: number;
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
@@ -643,6 +644,7 @@ export async function runExtractStage(
     onlyFailed: options.onlyFailed,
     force: options.force,
     restaurantIds: options.restaurantIds,
+    minPriority: options.minPriority,
   });
 
   const summary: ExtractStageSummary = {
