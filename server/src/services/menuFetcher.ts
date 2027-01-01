@@ -292,26 +292,49 @@ function extractCharsetFromHeader(contentType?: string | null): string | null {
   return m?.[1]?.trim() || null;
 }
 
-function extractCharsetFromHtmlMeta(bytes: Uint8Array): string | null {
+function extractCharsetsFromHtmlMeta(bytes: Uint8Array): string[] {
   const headLen = Math.min(bytes.byteLength, 2048);
   let head = '';
   for (let i = 0; i < headLen; i++) {
     head += String.fromCharCode(bytes[i]);
   }
-  const direct = head.match(
-    /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i,
-  );
-  if (direct?.[1]) return direct[1].trim();
 
-  const httpEquiv = head.match(
-    /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?content-type["']?[^>]*\bcontent\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i,
-  );
-  if (httpEquiv?.[1]) return httpEquiv[1].trim();
+  const charsets: string[] = [];
+  const metaTagRegex = /<meta\b([^>]*)>/gi;
+  const attrRegex =
+    /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
 
-  const reversedHttpEquiv = head.match(
-    /<meta\b[^>]*\bcontent\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)[^"']*["'][^>]*\bhttp-equiv\s*=\s*["']?content-type["']?/i,
-  );
-  return reversedHttpEquiv?.[1]?.trim() || null;
+  for (const tagMatch of head.matchAll(metaTagRegex)) {
+    const attrSource = tagMatch[1] ?? '';
+    const attrs: Record<string, string> = {};
+    for (const attrMatch of attrSource.matchAll(attrRegex)) {
+      const key = attrMatch[1].toLowerCase();
+      const val = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
+      if (!(key in attrs)) {
+        attrs[key] = val;
+      }
+    }
+
+    if (attrs['charset']) {
+      const m = attrs['charset'].trim().match(/^([a-zA-Z0-9._-]+)/);
+      if (m?.[1]) {
+        charsets.push(m[1]);
+        continue;
+      }
+    }
+
+    if (
+      attrs['http-equiv']?.trim().toLowerCase() === 'content-type' &&
+      attrs['content']
+    ) {
+      const m = attrs['content'].match(/charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i);
+      if (m?.[1]) {
+        charsets.push(m[1]);
+      }
+    }
+  }
+
+  return charsets;
 }
 
 function detectBomCharset(bytes: Uint8Array): string | null {
@@ -333,9 +356,10 @@ function detectBomCharset(bytes: Uint8Array): string | null {
 }
 
 /**
- * Decodes an HTML byte buffer using the charset declared in the HTTP
- * `Content-Type` header, byte-order mark, or `<meta charset>` tag, falling back
- * gracefully to UTF-8 on missing or unsupported encoding labels.
+ * Decodes an HTML byte buffer using the byte-order mark, HTTP `Content-Type`
+ * header, or `<meta charset>` / `<meta http-equiv="Content-Type">` tag in
+ * priority order, falling through invalid/unsupported labels and defaulting
+ * gracefully to UTF-8.
  */
 export function decodeHtmlBuffer(
   buffer: Buffer | Uint8Array,
@@ -346,18 +370,28 @@ export function decodeHtmlBuffer(
       ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
       : new Uint8Array(buffer);
 
-  const bomCharset = detectBomCharset(bytes);
-  const headerCharset = extractCharsetFromHeader(contentType);
-  const metaCharset = headerCharset ? null : extractCharsetFromHtmlMeta(bytes);
-  const rawLabel = (bomCharset ?? headerCharset ?? metaCharset ?? 'utf-8')
-    .trim()
-    .toLowerCase();
+  const tryDecode = (label: string | null | undefined): string | null => {
+    const normalized = label?.trim().toLowerCase();
+    if (!normalized) return null;
+    try {
+      return new TextDecoder(normalized, { fatal: false }).decode(bytes);
+    } catch {
+      return null;
+    }
+  };
 
-  try {
-    return new TextDecoder(rawLabel, { fatal: false }).decode(bytes);
-  } catch {
-    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  const byBom = tryDecode(detectBomCharset(bytes));
+  if (byBom !== null) return byBom;
+
+  const byHeader = tryDecode(extractCharsetFromHeader(contentType));
+  if (byHeader !== null) return byHeader;
+
+  for (const metaCharset of extractCharsetsFromHtmlMeta(bytes)) {
+    const byMeta = tryDecode(metaCharset);
+    if (byMeta !== null) return byMeta;
   }
+
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
 }
 
 function resolveUrl(base: string, candidate: string): string | null {

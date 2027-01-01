@@ -310,12 +310,12 @@ export function RestaurantCard({
 
             {showExtraDishes && (
               <ul className="matched-dishes-list" aria-label="More matching dishes">
-                {extraDishes.map((dish) => {
+                {extraDishes.map((dish, idx) => {
                   const extraPrice = dish.price;
                   const stackExtraPrice = isLongPrice(extraPrice);
                   return (
                     <li
-                      key={dish.dishId}
+                      key={`${dish.dishId}-${idx}`}
                       className={`matched-dish-item${stackExtraPrice ? ' matched-dish-item--stacked' : ''}`}
                     >
                       <span className="matched-dish-name">{dish.title}</span>

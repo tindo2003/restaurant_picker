@@ -995,4 +995,395 @@ describe('Issue 5 — Charset-aware HTML decoding (decodeHtmlBuffer)', () => {
       decodeHtmlBuffer(utf8Bytes, 'text/html; charset=x-made-up-encoding-999'),
     ).toBe('Phở Bò Đặc Biệt — $15.95');
   });
+
+  it('falls through invalid HTTP header charset to valid <meta charset> and ignores decoy meta tags', () => {
+    // CP1252 bytes for: Café “Chef’s” €12
+    const cp1252Body = Buffer.from([
+      0x43, 0x61, 0x66, 0xe9, 0x20, 0x93, 0x43, 0x68, 0x65, 0x66, 0x92, 0x73,
+      0x94, 0x20, 0x80, 0x31, 0x32,
+    ]);
+
+    const withMeta = Buffer.concat([
+      Buffer.from(
+        '<html><head><meta charset="windows-1252"></head><body>',
+        'ascii',
+      ),
+      cp1252Body,
+      Buffer.from('</body></html>', 'ascii'),
+    ]);
+    // Invalid header charset must fall through to <meta charset="windows-1252">
+    expect(decodeHtmlBuffer(withMeta, 'text/html; charset=bogus-999')).toContain(
+      'Café “Chef’s” €12',
+    );
+
+    // Decoy charset= inside <meta name="description" content="..."> must be ignored
+    const withDecoyMeta = Buffer.concat([
+      Buffer.from(
+        '<html><head><meta name="description" content="charset=bogus"><meta charset="windows-1252"></head><body>',
+        'ascii',
+      ),
+      cp1252Body,
+      Buffer.from('</body></html>', 'ascii'),
+    ]);
+    expect(decodeHtmlBuffer(withDecoyMeta, 'text/html')).toContain(
+      'Café “Chef’s” €12',
+    );
+
+    // Reversed http-equiv/content attribute order after decoy meta
+    const withReversedHttpEquiv = Buffer.concat([
+      Buffer.from(
+        '<html><head><meta name="keywords" content="charset=fake"><meta content="text/html; charset=windows-1252" http-equiv="Content-Type"></head><body>',
+        'ascii',
+      ),
+      cp1252Body,
+      Buffer.from('</body></html>', 'ascii'),
+    ]);
+    expect(decodeHtmlBuffer(withReversedHttpEquiv, 'text/html')).toContain(
+      'Café “Chef’s” €12',
+    );
+  });
 });
+
+describe('Issue 5 — Iteration 2 regression suite (ReDoS, edge prices, mojibake, pipes, surrogates, dedupe)', () => {
+  it('completes adversarial multi-tier pipe strings in linear time (< 50ms, no ReDoS)', () => {
+    const adversarial = 'Pho | ' + 'S 11.50 / '.repeat(40) + 'X';
+    const start = performance.now();
+    const res = extractTrailingPriceFromTitle(adversarial);
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(50);
+    expect(res.title).toContain('Pho');
+  });
+
+  it('protects decimal quantities, 4-digit numbers, fractions, non-USD currencies, and clock times in formatDishPrice', () => {
+    // Decimal quantities, volumes, percentages
+    expect(formatDishPrice('1.5 oz')).toBe('1.5 oz');
+    expect(formatDishPrice('12.5 oz')).toBe('12.5 oz');
+    expect(formatDishPrice('2.5 lbs')).toBe('2.5 lbs');
+    expect(formatDishPrice('16.9 fl oz')).toBe('16.9 fl oz');
+    expect(formatDishPrice('3.5%')).toBe('3.5%');
+    expect(formatDishPrice('2.5%')).toBe('2.5%');
+    expect(formatDishPrice('1.5L')).toBe('1.5L');
+
+    // 4-digit numbers, volumes, calories, years, 3-decimal numbers
+    expect(formatDishPrice('1000')).toBe('1000');
+    expect(formatDishPrice('1000 ml')).toBe('1000 ml');
+    expect(formatDishPrice('1500')).toBe('1500');
+    expect(formatDishPrice('1500ml')).toBe('1500ml');
+    expect(formatDishPrice('1200 cal')).toBe('1200 cal');
+    expect(formatDishPrice('2025')).toBe('2025');
+    expect(formatDishPrice('12.950')).toBe('12.950');
+
+    // Non-USD currencies & clock times
+    expect(formatDishPrice('€12.50')).toBe('€12.50');
+    expect(formatDishPrice('£15')).toBe('£15');
+    expect(formatDishPrice('11:30')).toBe('11:30');
+
+    // Fractions preserved while trailing prices still get formatted
+    expect(formatDishPrice('1/2 lb')).toBe('1/2 lb');
+    expect(formatDishPrice('1/4 lb')).toBe('1/4 lb');
+    expect(formatDishPrice('1/2 dozen')).toBe('1/2 dozen');
+    expect(formatDishPrice('1/2 Order 9.95')).toBe('1/2 Order $9.95');
+    expect(formatDishPrice('1/2 Rack 18.95')).toBe('1/2 Rack $18.95');
+
+    // Duplicate $$ and USD suffix normalization
+    expect(formatDishPrice('$12.95 USD')).toBe('$12.95');
+    expect(formatDishPrice('$12.95 - $15.95 USD')).toBe('$12.95 – $15.95');
+    expect(formatDishPrice('$$12.95')).toBe('$12.95');
+
+    // Single-decimal ranges
+    expect(formatDishPrice('12.5 - 15.5')).toBe('$12.5 – $15.5');
+    expect(formatDishPrice('Small 12.5 - 15.5')).toBe('Small $12.5 – $15.5');
+
+    // Standalone negative and variant-zero prices rejected / fall back to priceMinCents
+    expect(formatDishPrice('-5.00')).toBeNull();
+    expect(formatDishPrice('-$5.00')).toBeNull();
+    expect(formatDishPrice('-5.00', 1295)).toBe('$12.95');
+    expect(formatDishPrice('0')).toBeNull();
+    expect(formatDishPrice('0.0')).toBeNull();
+    expect(formatDishPrice('0.00')).toBeNull();
+    expect(formatDishPrice('$0')).toBeNull();
+    expect(formatDishPrice('$0.0')).toBeNull();
+    expect(formatDishPrice('$0.00')).toBeNull();
+    expect(formatDishPrice('0.0', 950)).toBe('$9.50');
+  });
+
+  it('handles single-decimal and high-end prices consistently in inferPriceLevelFromPrices', () => {
+    expect(inferPriceLevelFromPrices(['$14.5'])).toBe('$$');
+    expect(inferPriceLevelFromPrices(['14.5'])).toBe('$$');
+    expect(inferPriceLevelFromPrices(['$14.50'])).toBe('$$');
+    expect(inferPriceLevelFromPrices(['$350'])).toBe('$$$$');
+    expect(inferPriceLevelFromPrices(['$1000'])).toBeNull();
+  });
+
+  it('preserves valid ALL-CAPS Ã words, repairs Vietnamese UTF-8-as-CP1252 mojibake, and decodes triple/uppercase HTML entities', () => {
+    // Valid ALL-CAPS Vietnamese & Portuguese words ending in Ã must stay intact
+    expect(cleanCardText('BÁNH ĐÃ NƯỚNG')).toBe('BÁNH ĐÃ NƯỚNG');
+    expect(cleanCardText('CHẢ CÁ LÃ VỌNG')).toBe('CHẢ CÁ LÃ VỌNG');
+    expect(cleanCardText('BÚN ĐÃ NẤU')).toBe('BÚN ĐÃ NẤU');
+    expect(cleanCardText('MANHÃ DE SOL')).toBe('MANHÃ DE SOL');
+    expect(cleanCardText('CHÃ VERDE')).toBe('CHÃ VERDE');
+
+    // Genuine Vietnamese & Latin UTF-8-as-CP1252 mojibake
+    expect(cleanCardText('BÃ¡nh MÃ¬')).toBe('Bánh Mì');
+    expect(cleanCardText('BÃºn BÃ² Huáº¿')).toBe('Bún Bò Huế');
+    expect(cleanCardText('Phá»Ÿ Ä‘áº·c biá»‡t')).toBe('Phở đặc biệt');
+    expect(cleanCardText('CÆ¡m táº¥m sÆ°á»\u009dn')).toBe('Cơm tấm sườn');
+
+    // Triple-encoded, uppercase hex, case-insensitive, and French circumflex HTML entities
+    expect(cleanCardText('Pho &amp;amp;amp; Grill')).toBe('Pho & Grill');
+    expect(cleanCardText('Chef&amp;amp;#39;s Special')).toBe("Chef's Special");
+    expect(cleanCardText('Ph&#X1edf; &AMP; &QUOT;Special&QUOT;')).toBe(
+      'Phở & "Special"',
+    );
+    expect(cleanCardText('&icirc;le &ucirc; &acirc; &ocirc; &ecirc;')).toBe(
+      'île û â ô ê',
+    );
+  });
+
+  it('extracts multi-column pipe prices, labeled pipe tiers, leading code columns, non-$ trailing prices, and dash-only debris', () => {
+    expect(cleanDishTitleAndPrice('Phở Tái | 11.50 | 14.50')).toEqual({
+      title: 'Phở Tái',
+      price: '$11.50 / $14.50',
+    });
+    expect(cleanDishTitleAndPrice('Phở Tái | S 11.50 | L 14.50')).toEqual({
+      title: 'Phở Tái',
+      price: 'S $11.50 / L $14.50',
+    });
+    expect(cleanDishTitleAndPrice('#12 | Bún Riêu | 16.95')).toEqual({
+      title: 'Bún Riêu',
+      price: '$16.95',
+    });
+    expect(cleanDishTitleAndPrice('Bún Bò Huế (14.95)')).toEqual({
+      title: 'Bún Bò Huế',
+      price: '$14.95',
+    });
+    expect(cleanDishTitleAndPrice('Bún Bò Huế ($14.5)')).toEqual({
+      title: 'Bún Bò Huế',
+      price: '$14.5',
+    });
+    expect(cleanDishTitleAndPrice('Pho Tai $12.5')).toEqual({
+      title: 'Pho Tai',
+      price: '$12.5',
+    });
+    expect(cleanDishTitleAndPrice('Pho Tai S 11.50 / L 14.50')).toEqual({
+      title: 'Pho Tai',
+      price: 'S $11.50 / L $14.50',
+    });
+    expect(cleanDishTitleAndPrice('Pho Tai (S 11.50 / L 14.50)')).toEqual({
+      title: 'Pho Tai',
+      price: 'S $11.50 / L $14.50',
+    });
+    expect(cleanDishTitleAndPrice('---')).toEqual({
+      title: '',
+      price: null,
+    });
+    // Piece count in parens must NOT be extracted as price
+    expect(cleanDishTitleAndPrice('Spring Rolls (2)')).toEqual({
+      title: 'Spring Rolls (2)',
+      price: null,
+    });
+  });
+
+  it('never splits UTF-16 surrogate pairs when truncating proof snippets', () => {
+    const input = 'a'.repeat(188) + '🍜' + ' soup';
+    const truncated = cleanProofSnippet(input, 190);
+    expect(truncated).not.toBeNull();
+    expect(truncated!.endsWith('…')).toBe(true);
+    expect(truncated!.length).toBeLessThanOrEqual(190);
+    // Verify zero lone high or low surrogates anywhere in the truncated string
+    for (let i = 0; i < truncated!.length; i++) {
+      const code = truncated!.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = truncated!.charCodeAt(i + 1);
+        expect(next).toBeGreaterThanOrEqual(0xdc00);
+        expect(next).toBeLessThanOrEqual(0xdfff);
+      }
+      if (code >= 0xdc00 && code <= 0xdfff) {
+        const prev = truncated!.charCodeAt(i - 1);
+        expect(prev).toBeGreaterThanOrEqual(0xd800);
+        expect(prev).toBeLessThanOrEqual(0xdbff);
+      }
+    }
+  });
+
+  it('rejects strip-mall conflicting-suite and generic-token false-positive venue merges while preserving true duplicates', () => {
+    // 1. Conflicting suites at same strip-mall address
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'ChIJ-gd',
+          name: 'Golden Dragon Restaurant',
+          address: '969 Story Rd Suite 100',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-gl',
+          name: 'Golden Lotus Restaurant',
+          address: '969 Story Rd Suite 200',
+          lat: 37.3317,
+          lng: -121.8568,
+        },
+      ),
+    ).toBe(false);
+
+    // 2. Conflicting suites with shared city token
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'ChIJ-sk',
+          name: 'Saigon Kitchen Restaurant',
+          address: '969 Story Rd Ste 100',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-sb',
+          name: 'Saigon Bakery Restaurant',
+          address: '969 Story Rd Ste 200',
+          lat: 37.3317,
+          lng: -121.8568,
+        },
+      ),
+    ).toBe(false);
+
+    // 3. Generic-token Jaccard inflation across distinct nearby spots
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'ChIJ-gd2',
+          name: 'Golden Dragon Chinese Seafood Restaurant',
+          address: '100 Main St',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-gl2',
+          name: 'Golden Lotus Chinese Seafood Restaurant',
+          address: '120 Main St',
+          lat: 37.3319,
+          lng: -121.8568,
+        },
+      ),
+    ).toBe(false);
+
+    // 4. Zero distinctive shared tokens (generic cuisine filler)
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'ChIJ-ri',
+          name: 'Royal Indian Vegetarian Cuisine Restaurant',
+          address: '200 El Camino Real',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-bi',
+          name: 'Bombay Indian Vegetarian Cuisine Restaurant',
+          address: '220 El Camino Real',
+          lat: 37.3319,
+          lng: -121.8568,
+        },
+      ),
+    ).toBe(false);
+
+    // 5. All-generic names with zero distinctive tokens
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'ChIJ-acs',
+          name: 'Asian Chinese Seafood Restaurant',
+          address: '100 Main St',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-cs',
+          name: 'Chinese Seafood Restaurant',
+          address: '120 Main St',
+          lat: 37.3319,
+          lng: -121.8568,
+        },
+      ),
+    ).toBe(false);
+
+    // True positive: matching suites ("Ste 100" vs "#100") still merge
+    expect(
+      areSamePhysicalVenue(
+        {
+          placeId: 'local:sj:1',
+          name: 'Pho Kim Long',
+          address: '1234 Story Rd Ste 100',
+          lat: 37.3316,
+          lng: -121.8568,
+        },
+        {
+          placeId: 'ChIJ-pkl',
+          name: 'Pho Kim Long Restaurant',
+          address: '1234 Story Rd #100',
+          lat: 37.3318,
+          lng: -121.8569,
+        },
+      ),
+    ).toBe(true);
+  });
+
+  it('cleans merged matchedDishes and backfills missing prices without mutating inputs', () => {
+    const dirtyChij = makeVerifiedRestaurant({
+      placeId: 'ChIJ-merge-clean',
+      name: 'Pho Kim Long',
+      matchedDishes: [
+        {
+          dishId: 1,
+          name: '#38. Bún Bò Huế',
+          canonicalName: '#38. Bún Bò Huế',
+          price: null,
+          sourceUrl: null,
+          clusterKey: 'bun bo hue',
+          clusterLabel: 'Bún Bò Huế',
+        },
+      ],
+    });
+    const cleanLocal = makeVerifiedRestaurant({
+      placeId: 'local:bay-area:99',
+      name: 'Phở Kim Long',
+      rating: null,
+      ratingCount: 0,
+      matchedDishes: [
+        {
+          dishId: 2,
+          name: 'Bún Bò Huế',
+          canonicalName: 'Bún Bò Huế',
+          price: '$10.00',
+          sourceUrl: 'https://phokimlong.example.com/menu',
+          clusterKey: 'bun bo hue',
+          clusterLabel: 'Bún Bò Huế',
+        },
+        {
+          dishId: 3,
+          name: '#40. Phở Gà - 14.50',
+          canonicalName: 'Phở Gà',
+          price: null,
+          sourceUrl: null,
+          clusterKey: 'pho ga',
+          clusterLabel: 'Phở Gà',
+        },
+      ],
+    });
+
+    const deduped = deduplicateRestaurants([dirtyChij, cleanLocal]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].placeId).toBe('ChIJ-merge-clean');
+    expect(deduped[0].matchedDishes).toHaveLength(2);
+    expect(deduped[0].matchedDishes![0].name).toBe('Bún Bò Huế');
+    expect(deduped[0].matchedDishes![0].price).toBe('$10.00');
+    expect(deduped[0].matchedDishes![1].name).toBe('Phở Gà');
+    expect(deduped[0].matchedDishes![1].price).toBe('$14.50');
+
+    // Original inputs must remain unmutated
+    expect(dirtyChij.matchedDishes![0].name).toBe('#38. Bún Bò Huế');
+    expect(dirtyChij.matchedDishes![0].price).toBeNull();
+    expect(cleanLocal.matchedDishes![1].name).toBe('#40. Phở Gà - 14.50');
+  });
+});
+
