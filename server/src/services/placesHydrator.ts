@@ -3,8 +3,13 @@ import type {
   GroundedDishChip,
   MatchedMenuDish,
   PriceLevel,
+  VerificationSourceType,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import {
+  resolveFirstCardLink,
+  sanitizeSourceUrl,
+} from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import {
   DEFAULT_MENU_SHARD_ID,
@@ -447,10 +452,13 @@ async function fetchLightweightPlaceDetails(
 
 function buildLocalEvidence(
   r: LocalMatchedRestaurant,
+  sanitizedDishes: MatchedMenuDish[],
+  websiteUri: string | null,
+  googleMapsUri: string,
   modifiers: string[],
 ): DishEvidence {
-  const top = r.matchedDishes[0];
-  const combinedText = r.matchedDishes
+  const top = sanitizedDishes[0];
+  const combinedText = sanitizedDishes
     .map((d) => `${d.name} ${d.canonicalName} ${d.description ?? ''}`)
     .join(' ');
   const normCombined = normalizeText(combinedText);
@@ -473,14 +481,33 @@ function buildLocalEvidence(
       ? `${rawDescription.slice(0, 177).trim()}…`
       : rawDescription;
 
+  const resolvedSource = resolveFirstCardLink(
+    [
+      { url: top?.sourceUrl, sourceType: r.sourceType },
+      { url: websiteUri },
+    ],
+    googleMapsUri,
+  );
+
+  const sourceType: VerificationSourceType =
+    resolvedSource?.label === 'Menu (PDF)'
+      ? 'pdf_menu'
+      : resolvedSource?.kind === 'ordering'
+        ? 'delivery_menu'
+        : resolvedSource?.kind === 'review'
+          ? resolvedSource.label === 'Reddit'
+            ? 'reddit'
+            : 'web_review'
+          : 'official_menu';
+
   return {
     tier: r.matchTier,
     matchedItemName: top?.name || top?.canonicalName || null,
     price: top?.price ?? null,
     snippet,
-    sourceUrl: top?.sourceUrl ?? r.websiteUrl ?? null,
-    sourceLabel: 'Menu Index',
-    sourceType: 'official_menu',
+    sourceUrl: resolvedSource?.url ?? null,
+    sourceLabel: resolvedSource?.label ?? null,
+    sourceType,
     modifierMatch,
     verifiedAt: Date.now(),
     fromCache: true,
@@ -492,10 +519,24 @@ function toVerifiedFromLocal(
   hydrated: CachedPlace | null,
   modifiers: string[],
 ): VerifiedRestaurant {
-  const evidence = buildLocalEvidence(r, modifiers);
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
     `${r.name} ${r.address} ${r.city}`.trim(),
   )}`;
+  const googleMapsUri = hydrated?.googleMapsUri ?? fallbackMapsUri;
+  const websiteUri =
+    sanitizeSourceUrl(hydrated?.websiteUri, googleMapsUri) ??
+    sanitizeSourceUrl(r.websiteUrl, googleMapsUri);
+  const sanitizedDishes = r.matchedDishes.map((dish) => ({
+    ...dish,
+    sourceUrl: sanitizeSourceUrl(dish.sourceUrl, googleMapsUri),
+  }));
+  const evidence = buildLocalEvidence(
+    r,
+    sanitizedDishes,
+    websiteUri,
+    googleMapsUri,
+    modifiers,
+  );
   const cityZip = [r.city, r.postalCode].filter(Boolean).join(' ').trim();
   const fullLocalAddress = r.address
     ? cityZip
@@ -515,14 +556,14 @@ function toVerifiedFromLocal(
     rating: hydrated?.rating ?? null,
     ratingCount: hydrated?.ratingCount ?? 0,
     priceLevel:
-      hydrated?.priceLevel ?? inferPriceLevelFromDishes(r.matchedDishes),
+      hydrated?.priceLevel ?? inferPriceLevelFromDishes(sanitizedDishes),
     isOpenNow: hydrated?.isOpenNow ?? null,
     todayHours: hydrated?.todayHours ?? null,
-    websiteUri: hydrated?.websiteUri ?? r.websiteUrl,
-    googleMapsUri: hydrated?.googleMapsUri ?? fallbackMapsUri,
+    websiteUri,
+    googleMapsUri,
     cuisineLabel: hydrated?.cuisineLabel ?? 'Restaurant',
     evidence,
-    matchedDishes: r.matchedDishes,
+    matchedDishes: sanitizedDishes,
     indexerRestaurantId: r.restaurantId,
     indexerShardId: shardId,
     indexerRestaurantKey: getLocalLinkKey(r),

@@ -1,6 +1,10 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
+import {
+  resolveCardMapsLink,
+  resolveCardSourceLink,
+} from '../../../shared/cardLinks';
 import { trackClientEvent } from '../telemetry/telemetry';
 
 interface RestaurantCardProps {
@@ -176,12 +180,13 @@ export function RestaurantCard({
       ? evidence.snippet
       : null);
 
-  const sourceLinkLabel =
-    evidence.sourceLabel === 'Menu Index'
-      ? 'Menu'
-      : evidence.sourceLabel || 'Menu';
+  const sourceLink = resolveCardSourceLink(restaurant, primaryDish);
+  const mapsUrl = resolveCardMapsLink(restaurant);
 
-  const emitOutboundClick = (target: 'maps' | 'menu') => {
+  const emitOutboundClick = (
+    target: 'maps' | 'menu',
+    meta?: { linkKind: string; linkLabel: string },
+  ) => {
     trackClientEvent(
       'outbound_click',
       {
@@ -190,6 +195,7 @@ export function RestaurantCard({
         tier: evidence.tier,
         placeId: restaurant.placeId,
         sourceType: evidence.sourceType,
+        ...(meta ? { linkKind: meta.linkKind, linkLabel: meta.linkLabel } : {}),
       },
       searchId,
     );
@@ -315,33 +321,40 @@ export function RestaurantCard({
           <span className={`stamp ${evidence.tier}`}>{stampText}</span>
 
           <div className="links-set">
-            {(primaryDish?.sourceUrl || evidence.sourceUrl) &&
-              evidence.tier !== 'cuisine_only' && (
-                <a
-                  href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    emitOutboundClick('menu');
-                  }}
-                >
-                  <ExternalLink size={12} />
-                  {sourceLinkLabel}
-                </a>
-              )}
-            <a
-              href={restaurant.googleMapsUri}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => {
-                e.stopPropagation();
-                emitOutboundClick('maps');
-              }}
-            >
-              <MapPin size={12} />
-              Maps
-            </a>
+            {sourceLink && (
+              <a
+                href={sourceLink.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  emitOutboundClick('menu', {
+                    linkKind: sourceLink.kind,
+                    linkLabel: sourceLink.label,
+                  });
+                }}
+              >
+                <ExternalLink size={12} />
+                {sourceLink.label}
+              </a>
+            )}
+            {mapsUrl && (
+              <a
+                href={mapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  emitOutboundClick('maps', {
+                    linkKind: 'maps',
+                    linkLabel: 'Maps',
+                  });
+                }}
+              >
+                <MapPin size={12} />
+                Maps
+              </a>
+            )}
           </div>
         </div>
       </div>

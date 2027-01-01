@@ -3,6 +3,7 @@ import type {
   DishExpansion,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import { classifyCardLink } from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { normalizeText } from '../utils/text.js';
@@ -182,13 +183,16 @@ export async function verifyCandidateWave(params: {
     const results: VerifiedRestaurant[] = [];
     for (const c of candidates) {
       if (signal?.aborted) break;
+      const resolvedWebsite = classifyCardLink(c.websiteUri, {
+        googleMapsUri: c.googleMapsUri,
+      });
       const restaurant = toVerifiedRestaurant(c, {
         tier: 'confirmed_menu',
         matchedItemName: `${expansion.canonicalName} Cuisine`,
         price: null,
         snippet: `Matched nearby ${expansion.canonicalName} restaurant within your radius.`,
-        sourceUrl: c.websiteUri ?? c.googleMapsUri,
-        sourceLabel: c.websiteUri ? 'Restaurant website' : 'Google Maps',
+        sourceUrl: resolvedWebsite?.url ?? null,
+        sourceLabel: resolvedWebsite?.label ?? null,
         sourceType: 'official_menu',
         modifierMatch: false,
         verifiedAt: Date.now(),
@@ -301,9 +305,16 @@ export async function verifyCandidateWave(params: {
       let finalEvidence: DishEvidence;
       let shouldCache = true;
 
+      const resolvedGroundedSource = hit
+        ? classifyCardLink(hit.sourceUrl, {
+            sourceType: hit.sourceType,
+            googleMapsUri: candidate.googleMapsUri,
+          })
+        : null;
+
       // Defense-in-depth: never emit an uncited live web-grounding claim as confirmed_menu
       const isUncitedConfirmed =
-        hit?.tier === 'confirmed_menu' && !hit.sourceUrl?.trim();
+        hit?.tier === 'confirmed_menu' && !resolvedGroundedSource;
 
       if (hit && hit.tier !== 'cuisine_only' && !isUncitedConfirmed) {
         finalEvidence = {
@@ -311,8 +322,8 @@ export async function verifyCandidateWave(params: {
           matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
           price: hit.price,
           snippet: hit.snippet,
-          sourceUrl: hit.sourceUrl ?? candidate.googleMapsUri,
-          sourceLabel: hit.sourceLabel ?? 'Web Menu / Reviews',
+          sourceUrl: resolvedGroundedSource?.url ?? null,
+          sourceLabel: resolvedGroundedSource?.label ?? null,
           sourceType: hit.sourceType,
           modifierMatch: hit.modifierMatch,
           verifiedAt: Date.now(),
@@ -459,16 +470,17 @@ export async function verifyCandidateWave(params: {
               relatedCousins: expansion.relatedCousins,
             });
             if (validatedTier === 'confirmed_menu') {
+              const resolvedMenuSource = classifyCardLink(menuBundle.sourceUrl, {
+                sourceType: menuBundle.sourceType,
+                googleMapsUri: candidate.googleMapsUri,
+              });
               exactEvidence = {
                 tier: 'confirmed_menu',
                 matchedItemName,
                 price,
                 snippet,
-                sourceUrl: menuBundle.sourceUrl,
-                sourceLabel:
-                  menuBundle.sourceType === 'pdf_menu'
-                    ? 'PDF Menu'
-                    : 'Official Menu',
+                sourceUrl: resolvedMenuSource?.url ?? null,
+                sourceLabel: resolvedMenuSource?.label ?? null,
                 sourceType: menuBundle.sourceType,
                 modifierMatch,
                 verifiedAt: Date.now(),
@@ -505,14 +517,24 @@ export async function verifyCandidateWave(params: {
               ocrWallStart,
             );
             if (ocr?.found) {
+              const resolvedOcrSource = classifyCardLink(
+                menuBundle.scannedMedia.url,
+                {
+                  sourceType:
+                    menuBundle.scannedMedia.mediaKind === 'pdf'
+                      ? 'pdf_menu'
+                      : 'ocr_menu',
+                  googleMapsUri: candidate.googleMapsUri,
+                },
+              );
               const ocrEvidence: DishEvidence = {
                 tier: ocr.isSimilarCousin ? 'similar_dish' : 'confirmed_menu',
                 matchedItemName:
                   ocr.matchedItemName ?? expansion.canonicalName,
                 price: ocr.price,
                 snippet: ocr.snippet,
-                sourceUrl: menuBundle.scannedMedia.url,
-                sourceLabel: 'Menu Scan (OCR)',
+                sourceUrl: resolvedOcrSource?.url ?? null,
+                sourceLabel: resolvedOcrSource?.label ?? null,
                 sourceType: 'ocr_menu',
                 modifierMatch: ocr.modifierMatch,
                 verifiedAt: Date.now(),
@@ -537,13 +559,20 @@ export async function verifyCandidateWave(params: {
               expansion.relatedCousins,
             );
             if (cousinHit) {
+              const resolvedCousinSource = classifyCardLink(
+                menuBundle.sourceUrl,
+                {
+                  sourceType: menuBundle.sourceType,
+                  googleMapsUri: candidate.googleMapsUri,
+                },
+              );
               similarFallback = {
                 tier: 'similar_dish',
                 matchedItemName: cousinHit.variant,
                 price: cousinHit.price,
                 snippet: cousinHit.snippet,
-                sourceUrl: menuBundle.sourceUrl,
-                sourceLabel: 'Official Menu (Similar Dish)',
+                sourceUrl: resolvedCousinSource?.url ?? null,
+                sourceLabel: resolvedCousinSource?.label ?? null,
                 sourceType: menuBundle.sourceType,
                 modifierMatch: false,
                 verifiedAt: Date.now(),
@@ -582,8 +611,8 @@ export async function verifyCandidateWave(params: {
               matchedItemName: candidateItemName,
               price: reviewHit.price,
               snippet: reviewHit.snippet,
-              sourceUrl: candidate.googleMapsUri,
-              sourceLabel: 'Google Reviews',
+              sourceUrl: null,
+              sourceLabel: null,
               sourceType: 'google_review',
               modifierMatch: hasModifierInText(
                 reviewHit.snippet,
