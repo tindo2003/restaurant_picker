@@ -24,11 +24,11 @@ export interface SourceUrlCandidate {
 
 const CONTROL_CHAR_RE = /[\u0000-\u001F\u007F]/;
 
-// Google Maps host patterns with strict domain boundaries (rejects evilgoogle.com, google.com.evil.com, etc.)
+// Google Maps & Local host patterns with strict domain boundaries (rejects evilgoogle.com, google.com.evil.com, etc.)
 const GOOGLE_MAPS_HOST_RE =
-  /^(?:[a-z0-9-]+\.)*maps\.google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
+  /^(?:[a-z0-9-]+\.)*(?:maps|local)\.google\.(?:com|co\.[a-z]{2,3}|com\.[a-z]{2,3}|[a-z]{2,3})$/;
 const GOOGLE_WEB_HOST_RE =
-  /^(?:www\.|m\.)?google\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
+  /^(?:www\.|m\.)?google\.(?:com|co\.[a-z]{2,3}|com\.[a-z]{2,3}|[a-z]{2,3})$/;
 const YELP_HOST_RE =
   /^(?:[a-z0-9-]+\.)*yelp\.(?:com|co\.[a-z]{2}|com\.[a-z]{2}|[a-z]{2})$/;
 const TRIPADVISOR_HOST_RE =
@@ -45,9 +45,15 @@ const SOCIAL_DOMAINS: ReadonlyArray<{ domains: readonly string[]; label: string 
   { domains: ['linktr.ee'], label: 'Links' },
 ];
 
-const ORDERING_PLATFORMS: readonly string[] = [
-  'toasttab.com',
+// Ordering platforms where a merchant tenant subdomain (e.g. `mypho.square.site/`) is itself an online storefront
+const MERCHANT_SUBDOMAIN_ORDERING_PLATFORMS: readonly string[] = [
   'square.site',
+  'popmenu.com',
+];
+
+// Shared-host / POS ordering platforms that require a real non-corporate storefront path
+const SHARED_HOST_ORDERING_PLATFORMS: readonly string[] = [
+  'toasttab.com',
   'squareup.com',
   'doordash.com',
   'ubereats.com',
@@ -56,7 +62,6 @@ const ORDERING_PLATFORMS: readonly string[] = [
   'chownow.com',
   'menufy.com',
   'beyondmenu.com',
-  'popmenu.com',
   'clover.com',
   'olo.com',
   'spoton.com',
@@ -71,6 +76,83 @@ const ORDERING_PLATFORMS: readonly string[] = [
   'menupages.com',
   'sirved.com',
 ];
+
+const ORDERING_CORPORATE_SUBDOMAINS = new Set([
+  'pos',
+  'help',
+  'support',
+  'blog',
+  'careers',
+  'about',
+  'merchant',
+  'merchants',
+  'developers',
+  'developer',
+  'investors',
+  'docs',
+  'status',
+]);
+
+const ORDERING_CORPORATE_PATH_SEGMENTS = new Set([
+  'about',
+  'about-us',
+  'careers',
+  'jobs',
+  'gift-card',
+  'gift-cards',
+  'giftcards',
+  'point-of-sale',
+  'pos',
+  'pricing',
+  'products',
+  'features',
+  'contact',
+  'contact-us',
+  'privacy',
+  'privacy-policy',
+  'terms',
+  'terms-of-service',
+  'terms-of-use',
+  'legal',
+  'help',
+  'support',
+  'blog',
+  'press',
+  'news',
+  'login',
+  'signin',
+  'signup',
+  'sign-in',
+  'sign-up',
+]);
+
+const PDF_HOSTING_DOMAINS: readonly string[] = [
+  'drive.google.com',
+  'docs.google.com',
+  'dropbox.com',
+  'dl.dropboxusercontent.com',
+  'box.com',
+  'onedrive.live.com',
+  '1drv.ms',
+  's3.amazonaws.com',
+  'storage.googleapis.com',
+];
+
+const PDF_ENDPOINT_TOKENS = new Set([
+  'pdf',
+  'pdfs',
+  'download',
+  'downloads',
+  'file',
+  'files',
+  'document',
+  'documents',
+  'attachment',
+  'attachments',
+]);
+
+const LOCALE_SEGMENT_RE = /^[a-z]{2}(?:-[a-z]{2})?$/i;
+const IPV4_LITERAL_RE = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/;
 
 const EXPLICIT_NON_MENU_SEGMENTS = new Set([
   'home',
@@ -126,6 +208,93 @@ const EXPLICIT_NON_MENU_SEGMENTS = new Set([
   'signin',
   'signup',
   'account',
+  'food-blog',
+]);
+
+// Parent/ancestor sections that never host an official menu (note: `locations` and locale codes are intentionally excluded)
+const NON_MENU_SECTION_SEGMENTS = new Set([
+  'about',
+  'about-us',
+  'aboutus',
+  'blog',
+  'food-blog',
+  'news',
+  'press',
+  'careers',
+  'jobs',
+  'events',
+  'private-events',
+  'private-dining',
+  'faq',
+  'faqs',
+  'contact',
+  'contact-us',
+  'contactus',
+  'privacy',
+  'privacy-policy',
+  'terms',
+  'terms-of-service',
+  'terms-of-use',
+  'legal',
+  'gift-card',
+  'gift-cards',
+  'giftcards',
+  'gallery',
+  'photos',
+  'reservations',
+  'reservation',
+  'reserve',
+  'team',
+  'staff',
+  'reviews',
+  'testimonials',
+  'merch',
+]);
+
+// Strong non-menu intent tokens inside compound slugs (e.g. /about-our-menu, /order-gift-cards, /dinner-reservations)
+const NON_MENU_INTENT_TOKENS = new Set([
+  'about',
+  'gift',
+  'giftcard',
+  'giftcards',
+  'card',
+  'cards',
+  'career',
+  'careers',
+  'job',
+  'jobs',
+  'privacy',
+  'terms',
+  'policy',
+  'story',
+  'contact',
+  'faq',
+  'faqs',
+  'blog',
+  'news',
+  'press',
+  'event',
+  'events',
+  'reservation',
+  'reservations',
+  'reserve',
+  'hours',
+  'driver',
+  'safety',
+  'merch',
+  'award',
+  'awards',
+  'review',
+  'reviews',
+  'private',
+  'team',
+  'staff',
+  'gallery',
+  'photo',
+  'photos',
+  'hero',
+  'banner',
+  'logo',
 ]);
 
 const HOME_SEGMENTS = new Set(['home', 'index']);
@@ -196,7 +365,7 @@ const MENU_HASH_TOKENS = new Set([
   'dimsum',
 ]);
 
-const IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|heic)$/i;
+const IMAGE_EXT_RE = /\.(?:jpe?g|png|webp|gif|heic|avif|svg)$/i;
 const PAGE_EXT_RE = /\.(?:html?|php|aspx?|jsp|cfm)$/i;
 const IMAGE_MENU_SOURCE_TYPES = new Set(['ocr_menu', 'photo_ocr', 'menu_page']);
 
@@ -210,24 +379,186 @@ function hostMatches(hostname: string, domain: string): boolean {
   return h === d || h.endsWith(`.${d}`);
 }
 
+function isDisallowedPrivateHost(host: string): boolean {
+  if (
+    host === 'localhost' ||
+    host === 'localhost.localdomain' ||
+    host.endsWith('.localhost') ||
+    host.endsWith('.localhost.localdomain') ||
+    host.endsWith('.local')
+  ) {
+    return true;
+  }
+  if (host.startsWith('[') && host.endsWith(']')) {
+    return true;
+  }
+  const ipv4Match = IPV4_LITERAL_RE.exec(host);
+  if (ipv4Match) {
+    const a = Number(ipv4Match[1]);
+    const b = Number(ipv4Match[2]);
+    const c = Number(ipv4Match[3]);
+    const d = Number(ipv4Match[4]);
+    if (a > 255 || b > 255 || c > 255 || d > 255) return true;
+    if (a === 127 || a === 0 || a === 10) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+  }
+  return false;
+}
+
+function safeDecodeSegment(rawSegment: string): string {
+  try {
+    return decodeURIComponent(rawSegment);
+  } catch {
+    return rawSegment;
+  }
+}
+
 function stripPageExt(segment: string): string {
   return segment.replace(PAGE_EXT_RE, '');
 }
 
+function normalizeSegment(rawSegment: string): string {
+  return stripPageExt(safeDecodeSegment(rawSegment).toLowerCase()).trim();
+}
+
+function tokenizeSegment(rawSegment: string): string[] {
+  const clean = normalizeSegment(rawSegment);
+  if (!clean) return [];
+  return clean.split(/[\s-_]+/).filter(Boolean);
+}
+
+function segmentHasNonMenuIntent(rawSegment: string): boolean {
+  const tokens = tokenizeSegment(rawSegment);
+  return tokens.some((tok) => NON_MENU_INTENT_TOKENS.has(tok));
+}
+
 function segmentHasMenuIndicator(rawSegment: string): boolean {
-  const clean = stripPageExt(rawSegment.toLowerCase());
+  const clean = normalizeSegment(rawSegment);
   if (!clean) return false;
+  const tokens = clean.split(/[\s-_]+/).filter(Boolean);
+  if (tokens.some((tok) => NON_MENU_INTENT_TOKENS.has(tok))) {
+    return false;
+  }
   if (MENU_EXACT_SEGMENTS.has(clean)) return true;
-  const tokens = clean.split(/[-_]+/).filter(Boolean);
   return tokens.some((tok) => MENU_PATH_TOKENS.has(tok));
 }
 
 function hashHasMenuIndicator(rawHash: string): boolean {
-  const clean = rawHash.replace(/^#/, '').trim().toLowerCase();
+  const clean = safeDecodeSegment(rawHash.replace(/^#/, '')).trim().toLowerCase();
   if (!clean) return false;
+  const tokens = clean.split(/[\s-_/]+/).filter(Boolean);
+  if (tokens.some((tok) => NON_MENU_INTENT_TOKENS.has(tok))) {
+    return false;
+  }
   if (MENU_EXACT_SEGMENTS.has(clean)) return true;
-  const tokens = clean.split(/[-_/]+/).filter(Boolean);
   return tokens.some((tok) => MENU_HASH_TOKENS.has(tok));
+}
+
+function classifyOrderingPlatformUrl(
+  host: string,
+  normalizedSegments: readonly string[],
+  url: string,
+): ResolvedCardLink | null {
+  for (const domain of MERCHANT_SUBDOMAIN_ORDERING_PLATFORMS) {
+    if (!hostMatches(host, domain)) continue;
+    const sub = host === domain ? '' : host.slice(0, host.length - domain.length - 1);
+    const subLabels = sub ? sub.split('.') : [];
+    if (subLabels.some((label) => ORDERING_CORPORATE_SUBDOMAINS.has(label))) {
+      return { url, label: 'Website', kind: 'website' };
+    }
+    if (
+      normalizedSegments.some((seg) => ORDERING_CORPORATE_PATH_SEGMENTS.has(seg))
+    ) {
+      return { url, label: 'Website', kind: 'website' };
+    }
+    const isMerchantSubdomain = sub.length > 0 && sub !== 'www';
+    if (isMerchantSubdomain) {
+      return { url, label: 'Online Menu', kind: 'ordering' };
+    }
+    const hasRealStorefrontPath =
+      normalizedSegments.length > 0 &&
+      !normalizedSegments.every((seg) => LOCALE_SEGMENT_RE.test(seg));
+    return hasRealStorefrontPath
+      ? { url, label: 'Online Menu', kind: 'ordering' }
+      : { url, label: 'Website', kind: 'website' };
+  }
+
+  for (const domain of SHARED_HOST_ORDERING_PLATFORMS) {
+    if (!hostMatches(host, domain)) continue;
+    const sub = host === domain ? '' : host.slice(0, host.length - domain.length - 1);
+    const subLabels = sub ? sub.split('.') : [];
+    if (subLabels.some((label) => ORDERING_CORPORATE_SUBDOMAINS.has(label))) {
+      return { url, label: 'Website', kind: 'website' };
+    }
+    const hasRealStorefrontPath =
+      normalizedSegments.length > 0 &&
+      !normalizedSegments.every((seg) => LOCALE_SEGMENT_RE.test(seg));
+    if (!hasRealStorefrontPath) {
+      return { url, label: 'Website', kind: 'website' };
+    }
+    if (
+      normalizedSegments.some((seg) => ORDERING_CORPORATE_PATH_SEGMENTS.has(seg))
+    ) {
+      return { url, label: 'Website', kind: 'website' };
+    }
+    return { url, label: 'Online Menu', kind: 'ordering' };
+  }
+
+  return null;
+}
+
+function isPlausibleExtensionlessPdfUrl(
+  parsed: URL,
+  host: string,
+  pathname: string,
+  rawSegments: readonly string[],
+  normalizedSegments: readonly string[],
+  leaf: string,
+): boolean {
+  if (rawSegments.length === 0) return false;
+  // Reject explicit HTML/server-page or image file extensions
+  if (PAGE_EXT_RE.test(pathname) || IMAGE_EXT_RE.test(pathname)) {
+    return false;
+  }
+  // Reject bare locale roots (/en, /en/, /vi, /es, /zh, /en-us, etc.)
+  if (
+    normalizedSegments.length === 1 &&
+    LOCALE_SEGMENT_RE.test(normalizedSegments[0])
+  ) {
+    return false;
+  }
+  // Reject non-menu parent sections, explicit non-menu leaves, and compound non-menu leaves
+  if (
+    normalizedSegments.some((seg) => NON_MENU_SECTION_SEGMENTS.has(seg)) ||
+    EXPLICIT_NON_MENU_SEGMENTS.has(leaf) ||
+    segmentHasNonMenuIntent(leaf)
+  ) {
+    return false;
+  }
+  // Document-hosting domains with a non-root path (e.g. drive.google.com/file/d/123/view)
+  if (PDF_HOSTING_DOMAINS.some((domain) => hostMatches(host, domain))) {
+    return true;
+  }
+  // Query hints indicating PDF download/format (e.g. ?format=pdf, ?type=pdf, ?file=menu.pdf)
+  for (const [key, val] of parsed.searchParams.entries()) {
+    const k = key.toLowerCase();
+    const v = val.toLowerCase();
+    if (
+      v === 'pdf' ||
+      v.endsWith('.pdf') ||
+      (k === 'pdf' && v !== '0' && v !== 'false')
+    ) {
+      return true;
+    }
+  }
+  // Path segment indicating a PDF/file/download/document endpoint or genuine extensionless menu slug
+  const hasPdfEndpointToken = rawSegments.some((seg) =>
+    tokenizeSegment(seg).some((tok) => PDF_ENDPOINT_TOKENS.has(tok)),
+  );
+  if (hasPdfEndpointToken) return true;
+  return rawSegments.some((seg) => segmentHasMenuIndicator(seg));
 }
 
 /**
@@ -260,7 +591,8 @@ export function parseHttpUrl(raw: string | null | undefined): URL | null {
     !host.includes('.') ||
     host.startsWith('.') ||
     host.endsWith('.') ||
-    host.includes('..')
+    host.includes('..') ||
+    isDisallowedPrivateHost(host)
   ) {
     return null;
   }
@@ -294,7 +626,12 @@ export function isGoogleMapsUrl(
   if (GOOGLE_MAPS_HOST_RE.test(host)) return true;
   if (
     GOOGLE_WEB_HOST_RE.test(host) &&
-    (path === '/maps' || path.startsWith('/maps/'))
+    (path === '/maps' ||
+      path.startsWith('/maps/') ||
+      path === '/local/place' ||
+      path.startsWith('/local/place/') ||
+      path === '/local/places' ||
+      path.startsWith('/local/places/'))
   ) {
     return true;
   }
@@ -396,37 +733,78 @@ export function classifyCardLink(
     return { url, label: 'OpenTable', kind: 'review' };
   }
 
-  // 3. PDF menus (by `.pdf` pathname or explicit `pdf_menu` sourceType on non-excluded paths)
-  const segments = pathname.split('/').filter(Boolean);
-  const leaf = segments.length > 0 ? stripPageExt(segments[segments.length - 1]) : '';
+  const rawSegments = pathname.split('/').filter(Boolean);
+  const normalizedSegments = rawSegments.map((seg) => normalizeSegment(seg));
+  const leaf =
+    normalizedSegments.length > 0
+      ? normalizedSegments[normalizedSegments.length - 1]
+      : '';
+
+  // 3. Explicit `.pdf` pathname (always a PDF menu outside social/review hosts)
   const isPdfPath = /\.pdf$/i.test(pathname);
+  if (isPdfPath) {
+    return { url, label: 'Menu (PDF)', kind: 'menu' };
+  }
+
+  // 4. Known online ordering / delivery / digital menu platforms (checked BEFORE extensionless `pdf_menu` heuristic)
+  const orderingClassification = classifyOrderingPlatformUrl(
+    host,
+    normalizedSegments,
+    url,
+  );
+  if (orderingClassification) {
+    return orderingClassification;
+  }
+
+  // 5. Extensionless `sourceType === 'pdf_menu'` heuristic (only on plausible PDF-serving endpoints)
   if (
-    isPdfPath ||
-    (sourceType === 'pdf_menu' &&
-      segments.length > 0 &&
-      !EXPLICIT_NON_MENU_SEGMENTS.has(leaf))
+    sourceType === 'pdf_menu' &&
+    isPlausibleExtensionlessPdfUrl(
+      parsed,
+      host,
+      pathname,
+      rawSegments,
+      normalizedSegments,
+      leaf,
+    )
   ) {
     return { url, label: 'Menu (PDF)', kind: 'menu' };
   }
 
-  // 4. Known online ordering / delivery / digital menu platforms
-  if (ORDERING_PLATFORMS.some((domain) => hostMatches(host, domain))) {
-    return { url, label: 'Online Menu', kind: 'ordering' };
+  // 6. General / official restaurant URLs
+  // Gate image URLs strictly behind OCR / menu_page sourceTypes BEFORE path-token matching
+  if (IMAGE_EXT_RE.test(pathname)) {
+    if (sourceType !== null && IMAGE_MENU_SOURCE_TYPES.has(sourceType)) {
+      return { url, label: 'Menu', kind: 'menu' };
+    }
+    return { url, label: 'Website', kind: 'website' };
   }
 
-  // 5. General / official restaurant URLs
   const hasMenuHash = hashHasMenuIndicator(hash);
 
+  // Reject non-menu parent/ancestor sections anywhere in path (e.g. /blog/our-new-menu, /private-dining/dinner)
+  if (normalizedSegments.some((seg) => NON_MENU_SECTION_SEGMENTS.has(seg))) {
+    return { url, label: 'Website', kind: 'website' };
+  }
+
   // Explicit non-menu leaf pages (e.g. /about, /contact, /locations, /privacy, /home)
-  if (segments.length > 0 && EXPLICIT_NON_MENU_SEGMENTS.has(leaf)) {
+  if (normalizedSegments.length > 0 && EXPLICIT_NON_MENU_SEGMENTS.has(leaf)) {
     if (HOME_SEGMENTS.has(leaf) && hasMenuHash) {
       return { url, label: 'Menu', kind: 'menu' };
     }
     return { url, label: 'Website', kind: 'website' };
   }
 
+  // Compound non-menu leaf slugs (e.g. /about-our-menu, /order-gift-cards, /dinner-reservations)
+  if (
+    rawSegments.length > 0 &&
+    segmentHasNonMenuIntent(rawSegments[rawSegments.length - 1])
+  ) {
+    return { url, label: 'Website', kind: 'website' };
+  }
+
   // Root homepage without menu subdomain or menu hash -> always 'Website'
-  if (segments.length === 0) {
+  if (rawSegments.length === 0) {
     if (MENU_SUBDOMAIN_RE.test(host) || hasMenuHash) {
       return { url, label: 'Menu', kind: 'menu' };
     }
@@ -436,11 +814,8 @@ export function classifyCardLink(
   // Genuine menu indicators on official restaurant URLs
   if (
     MENU_SUBDOMAIN_RE.test(host) ||
-    segments.some((seg) => segmentHasMenuIndicator(seg)) ||
-    hasMenuHash ||
-    (IMAGE_EXT_RE.test(pathname) &&
-      sourceType !== null &&
-      IMAGE_MENU_SOURCE_TYPES.has(sourceType))
+    rawSegments.some((seg) => segmentHasMenuIndicator(seg)) ||
+    hasMenuHash
   ) {
     return { url, label: 'Menu', kind: 'menu' };
   }
@@ -479,11 +854,21 @@ export function resolveCardSourceLink(
     return null;
   }
 
+  const primaryDishInheritsEvidenceSourceType =
+    Boolean(primaryDish?.sourceUrl) &&
+    (!restaurant.evidence.sourceUrl ||
+      urlsReferToSameDestination(
+        primaryDish?.sourceUrl,
+        restaurant.evidence.sourceUrl,
+      ));
+
   return resolveFirstCardLink(
     [
       {
         url: primaryDish?.sourceUrl,
-        sourceType: restaurant.evidence.sourceType,
+        sourceType: primaryDishInheritsEvidenceSourceType
+          ? restaurant.evidence.sourceType
+          : undefined,
       },
       {
         url: restaurant.evidence.sourceUrl,

@@ -7,8 +7,11 @@ import type {
   VerifiedRestaurant,
 } from '../../../shared/types.js';
 import {
+  classifyCardLink,
+  resolveCardMapsLink,
   resolveFirstCardLink,
   sanitizeSourceUrl,
+  urlsReferToSameDestination,
 } from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import {
@@ -483,11 +486,24 @@ function buildLocalEvidence(
 
   const resolvedSource = resolveFirstCardLink(
     [
-      { url: top?.sourceUrl, sourceType: r.sourceType },
+      ...sanitizedDishes.map((d) => ({
+        url: d.sourceUrl,
+        sourceType: r.sourceType,
+      })),
       { url: websiteUri },
     ],
     googleMapsUri,
   );
+
+  const resolvedFromDish =
+    resolvedSource !== null &&
+    sanitizedDishes.some(
+      (d) =>
+        d.sourceUrl !== null &&
+        urlsReferToSameDestination(d.sourceUrl, resolvedSource.url),
+    );
+  const isIndexedOcr =
+    r.sourceType === 'photo_ocr' || r.sourceType === 'ocr_menu';
 
   const sourceType: VerificationSourceType =
     resolvedSource?.label === 'Menu (PDF)'
@@ -498,7 +514,11 @@ function buildLocalEvidence(
           ? resolvedSource.label === 'Reddit'
             ? 'reddit'
             : 'web_review'
-          : 'official_menu';
+          : isIndexedOcr &&
+              resolvedFromDish &&
+              resolvedSource?.kind === 'menu'
+            ? 'ocr_menu'
+            : 'official_menu';
 
   return {
     tier: r.matchTier,
@@ -522,7 +542,9 @@ function toVerifiedFromLocal(
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
     `${r.name} ${r.address} ${r.city}`.trim(),
   )}`;
-  const googleMapsUri = hydrated?.googleMapsUri ?? fallbackMapsUri;
+  const googleMapsUri =
+    resolveCardMapsLink({ googleMapsUri: hydrated?.googleMapsUri ?? '' }) ??
+    fallbackMapsUri;
   const websiteUri =
     sanitizeSourceUrl(hydrated?.websiteUri, googleMapsUri) ??
     sanitizeSourceUrl(r.websiteUrl, googleMapsUri);
@@ -748,20 +770,70 @@ export async function hydrateLocalRestaurants(
       const existingDishes = existing.matchedDishes ?? [];
       const candidateDishes = r.matchedDishes ?? [];
       const merged = [...existingDishes];
-      const seenNames = new Set(
-        merged.map((d) => normalizeText(d.canonicalName || d.name || '')),
-      );
+      const seenNames = new Map<string, number>();
+      merged.forEach((d, idx) => {
+        const norm = normalizeText(d.canonicalName || d.name || '');
+        if (norm && !seenNames.has(norm)) seenNames.set(norm, idx);
+      });
+      let dishesChanged = false;
       for (const dish of candidateDishes) {
-        if (merged.length >= 3) break;
         const norm = normalizeText(dish.canonicalName || dish.name || '');
-        if (norm && !seenNames.has(norm)) {
-          seenNames.add(norm);
-          merged.push(dish);
+        if (!norm) continue;
+        const existingIdx = seenNames.get(norm);
+        if (existingIdx !== undefined) {
+          if (!merged[existingIdx].sourceUrl && dish.sourceUrl) {
+            merged[existingIdx] = {
+              ...merged[existingIdx],
+              sourceUrl: sanitizeSourceUrl(
+                dish.sourceUrl,
+                existing.googleMapsUri,
+              ),
+            };
+            dishesChanged = true;
+          }
+          continue;
         }
+        if (merged.length >= 3) continue;
+        seenNames.set(norm, merged.length);
+        merged.push(dish);
+        dishesChanged = true;
       }
-      if (merged.length !== existingDishes.length) {
+
+      const nextWebsiteUri =
+        existing.websiteUri ??
+        sanitizeSourceUrl(r.websiteUri, existing.googleMapsUri);
+      const existingValidSource = existing.evidence.sourceUrl
+        ? classifyCardLink(existing.evidence.sourceUrl, {
+            sourceType: existing.evidence.sourceType,
+            googleMapsUri: existing.googleMapsUri,
+          })
+        : null;
+      const candidateValidSource = r.evidence.sourceUrl
+        ? classifyCardLink(r.evidence.sourceUrl, {
+            sourceType: r.evidence.sourceType,
+            googleMapsUri: existing.googleMapsUri,
+          })
+        : null;
+      const shouldBackfillEvidence =
+        existingValidSource === null && candidateValidSource !== null;
+      const nextEvidence = shouldBackfillEvidence
+        ? {
+            ...existing.evidence,
+            sourceUrl: candidateValidSource.url,
+            sourceLabel: candidateValidSource.label,
+            sourceType: r.evidence.sourceType,
+          }
+        : existing.evidence;
+
+      if (
+        dishesChanged ||
+        nextWebsiteUri !== existing.websiteUri ||
+        shouldBackfillEvidence
+      ) {
         dedupedByPlaceId.set(r.placeId, {
           ...existing,
+          websiteUri: nextWebsiteUri,
+          evidence: nextEvidence,
           matchedDishes: merged,
         });
       }

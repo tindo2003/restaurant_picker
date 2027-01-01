@@ -1,9 +1,13 @@
 import type {
   DishEvidence,
   DishExpansion,
+  VerificationSourceType,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
-import { classifyCardLink } from '../../../shared/cardLinks.js';
+import {
+  classifyCardLink,
+  sanitizeSourceUrl,
+} from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
 import { normalizeText } from '../utils/text.js';
@@ -48,6 +52,28 @@ function hasModifierInText(text: string, modifiers: string[]): boolean {
   });
 }
 
+function sanitizeCachedEvidence(
+  evidence: DishEvidence,
+  googleMapsUri: string,
+): DishEvidence {
+  if (evidence.tier === 'cuisine_only') {
+    return {
+      ...evidence,
+      sourceUrl: null,
+      sourceLabel: null,
+    };
+  }
+  const resolved = classifyCardLink(evidence.sourceUrl, {
+    sourceType: evidence.sourceType,
+    googleMapsUri,
+  });
+  return {
+    ...evidence,
+    sourceUrl: resolved?.url ?? null,
+    sourceLabel: resolved?.label ?? null,
+  };
+}
+
 function toVerifiedRestaurant(
   candidate: CandidatePlace,
   evidence: DishEvidence,
@@ -65,7 +91,10 @@ function toVerifiedRestaurant(
     priceLevel: candidate.priceLevel,
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
-    websiteUri: candidate.websiteUri,
+    websiteUri: sanitizeSourceUrl(
+      candidate.websiteUri,
+      candidate.googleMapsUri,
+    ),
     googleMapsUri: candidate.googleMapsUri,
     cuisineLabel: candidate.cuisineLabel,
     evidence,
@@ -161,6 +190,8 @@ export async function verifyCandidateWave(params: {
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
   verifyGroundingBatchFn?: typeof verifyBatchWithBedrockGrounding;
+  fetchRestaurantMenuFn?: typeof fetchRestaurantMenu;
+  extractDishFromMenuMediaFn?: typeof extractDishFromMenuMedia;
 }): Promise<VerifiedRestaurant[]> {
   const {
     candidates,
@@ -172,6 +203,8 @@ export async function verifyCandidateWave(params: {
     onResult,
     onProgress,
     verifyGroundingBatchFn,
+    fetchRestaurantMenuFn = fetchRestaurantMenu,
+    extractDishFromMenuMediaFn,
   } = params;
 
   if (expansion.queryType === 'non_food') {
@@ -397,7 +430,11 @@ export async function verifyCandidateWave(params: {
         );
         if (cachedEvidence) {
           counters.cacheHits += 1;
-          const verified = toVerifiedRestaurant(candidate, cachedEvidence);
+          const sanitizedEvidence = sanitizeCachedEvidence(
+            cachedEvidence,
+            candidate.googleMapsUri,
+          );
+          const verified = toVerifiedRestaurant(candidate, sanitizedEvidence);
           emitted.push(verified);
           onResult(verified);
           onProgress(1, `Loaded cached verification for ${candidate.name}`);
@@ -412,7 +449,10 @@ export async function verifyCandidateWave(params: {
       if (candidate.websiteUri && !signal?.aborted) {
         const menuStart = performance.now();
         const menuWallStart = Date.now();
-        const menuBundle = await fetchRestaurantMenu(candidate.websiteUri, signal);
+        const menuBundle = await fetchRestaurantMenuFn(
+          candidate.websiteUri,
+          signal,
+        );
         recordSpan(
           'live.menu_fetch',
           performance.now() - menuStart,
@@ -492,14 +532,16 @@ export async function verifyCandidateWave(params: {
           if (
             !exactEvidence &&
             menuBundle.scannedMedia &&
-            isBedrockConfigured() &&
+            (Boolean(extractDishFromMenuMediaFn) || isBedrockConfigured()) &&
             !signal?.aborted
           ) {
             // 2B. Scanned PDF or menu photo -> AWS Bedrock Amazon Nova 2 Lite multimodal OCR
             counters.bedrockCalls += 1;
             const ocrStart = performance.now();
             const ocrWallStart = Date.now();
-            const ocr = await extractDishFromMenuMedia({
+            const ocr = await (
+              extractDishFromMenuMediaFn ?? extractDishFromMenuMedia
+            )({
               restaurantName: candidate.name,
               canonicalDish: expansion.canonicalName,
               variants: expansion.variants,
@@ -517,13 +559,14 @@ export async function verifyCandidateWave(params: {
               ocrWallStart,
             );
             if (ocr?.found) {
+              const ocrInputSourceType: VerificationSourceType =
+                menuBundle.scannedMedia.mediaKind === 'pdf'
+                  ? 'pdf_menu'
+                  : 'ocr_menu';
               const resolvedOcrSource = classifyCardLink(
                 menuBundle.scannedMedia.url,
                 {
-                  sourceType:
-                    menuBundle.scannedMedia.mediaKind === 'pdf'
-                      ? 'pdf_menu'
-                      : 'ocr_menu',
+                  sourceType: ocrInputSourceType,
                   googleMapsUri: candidate.googleMapsUri,
                 },
               );
@@ -535,7 +578,10 @@ export async function verifyCandidateWave(params: {
                 snippet: ocr.snippet,
                 sourceUrl: resolvedOcrSource?.url ?? null,
                 sourceLabel: resolvedOcrSource?.label ?? null,
-                sourceType: 'ocr_menu',
+                sourceType:
+                  resolvedOcrSource?.label === 'Menu (PDF)'
+                    ? 'pdf_menu'
+                    : 'ocr_menu',
                 modifierMatch: ocr.modifierMatch,
                 verifiedAt: Date.now(),
                 fromCache: false,

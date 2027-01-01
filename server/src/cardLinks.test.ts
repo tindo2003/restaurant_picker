@@ -110,6 +110,17 @@ describe('parseHttpUrl', () => {
       'https://user:pass@example.com/menu',
       'https://example.com/menu\nbar',
       'https://example.com/\u0000menu',
+      'http://127.0.0.1/menu',
+      'http://0.0.0.0/menu',
+      'http://10.0.0.1/menu',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://192.168.1.1/menu',
+      'http://172.16.0.1/menu',
+      'http://172.31.255.255/menu',
+      'http://[::1]/menu',
+      'http://foo.localhost/menu',
+      'http://localhost.localdomain/menu',
+      'http://printer.local/menu',
     ];
     for (const raw of invalid) {
       expect(parseHttpUrl(raw), `expected null for ${String(raw)}`).toBeNull();
@@ -135,9 +146,16 @@ describe('isGoogleMapsUrl & urlsReferToSameDestination', () => {
       'https://www.goo.gl/maps/abcDEF123',
       'https://g.page/pho-ha-noi',
       'https://g.page/r/CSomething/review',
+      'https://www.google.com/local/place/fid/0x808fccb/photosphere',
+      'https://www.google.com/local/place/pho/menu',
+      'https://www.google.com/local/places/123',
+      'https://local.google.com/place?id=123',
+      'https://maps.google.cat/?q=pho',
+      'https://www.google.cat/maps/place/Pho',
     ];
     for (const url of mapsUrls) {
       expect(isGoogleMapsUrl(url), `expected true for ${url}`).toBe(true);
+      expect(classifyCardLink(url), `expected null classification for ${url}`).toBeNull();
     }
   });
 
@@ -211,12 +229,56 @@ describe('classifyCardLink', () => {
         sourceType: 'pdf_menu',
       })?.label,
     ).toBe('Instagram');
+    // pdf_menu precedence & tightened extensionless heuristic
+    expect(
+      classifyCardLink('https://order.toasttab.com/online/pho-ha-noi', {
+        sourceType: 'pdf_menu',
+      }),
+    ).toEqual({
+      url: 'https://order.toasttab.com/online/pho-ha-noi',
+      label: 'Online Menu',
+      kind: 'ordering',
+    });
+    expect(
+      classifyCardLink('https://pho.example.com/menu.html', {
+        sourceType: 'pdf_menu',
+      }),
+    ).toEqual({
+      url: 'https://pho.example.com/menu.html',
+      label: 'Menu',
+      kind: 'menu',
+    });
+    for (const nonPdfUrl of [
+      'https://pho.example.com/assets/photo.jpg',
+      'https://pho.example.com/en/',
+      'https://pho.example.com/vi',
+      'https://pho.example.com/locations/san-jose',
+      'https://pho.example.com/about-our-menu',
+      'https://pho.example.com/contact',
+    ]) {
+      expect(
+        classifyCardLink(nonPdfUrl, { sourceType: 'pdf_menu' }),
+        `expected Website for ${nonPdfUrl} with pdf_menu`,
+      ).toMatchObject({ label: 'Website', kind: 'website' });
+    }
+    expect(
+      classifyCardLink('https://pho.example.com/download/menu', {
+        sourceType: 'pdf_menu',
+      }),
+    ).toMatchObject({ label: 'Menu (PDF)', kind: 'menu' });
+    expect(
+      classifyCardLink('https://pho.example.com/api/export?format=pdf', {
+        sourceType: 'pdf_menu',
+      }),
+    ).toMatchObject({ label: 'Menu (PDF)', kind: 'menu' });
   });
 
-  it('classifies known online ordering and delivery platforms as Online Menu', () => {
+  it('classifies known online ordering storefronts as Online Menu and corporate/root pages as Website', () => {
     const orderingUrls = [
       'https://order.toasttab.com/online/pho-ha-noi',
+      'https://www.toasttab.com/local/order/pho-ha-noi',
       'https://pho-ha-noi.square.site/',
+      'https://mypho.popmenu.com/',
       'https://squareup.com/store/pho-ha-noi',
       'https://www.doordash.com/store/pho-ha-noi-123/',
       'https://www.ubereats.com/store/pho-ha-noi/abc',
@@ -245,6 +307,32 @@ describe('classifyCardLink', () => {
       expect(res, `expected Online Menu for ${url}`).toMatchObject({
         label: 'Online Menu',
         kind: 'ordering',
+      });
+    }
+
+    const corporateOrderingUrls = [
+      'https://squareup.com',
+      'https://www.squareup.com/',
+      'https://squareup.com/us/en/point-of-sale',
+      'https://squareup.com/gift-cards',
+      'https://www.toasttab.com/',
+      'https://pos.toasttab.com/',
+      'https://www.toasttab.com/about',
+      'https://www.doordash.com/',
+      'https://www.doordash.com/about',
+      'https://order.online/',
+      'https://square.site/',
+      'https://www.ubereats.com/',
+      'https://www.grubhub.com/',
+      'https://www.clover.com/',
+      'https://www.popmenu.com/',
+      'https://popmenu.com/',
+    ];
+    for (const url of corporateOrderingUrls) {
+      const res = classifyCardLink(url);
+      expect(res, `expected Website for corporate/root ordering URL ${url}`).toMatchObject({
+        label: 'Website',
+        kind: 'website',
       });
     }
   });
@@ -353,6 +441,24 @@ describe('classifyCardLink', () => {
       'https://phospot.example.com/menu/privacy',
       'https://menu.phospot.example.com/about',
       'https://phospot.example.com/our-chefs',
+      'https://phospot.example.com/about-our-menu',
+      'https://phospot.example.com/order-gift-cards',
+      'https://phospot.example.com/gift-card-order',
+      'https://phospot.example.com/about-our-food',
+      'https://phospot.example.com/dinner-reservations',
+      'https://phospot.example.com/food-blog',
+      'https://phospot.example.com/food-blog/best-soup',
+      'https://phospot.example.com/blog/our-new-menu',
+      'https://phospot.example.com/blog/best-noodles-san-jose',
+      'https://phospot.example.com/news/lunch-hours-update',
+      'https://phospot.example.com/press/best-soups-award',
+      'https://phospot.example.com/careers/delivery-driver',
+      'https://phospot.example.com/about/food-safety',
+      'https://phospot.example.com/events/private-dinner',
+      'https://phospot.example.com/private-dining/dinner',
+      'https://phospot.example.com/faq/order-policy',
+      'https://phospot.example.com/images/food-hero.jpg',
+      'https://phospot.example.com/assets/noodles-banner.png',
     ];
     for (const url of websiteUrls) {
       const res = classifyCardLink(url, { sourceType: 'official_menu' });
@@ -368,6 +474,8 @@ describe('classifyCardLink', () => {
       'https://menu.phospot.example.com/',
       'https://order.phospot.example.com/',
       'https://phospot.example.com/menu',
+      'https://phospot.example.com/en/menu',
+      'https://phospot.example.com/Dinner%20Menu',
       'https://phospot.example.com/menus/dinner',
       'https://phospot.example.com/locations/san-jose/menu',
       'https://phospot.example.com/food',
@@ -411,6 +519,9 @@ describe('classifyCardLink', () => {
       classifyCardLink('https://cdn.example.com/uploads/storefront.jpg', {
         sourceType: 'official_menu',
       }),
+    ).toMatchObject({ label: 'Website', kind: 'website' });
+    expect(
+      classifyCardLink('https://phospot.example.com/images/food-hero.jpg'),
     ).toMatchObject({ label: 'Website', kind: 'website' });
   });
 
@@ -465,6 +576,74 @@ describe('resolveCardSourceLink & resolveCardMapsLink', () => {
       url: 'https://testnoodle.example.com/',
       label: 'Website',
       kind: 'website',
+    });
+  });
+
+  it('does not bleed evidence.sourceType onto a Choice C3 primaryDish with a different sourceUrl', () => {
+    const pdfRestaurant = makeRestaurant({
+      websiteUri: 'https://spot.example.com/',
+      evidence: {
+        ...makeRestaurant().evidence,
+        sourceUrl: 'https://spot.example.com/dinner.pdf',
+        sourceLabel: 'Menu (PDF)',
+        sourceType: 'pdf_menu',
+      },
+    });
+
+    // Different HTML menu dish URL -> Menu (NOT Menu (PDF))
+    expect(
+      resolveCardSourceLink(
+        pdfRestaurant,
+        makeDish({ sourceUrl: 'https://spot.example.com/lunch-menu' }),
+      ),
+    ).toEqual({
+      url: 'https://spot.example.com/lunch-menu',
+      label: 'Menu',
+      kind: 'menu',
+    });
+
+    // Different Toast ordering dish URL -> Online Menu (NOT Menu (PDF))
+    expect(
+      resolveCardSourceLink(
+        pdfRestaurant,
+        makeDish({ sourceUrl: 'https://order.toasttab.com/online/spot' }),
+      ),
+    ).toEqual({
+      url: 'https://order.toasttab.com/online/spot',
+      label: 'Online Menu',
+      kind: 'ordering',
+    });
+
+    // Different location page dish URL -> Website (NOT Menu (PDF))
+    expect(
+      resolveCardSourceLink(
+        pdfRestaurant,
+        makeDish({ sourceUrl: 'https://spot.example.com/locations/san-jose' }),
+      ),
+    ).toEqual({
+      url: 'https://spot.example.com/locations/san-jose',
+      label: 'Website',
+      kind: 'website',
+    });
+
+    // Matching extensionless Drive PDF URL -> inherits pdf_menu -> Menu (PDF)
+    const drivePdfRestaurant = makeRestaurant({
+      evidence: {
+        ...makeRestaurant().evidence,
+        sourceUrl: 'https://drive.google.com/file/d/12345/view',
+        sourceLabel: 'Menu (PDF)',
+        sourceType: 'pdf_menu',
+      },
+    });
+    expect(
+      resolveCardSourceLink(
+        drivePdfRestaurant,
+        makeDish({ sourceUrl: 'https://drive.google.com/file/d/12345/view' }),
+      ),
+    ).toEqual({
+      url: 'https://drive.google.com/file/d/12345/view',
+      label: 'Menu (PDF)',
+      kind: 'menu',
     });
   });
 
@@ -603,6 +782,218 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
     // 6. Instagram labeled Instagram
     const r6 = byId.get('local:bay-area:6')!;
     expect(r6.evidence.sourceLabel).toBe('Instagram');
+  });
+
+  it('placesHydrator falls through matchedDishes[1..n], preserves ocr_menu, validates googleMapsUri, and backfills cross-shard merges', async () => {
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    const makeMultiDishLocal = (
+      overrides: Partial<LocalMatchedRestaurant> & {
+        restaurantId: number;
+        placeId: string;
+        matchedDishes: MatchedMenuDish[];
+      },
+    ): LocalMatchedRestaurant => ({
+      shardId: 'bay-area',
+      matchTier: 'confirmed_menu',
+      name: `Spot ${overrides.restaurantId}`,
+      address: '100 Main St',
+      city: 'San Jose',
+      postalCode: '95112',
+      lat: 37.33,
+      lng: -121.88,
+      phone: null,
+      websiteUrl: null,
+      sourceType: 'official_site',
+      distanceMiles: 1.0,
+      bestRrfScore: 0.05,
+      bestVectorScore: 0.85,
+      clusterLabels: new Map([['sup_cua', 'Súp Cua']]),
+      ...overrides,
+    });
+
+    // Seed hydrated place with empty googleMapsUri & cross-shard shared Google Place ID
+    await cache.upsertPlace({
+      placeId: 'ChIJ-empty-maps',
+      name: 'Empty Maps Spot',
+      address: '200 Main St, San Jose, CA 95112',
+      city: 'San Jose',
+      lat: 37.33,
+      lng: -121.88,
+      rating: 4.4,
+      ratingCount: 50,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '10:00 AM – 9:00 PM',
+      websiteUri: 'https://spot-empty-maps.example.com/',
+      googleMapsUri: '',
+      cuisineLabel: 'Vietnamese Restaurant',
+      reviews: [],
+      updatedAt: Date.now(),
+    });
+    await cache.setPlaceLink('bay-area:10', 'ChIJ-empty-maps');
+
+    await cache.upsertPlace({
+      placeId: 'ChIJ-cross-shard',
+      name: 'Border Noodle House',
+      address: '300 Border Rd, San Jose, CA 95112',
+      city: 'San Jose',
+      lat: 37.34,
+      lng: -121.89,
+      rating: 4.6,
+      ratingCount: 120,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 9:00 PM',
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?cid=999999',
+      cuisineLabel: 'Vietnamese Restaurant',
+      reviews: [],
+      updatedAt: Date.now(),
+    });
+    await cache.setPlaceLink('bay-area:11', 'ChIJ-cross-shard');
+    await cache.setPlaceLink('south-bay:12', 'ChIJ-cross-shard');
+
+    const hydrated = await hydrateLocalRestaurants(
+      [
+        // matchedDishes[0] is chain-clone://, matchedDishes[1] is valid menu URL
+        makeMultiDishLocal({
+          restaurantId: 1,
+          placeId: 'local:bay-area:1',
+          websiteUrl: 'https://spot1.example.com/',
+          matchedDishes: [
+            makeDish({ dishId: 1, sourceUrl: 'chain-clone://restaurant/1' }),
+            makeDish({ dishId: 2, name: 'Phở', canonicalName: 'pho', sourceUrl: 'https://spot1.example.com/menu' }),
+          ],
+        }),
+        // matchedDishes[0] is Maps URL, matchedDishes[1] is Toast ordering URL
+        makeMultiDishLocal({
+          restaurantId: 2,
+          placeId: 'local:bay-area:2',
+          websiteUrl: 'https://spot2.example.com/',
+          matchedDishes: [
+            makeDish({ dishId: 3, sourceUrl: 'https://maps.google.com/?cid=2' }),
+            makeDish({ dishId: 4, name: 'Phở', canonicalName: 'pho', sourceUrl: 'https://order.toasttab.com/online/spot2' }),
+          ],
+        }),
+        // matchedDishes[0] is null, matchedDishes[1] is PDF menu
+        makeMultiDishLocal({
+          restaurantId: 3,
+          placeId: 'local:bay-area:3',
+          matchedDishes: [
+            makeDish({ dishId: 5, sourceUrl: null }),
+            makeDish({ dishId: 6, name: 'Phở', canonicalName: 'pho', sourceUrl: 'https://spot3.example.com/lunch.pdf' }),
+          ],
+        }),
+        // Indexed photo_ocr CDN image preserves sourceType: 'ocr_menu' and matches resolveCardSourceLink
+        makeMultiDishLocal({
+          restaurantId: 4,
+          placeId: 'local:bay-area:4',
+          sourceType: 'photo_ocr',
+          websiteUrl: 'https://spot4.example.com/',
+          matchedDishes: [
+            makeDish({ dishId: 7, sourceUrl: 'https://cdn.example.com/uploads/scan-1.jpg' }),
+          ],
+        }),
+        // Indexed photo_ocr falling back to websiteUri does NOT wrongly emit ocr_menu
+        makeMultiDishLocal({
+          restaurantId: 5,
+          placeId: 'local:bay-area:5',
+          sourceType: 'photo_ocr',
+          websiteUrl: 'https://spot5.example.com/',
+          matchedDishes: [
+            makeDish({ dishId: 8, sourceUrl: 'chain-clone://restaurant/5' }),
+          ],
+        }),
+        // Hydrated place with empty "" googleMapsUri falls back cleanly to fallbackMapsUri
+        makeMultiDishLocal({
+          restaurantId: 10,
+          placeId: 'local:bay-area:10',
+          matchedDishes: [
+            makeDish({ dishId: 9, sourceUrl: 'https://spot-empty-maps.example.com/menu' }),
+          ],
+        }),
+        // Cross-shard merge: shard A lacks links, shard B provides valid menu + websiteUri
+        makeMultiDishLocal({
+          shardId: 'bay-area',
+          restaurantId: 11,
+          placeId: 'local:bay-area:11',
+          websiteUrl: null,
+          matchedDishes: [
+            makeDish({ dishId: 10, name: 'Súp Cua', canonicalName: 'sup cua', sourceUrl: 'chain-clone://restaurant/11' }),
+          ],
+        }),
+        makeMultiDishLocal({
+          shardId: 'south-bay',
+          restaurantId: 12,
+          placeId: 'local:south-bay:12',
+          websiteUrl: 'https://border-noodle.example.com/',
+          matchedDishes: [
+            makeDish({ dishId: 11, name: 'Bún Bò Huế', canonicalName: 'bun bo hue', sourceUrl: 'https://border-noodle.example.com/menu' }),
+          ],
+        }),
+      ],
+      cache,
+      { skipNetwork: true },
+    );
+
+    const byId = new Map(hydrated.restaurants.map((r) => [r.placeId, r]));
+
+    // 1. Falls through to matchedDishes[1] Menu
+    const r1 = byId.get('local:bay-area:1')!;
+    expect(r1.evidence.sourceUrl).toBe('https://spot1.example.com/menu');
+    expect(r1.evidence.sourceLabel).toBe('Menu');
+    expect(resolveCardSourceLink(r1, r1.matchedDishes?.[0])).toMatchObject({
+      url: 'https://spot1.example.com/menu',
+      label: 'Menu',
+      kind: 'menu',
+    });
+
+    // 2. Falls through to matchedDishes[1] Toast Online Menu
+    const r2 = byId.get('local:bay-area:2')!;
+    expect(r2.evidence.sourceUrl).toBe('https://order.toasttab.com/online/spot2');
+    expect(r2.evidence.sourceLabel).toBe('Online Menu');
+    expect(r2.evidence.sourceType).toBe('delivery_menu');
+
+    // 3. Falls through to matchedDishes[1] PDF Menu
+    const r3 = byId.get('local:bay-area:3')!;
+    expect(r3.evidence.sourceUrl).toBe('https://spot3.example.com/lunch.pdf');
+    expect(r3.evidence.sourceLabel).toBe('Menu (PDF)');
+    expect(r3.evidence.sourceType).toBe('pdf_menu');
+
+    // 4. Indexed photo_ocr preserves ocr_menu so frontend agrees on Menu
+    const r4 = byId.get('local:bay-area:4')!;
+    expect(r4.evidence.sourceUrl).toBe('https://cdn.example.com/uploads/scan-1.jpg');
+    expect(r4.evidence.sourceLabel).toBe('Menu');
+    expect(r4.evidence.sourceType).toBe('ocr_menu');
+    expect(resolveCardSourceLink(r4, r4.matchedDishes?.[0])).toEqual({
+      url: 'https://cdn.example.com/uploads/scan-1.jpg',
+      label: 'Menu',
+      kind: 'menu',
+    });
+
+    // 5. Website fallback from photo_ocr record does NOT emit ocr_menu
+    const r5 = byId.get('local:bay-area:5')!;
+    expect(r5.evidence.sourceUrl).toBe('https://spot5.example.com/');
+    expect(r5.evidence.sourceLabel).toBe('Website');
+    expect(r5.evidence.sourceType).toBe('official_menu');
+
+    // 6. Empty hydrated googleMapsUri falls back to valid Google Maps search URL
+    const rEmptyMaps = byId.get('ChIJ-empty-maps')!;
+    expect(resolveCardMapsLink(rEmptyMaps)).toMatch(
+      /^https:\/\/www\.google\.com\/maps\/search\/\?api=1&query=/,
+    );
+
+    // 7. Cross-shard same-tier merge backfills websiteUri and evidence source link
+    const rCross = byId.get('ChIJ-cross-shard')!;
+    expect(rCross.websiteUri).toBe('https://border-noodle.example.com/');
+    expect(rCross.evidence.sourceUrl).toBe('https://border-noodle.example.com/menu');
+    expect(rCross.evidence.sourceLabel).toBe('Menu');
+    expect(resolveCardSourceLink(rCross, rCross.matchedDishes?.[0])).toEqual({
+      url: 'https://border-noodle.example.com/menu',
+      label: 'Menu',
+      kind: 'menu',
+    });
   });
 
   it('verifier never duplicates googleMapsUri on cuisine search, Google Reviews, or uncited mentions', async () => {
@@ -785,6 +1176,158 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
     expect(gById.get('c-mention-reddit')!.evidence.sourceLabel).toBe('Reddit');
     expect(gById.get('c-confirmed-maps')!.evidence.tier).toBe('cuisine_only');
     expect(gById.get('c-confirmed-maps')!.evidence.sourceUrl).toBeNull();
+
+    // 4. Extensionless scanned PDF OCR keeps sourceType: 'pdf_menu' and agrees with resolveCardSourceLink
+    const ocrOut = await verifyCandidateWave({
+      candidates: [
+        makeCandidate('c-ocr-drive-pdf', 'https://drive-spot.example.com/'),
+      ],
+      expansion: {
+        rawQuery: 'sup cua',
+        queryType: 'dish',
+        canonicalName: 'Súp Cua',
+        variants: ['súp cua', 'sup cua'],
+        modifiers: [],
+        inferredCuisine: 'Vietnamese',
+        relatedCousins: [],
+        openLateRequested: false,
+        searchQueries: ['Súp Cua'],
+      },
+      cache,
+      refresh: true,
+      counters: { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 },
+      onResult: () => {},
+      onProgress: () => {},
+      fetchRestaurantMenuFn: async () => ({
+        extractedText: '',
+        sourceUrl: 'https://drive.google.com/file/d/12345/view',
+        sourceType: 'pdf_menu',
+        scannedMedia: {
+          bytes: new Uint8Array([0x25, 0x50, 0x44, 0x46]),
+          mediaKind: 'pdf',
+          url: 'https://drive.google.com/file/d/12345/view',
+        },
+      }),
+      extractDishFromMenuMediaFn: async () => ({
+        found: true,
+        isSimilarCousin: false,
+        matchedItemName: 'Súp Cua',
+        price: '$14.00',
+        snippet: 'Súp Cua — Crab and asparagus soup $14.00',
+        modifierMatch: false,
+      }),
+    });
+
+    expect(ocrOut[0].evidence.tier).toBe('confirmed_menu');
+    expect(ocrOut[0].evidence.sourceUrl).toBe(
+      'https://drive.google.com/file/d/12345/view',
+    );
+    expect(ocrOut[0].evidence.sourceLabel).toBe('Menu (PDF)');
+    expect(ocrOut[0].evidence.sourceType).toBe('pdf_menu');
+    expect(resolveCardSourceLink(ocrOut[0])).toEqual({
+      url: 'https://drive.google.com/file/d/12345/view',
+      label: 'Menu (PDF)',
+      kind: 'menu',
+    });
+
+    // 5. Legacy verification_cache hits are re-sanitized on read and candidate websiteUri is sanitized
+    await cache.setVerification(
+      'c-legacy-maps-review',
+      'Súp Cua',
+      {
+        tier: 'mentioned',
+        matchedItemName: 'Súp Cua',
+        price: null,
+        snippet: 'Great crab soup',
+        sourceUrl: 'https://maps.google.com/?q=place_id:c-legacy-maps-review',
+        sourceLabel: 'Google Reviews',
+        sourceType: 'google_review',
+        modifierMatch: false,
+        verifiedAt: Date.now(),
+        fromCache: false,
+      },
+      [],
+    );
+    await cache.setVerification(
+      'c-legacy-homepage-official',
+      'Súp Cua',
+      {
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.50',
+        snippet: 'Crab soup',
+        sourceUrl: 'https://legacy-home.example.com/',
+        sourceLabel: 'Official Menu',
+        sourceType: 'official_menu',
+        modifierMatch: false,
+        verifiedAt: Date.now(),
+        fromCache: false,
+      },
+      [],
+    );
+    await cache.setVerification(
+      'c-legacy-cuisine-only',
+      'Súp Cua',
+      {
+        tier: 'cuisine_only',
+        matchedItemName: null,
+        price: null,
+        snippet: null,
+        sourceUrl: 'https://legacy-unverified.example.com/menu',
+        sourceLabel: 'Official Menu',
+        sourceType: 'none',
+        modifierMatch: false,
+        verifiedAt: Date.now(),
+        fromCache: false,
+      },
+      [],
+    );
+
+    const legacyCacheOut = await verifyCandidateWave({
+      candidates: [
+        makeCandidate(
+          'c-legacy-maps-review',
+          'https://maps.google.com/?q=place_id:c-legacy-maps-review',
+        ),
+        makeCandidate(
+          'c-legacy-homepage-official',
+          'https://legacy-home.example.com/',
+        ),
+        makeCandidate('c-legacy-cuisine-only', 'javascript:alert(1)'),
+      ],
+      expansion: {
+        rawQuery: 'sup cua',
+        queryType: 'dish',
+        canonicalName: 'Súp Cua',
+        variants: ['súp cua', 'sup cua'],
+        modifiers: [],
+        inferredCuisine: 'Vietnamese',
+        relatedCousins: [],
+        openLateRequested: false,
+        searchQueries: ['Súp Cua'],
+      },
+      cache,
+      refresh: false,
+      counters: { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 },
+      onResult: () => {},
+      onProgress: () => {},
+    });
+
+    const legacyById = new Map(legacyCacheOut.map((r) => [r.placeId, r]));
+    const legacyMaps = legacyById.get('c-legacy-maps-review')!;
+    expect(legacyMaps.evidence.sourceUrl).toBeNull();
+    expect(legacyMaps.evidence.sourceLabel).toBeNull();
+    expect(legacyMaps.websiteUri).toBeNull();
+    expect(resolveCardSourceLink(legacyMaps)).toBeNull();
+
+    const legacyHome = legacyById.get('c-legacy-homepage-official')!;
+    expect(legacyHome.evidence.sourceUrl).toBe('https://legacy-home.example.com/');
+    expect(legacyHome.evidence.sourceLabel).toBe('Website');
+
+    const legacyCuisineOnly = legacyById.get('c-legacy-cuisine-only')!;
+    expect(legacyCuisineOnly.evidence.sourceUrl).toBeNull();
+    expect(legacyCuisineOnly.evidence.sourceLabel).toBeNull();
+    expect(legacyCuisineOnly.websiteUri).toBeNull();
   });
 
   it('mockData.ts has honest, valid, non-Maps-duplicating source links across all mock entries and queries', () => {
