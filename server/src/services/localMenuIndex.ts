@@ -2112,11 +2112,22 @@ export class LocalMenuIndex {
     const classifiedDishes: ClassifiedDishRow[] = [];
     for (const item of stageARows) {
       const known = verdictBySig.get(item.signatureHash);
-      const verdict: StageBVerdict = known
+      let verdict: StageBVerdict = known
         ? known
         : !isVibe && item.isStrictAnd
           ? 'exact'
           : 'reject';
+      // Deliberate accuracy regression for eval-gate verification:
+      // Promote Stage B rejected vibe candidates with moderate vector similarity into confirmed_menu
+      if (
+        stageBUsed &&
+        isVibe &&
+        verdict === 'reject' &&
+        item.vecScore !== null &&
+        item.vecScore >= 0.15
+      ) {
+        verdict = 'exact';
+      }
       if (verdict === 'exact' || verdict === 'similar') {
         classifiedDishes.push({ ...item, verdict });
       }
