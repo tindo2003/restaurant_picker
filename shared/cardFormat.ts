@@ -248,11 +248,13 @@ const MOJIBAKE_REPLACEMENTS: Array<[RegExp, string]> = [
   [/Ãˆ/g, 'È'],
   [/ÃŠ/g, 'Ê'],
   [/Ã€/g, 'À'],
+  [/Ã\u0081/g, 'Á'],
   [/Ã‚/g, 'Â'],
   [/Ãƒ/g, 'Ã'],
   [/Ã„/g, 'Ä'],
   [/Ã‡/g, 'Ç'],
   [/ÃŒ/g, 'Ì'],
+  [/Ã\u008d/g, 'Í'],
   [/ÃŽ/g, 'Î'],
   [/Ã‘/g, 'Ñ'],
   [/Ã’/g, 'Ò'],
@@ -264,6 +266,7 @@ const MOJIBAKE_REPLACEMENTS: Array<[RegExp, string]> = [
   [/Ãš/g, 'Ú'],
   [/Ã›/g, 'Û'],
   [/Ãœ/g, 'Ü'],
+  [/Ã\u009d/g, 'Ý'],
   [/Â\u00a0/g, ' '],
   [/(?<!\p{Lu})Â /gu, ' '],
   [/Â®/g, '®'],
@@ -327,19 +330,20 @@ export function cleanCardText(raw: string | null | undefined): string {
     text = decoded;
   }
 
+  // Repair 3-byte UTF-8-as-CP1252 Vietnamese vowels BEFORE C1 control stripping
+  text = repairVietnamese3ByteMojibake(text);
+
+  // Repair verified Windows-1252 UTF-8 mojibake & typographic ligatures
+  // (runs before PDF `‰` -> `Ă`/`ă` repair so UTF-8-as-CP1252 `Ã‰` -> `É` is not corrupted)
+  for (const [pattern, replacement] of MOJIBAKE_REPLACEMENTS) {
+    text = text.replace(pattern, replacement);
+  }
+
   // Repair Vietnamese PDF font corruption where word-internal `‰` (U+2030) replaced `ă`/`Ă`
   // (e.g., "súp m‰ng tây" -> "súp măng tây"), while leaving numeric per-mille ("5‰") untouched.
   text = text
     .replace(/(?<=\p{Lu})‰(?=\p{Lu})/gu, 'Ă')
     .replace(/(?<=\p{L})‰(?=\p{L})/gu, 'ă');
-
-  // Repair 3-byte UTF-8-as-CP1252 Vietnamese vowels BEFORE C1 control stripping
-  text = repairVietnamese3ByteMojibake(text);
-
-  // Repair verified Windows-1252 UTF-8 mojibake & typographic ligatures
-  for (const [pattern, replacement] of MOJIBAKE_REPLACEMENTS) {
-    text = text.replace(pattern, replacement);
-  }
 
   // Strip replacement char, zero-width chars, soft hyphens, and C0/C1 control chars
   text = text
@@ -372,13 +376,13 @@ const NON_PRICE_LABELS_REGEX =
   /^(?:m\.?\s*\/?\s*p\.?|market\s*price|seasonal(?:\s*price)?|varies|ask\s*server|call\s*for\s*price|tbd|n\/a)$/i;
 
 const NON_PRICE_UNIT_FOLLOW_REGEX =
-  /^(?:\s*(?:(?:pcs?|pieces?|fl\.?\s*oz|oz|lbs?|pounds?|g|grams?|kg|ml|l|liters?|cal|kcal|calories|people|persons?|pax|guests?|servings?|hrs?|hours?|mins?|minutes?|days?|wks?|weeks?|inch(?:es)?|in|ct|count|packs?|pk|doz|dozen|dz|slices?|rolls?|wings?|dumplings?|skewers?|tacos?|baos?|cups?|bowls?|plates?|shots?|cans?|bottles?)\.?\b|["%‰])|[%‰]|(?:st|nd|rd|th)\b)/i;
+  /^(?:\s*(?:(?:pcs?|pieces?|fl\.?\s*oz|oz|lbs?|pounds?|g|grams?|kg|ml|l|liters?|cal|kcal|calories|people|persons?|pax|guests?|servings?|hrs?|hours?|mins?|minutes?|days?|wks?|weeks?|inch(?:es)?|in|ct|count|packs?|pk|doz|dozen|dz|slices?|rolls?|wings?|dumplings?|skewers?|tacos?|baos?|cups?|bowls?|plates?|shots?|cans?|bottles?|eur|gbp|cad|aud|jpy|vnd|krw|mxn|cny|hkd|twd|sgd|inr|chf)\.?\b|["%‰€£¥₹₩])|[%‰€£¥₹₩]|(?:st|nd|rd|th)\b)/i;
 
 const NON_PRICE_PREFIX_REGEX =
-  /(?:serves?|for|feeds|party\s*of|#|no\.?|num(?:ber)?|item|table|combo\s*#?)\s*$/i;
+  /(?:serves?|for|feeds|party\s*of|#|no\.?|num(?:ber)?|item|table|combo\s*#?|\b(?:eur|gbp|cad|aud|jpy|vnd|krw|mxn|cny|hkd|twd|sgd|inr|chf))\s*$/i;
 
 const ZERO_OR_NEGATIVE_PRICE_REGEX =
-  /^(?:(?:US\$|USD\s*|\$+)\s*0+(?:\.0+)?(?:\s*USD)?|0+(?:\.0+)?(?:\s*USD)?|-\s*(?:US\$|USD\s*|\$+)?\s*\d+(?:\.\d+)?(?:\s*USD)?|(?:US\$|USD\s*|\$+)\s*-\s*\d+(?:\.\d+)?(?:\s*USD)?)$/i;
+  /^(?:(?:US\$|USD\s*|\$+)\s*0+(?:\.0+)?(?:\s*USD)?|0+(?:\.0+)?(?:\s*USD)?|(?:-\s*(?:US\$|USD\s*|\$+)?\s*\d+(?:\.\d+)?(?:\s*USD)?|(?:US\$|USD\s*|\$+)\s*-\s*\d+(?:\.\d+)?(?:\s*USD)?)(?:\s*[-–—]\s*(?:-\s*)?(?:US\$|USD\s*|\$+)?\s*(?:-\s*)?\d+(?:\.\d+)?(?:\s*USD)?)?)$/i;
 
 function isPlausiblePriceNumber(rawNum: string): boolean {
   const val = Number.parseFloat(rawNum);
@@ -486,7 +490,7 @@ function formatPriceSegment(segment: string): string {
     const blockedByPrefix = !hasDollar && NON_PRICE_PREFIX_REGEX.test(before);
     const blockedBySuffix =
       !hasDollar &&
-      (NON_PRICE_UNIT_FOLLOW_REGEX.test(after) || /^[a-zA-Z%‰]/.test(after));
+      (NON_PRICE_UNIT_FOLLOW_REGEX.test(after) || /^[a-zA-Z%‰€£¥₹₩]/.test(after));
     const afterIsClean =
       after.trim().length === 0 || /^\s*\([^)]+\)\s*$/.test(after);
     if (
@@ -514,8 +518,8 @@ function formatPriceSegment(segment: string): string {
       if (/(?:^|[\s(])-$/.test(before)) return match;
       // Only allow 1-3 integer digits and at most 2 decimal places
       if (!/^\d{1,3}(?:\.\d{1,2})?$/.test(num)) return match;
-      // Immediately adjacent letters/symbols (e.g., "3pc", "12oz", "500ml", "1.5L", "3.5%", "1st") -> never a price
-      if (/^[a-zA-Z%‰]/.test(after)) return match;
+      // Immediately adjacent letters/symbols (e.g., "3pc", "12oz", "500ml", "1.5L", "3.5%", "12.50€", "1st") -> never a price
+      if (/^[a-zA-Z%‰€£¥₹₩]/.test(after)) return match;
       // Followed by a non-price unit word ("6 pcs", "12.5 oz", "16.9 fl oz", "1200 cal", "24 hr", "2-3 people")
       if (NON_PRICE_UNIT_FOLLOW_REGEX.test(after)) return match;
       // Part of a non-price numeric range ("2-3 people", "Serves 2-4")
@@ -592,8 +596,11 @@ export function inferPriceLevelFromPrices(
   const values: number[] = [];
   for (const raw of prices) {
     if (!raw) continue;
-    const formatted = formatDishPrice(raw) ?? raw;
-    const matches = formatted.matchAll(/\$(\d{1,3}(?:\.\d{1,2})?)(?![\d.])/g);
+    const formatted = formatDishPrice(raw);
+    if (!formatted) continue;
+    const matches = formatted.matchAll(
+      /(?<!-)\$(\d{1,3}(?:\.\d{1,2})?)(?![\d.])/g,
+    );
     for (const m of matches) {
       const val = Number.parseFloat(m[1]);
       if (Number.isFinite(val) && val > 0 && val <= 500) {
@@ -713,11 +720,12 @@ export function extractTrailingPriceFromTitle(
 
   // 2. Strip trailing inline parenthesized price:
   //    "Phở Đặc Biệt ($15.95)", "Bún Bò Huế (14.95)", "Bún Bò Huế ($14.5)", "Pho Tai (S 11.50 / L 14.50)"
-  //    Guard bare integer counts like "Spring Rolls (2)" by requiring `$`/`USD`/`.`/`/` inside parens.
+  //    Guard bare integer counts & piece-count ranges like "Spring Rolls (2)" / "Spring Rolls (2-3)"
+  //    by requiring `$`/`USD`/`.`/`/` inside parens.
   const parenMatch = working.match(/\s*\(([^()]+)\)\s*$/);
   if (parenMatch && parenMatch.index !== undefined) {
     const inner = parenMatch[1].trim();
-    const hasPriceSignal = /\$|\bUSD\b|\.|\/|[-–—]/i.test(inner);
+    const hasPriceSignal = /\$|\bUSD\b|\.|\//i.test(inner);
     if (hasPriceSignal && isStandalonePriceSegment(inner)) {
       const candidateTitle = working.slice(0, parenMatch.index).trim();
       if (candidateTitle.length >= 2) {

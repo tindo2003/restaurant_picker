@@ -1387,3 +1387,92 @@ describe('Issue 5 — Iteration 2 regression suite (ReDoS, edge prices, mojibake
   });
 });
 
+describe('Issue 5 — Iteration 3 surgical regression suite (paren ranges, mojibake pass order & C1, trailing non-USD, negative inference)', () => {
+  it('preserves parenthesized bare integer piece/serving ranges while still extracting parenthesized prices', () => {
+    // Bare integer ranges in parens must stay in the title (no fake $ prices)
+    expect(cleanDishTitleAndPrice('Spring Rolls (2-3)', null)).toEqual({
+      title: 'Spring Rolls (2-3)',
+      price: null,
+    });
+    expect(cleanDishTitleAndPrice('Pork Dumplings (6-8)', null)).toEqual({
+      title: 'Pork Dumplings (6-8)',
+      price: null,
+    });
+    expect(cleanDishTitleAndPrice('Hot Pot (2-4)', null)).toEqual({
+      title: 'Hot Pot (2-4)',
+      price: null,
+    });
+
+    // Real parenthesized prices (with $, decimals, or / tiers) still extract cleanly
+    expect(cleanDishTitleAndPrice('Bún Bò Huế ($12 - $15)', null)).toEqual({
+      title: 'Bún Bò Huế',
+      price: '$12 – $15',
+    });
+    expect(cleanDishTitleAndPrice('Bún Bò Huế (12.95 - 15.95)', null)).toEqual({
+      title: 'Bún Bò Huế',
+      price: '$12.95 – $15.95',
+    });
+    expect(cleanDishTitleAndPrice('Pho Tai (S 11.50 / L 14.50)', null)).toEqual(
+      {
+        title: 'Pho Tai',
+        price: 'S $11.50 / L $14.50',
+      },
+    );
+  });
+
+  it('repairs mid-word Ã‰ -> É before PDF ‰ -> Ă/ă and repairs C1 uppercase Á/Í/Ý mojibake', () => {
+    // Mid-word UTF-8-as-CP1252 É must not be corrupted by PDF ‰ -> Ă/ă pass
+    expect(cleanCardText('ENTRÃ‰E')).toBe('ENTRÉE');
+    expect(cleanCardText('Ã‰clair')).toBe('Éclair');
+    expect(cleanCardText('CAFÃ‰S')).toBe('CAFÉS');
+    expect(cleanCardText('BÃ‰BÃ‰')).toBe('BÉBÉ');
+
+    // Vietnamese PDF ‰ -> Ă/ă repair & numeric per-mille preservation remain intact
+    expect(cleanCardText('súp m‰ng tây')).toBe('súp măng tây');
+    expect(cleanCardText('SÚP M‰NG CUA')).toBe('SÚP MĂNG CUA');
+    expect(cleanCardText('5‰')).toBe('5‰');
+
+    // Missing C1 unassigned uppercase Á (0x81), Í (0x8D), Ý (0x9D)
+    expect(cleanCardText('BÃ\u0081NH MÃŒ THá»ŠT NÆ¯á»šNG')).toBe(
+      'BÁNH MÌ THỊT NƯỚNG',
+    );
+    expect(cleanCardText('CHáº¢ CÃ\u0081 LÃƒ Vá»ŒNG')).toBe('CHẢ CÁ LÃ VỌNG');
+    expect(cleanCardText('CÃ€ PHÃŠ Sá»®A Ä\u0090Ã\u0081')).toBe(
+      'CÀ PHÊ SỮA ĐÁ',
+    );
+    expect(cleanCardText('MÃ\u008d TÃ\u008dM')).toBe('MÍ TÍM');
+    expect(cleanCardText('MÃŒ Ã\u009d')).toBe('MÌ Ý');
+  });
+
+  it('protects trailing non-USD currency symbols/ISO codes and rejects negative price ranges', () => {
+    expect(formatDishPrice('12.50€')).toBe('12.50€');
+    expect(formatDishPrice('12.50 €')).toBe('12.50 €');
+    expect(formatDishPrice('15£')).toBe('15£');
+    expect(formatDishPrice('12.50 EUR')).toBe('12.50 EUR');
+    expect(formatDishPrice('15 GBP')).toBe('15 GBP');
+    expect(formatDishPrice('12.50 CAD')).toBe('12.50 CAD');
+    expect(formatDishPrice('12.50 VND')).toBe('12.50 VND');
+    expect(formatDishPrice('12.50 - 15.50€')).toBe('12.50 - 15.50€');
+    expect(formatDishPrice('12.50 - 15.50 EUR')).toBe('12.50 - 15.50 EUR');
+    expect(formatDishPrice('EUR 12.50')).toBe('EUR 12.50');
+
+    // Negative price ranges rejected & fall back to priceMinCents if provided
+    expect(formatDishPrice('-5.00 - 10.00', null)).toBeNull();
+    expect(formatDishPrice('-$5.00 - $10.00', null)).toBeNull();
+    expect(formatDishPrice('-5.00 - 10.00', 1295)).toBe('$12.95');
+  });
+
+  it('never infers a price level from direct negative-dollar inputs or trailing non-USD currencies', () => {
+    expect(inferPriceLevelFromPrices(['-$15.00'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['$-15.00'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['Discount -$15.00'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['-5.00 - 10.00'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['12.50€'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['12.50 EUR'])).toBeNull();
+    expect(inferPriceLevelFromPrices(['15 GBP'])).toBeNull();
+    // Positive USD prices still infer normally
+    expect(inferPriceLevelFromPrices(['Pho - $15.00'])).toBe('$$');
+  });
+});
+
+
