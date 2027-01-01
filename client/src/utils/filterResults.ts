@@ -1,0 +1,341 @@
+import type {
+  GroundedDishChip,
+  PriceLevel,
+  VerifiedRestaurant,
+} from '../../../shared/types';
+import {
+  compareRestaurants,
+  type RestaurantSortBy,
+  type SearchSource,
+} from '../../../shared/sortRestaurants';
+
+export type SortMode = RestaurantSortBy;
+
+export const PRICE_TIERS = ['$', '$$', '$$$', '$$$$'] as const;
+
+export interface FilterState {
+  openNow: boolean;
+  confirmedOnly: boolean;
+  price: PriceLevel | 'all';
+  minRating: number;
+  sortBy: SortMode;
+}
+
+export const DEFAULT_FILTERS: FilterState = {
+  openNow: false,
+  confirmedOnly: false,
+  price: 'all',
+  minRating: 0,
+  sortBy: 'best',
+};
+
+export interface GroundedDishChipWithCount extends GroundedDishChip {
+  filteredCount: number;
+}
+
+export interface FilterRestaurantResultsInput {
+  restaurants: VerifiedRestaurant[];
+  filters: FilterState;
+  groundedChips?: GroundedDishChip[];
+  activeDishChipId?: string | null;
+  searchSource?: SearchSource;
+  showUnverified?: boolean;
+}
+
+export interface FilteredRestaurantResults {
+  verified: VerifiedRestaurant[];
+  similar: VerifiedRestaurant[];
+  unverified: VerifiedRestaurant[];
+  mapRestaurants: VerifiedRestaurant[];
+  verifiedBeforeChip: VerifiedRestaurant[];
+  similarBeforeChip: VerifiedRestaurant[];
+  groundedPool: VerifiedRestaurant[];
+  groundedChipsWithCounts: GroundedDishChipWithCount[];
+  totalGroundedCount: number;
+  unfilteredVerifiedCount: number;
+  unfilteredSimilarCount: number;
+  unfilteredMatchCount: number;
+  unfilteredUnverifiedCount: number;
+  unfilteredTotalCount: number;
+  shownMatchCount: number;
+  hiddenMatchCount: number;
+  hiddenUnverifiedCount: number;
+  activeFilterCount: number;
+  hasActiveFilters: boolean;
+  activeFilterLabels: string[];
+  isFilterEmpty: boolean;
+}
+
+export interface ResultSummaryInput {
+  verifiedCount: number;
+  similarCount: number;
+  unfilteredVerifiedCount: number;
+  unfilteredSimilarCount: number;
+  hasActiveFilters: boolean;
+}
+
+/**
+ * Resets all narrowing filters back to defaults while preserving the user's sort order.
+ */
+export function resetNarrowingFilters(filters: FilterState): FilterState {
+  return {
+    ...DEFAULT_FILTERS,
+    sortBy: filters.sortBy,
+  };
+}
+
+/**
+ * Shared predicate for common narrowing filters (openNow, price, minRating).
+ * Restaurants with unknown open status (`isOpenNow === null`) are kept when `openNow` is enabled.
+ */
+export function matchesCommonFilters(
+  restaurant: VerifiedRestaurant,
+  filters: FilterState,
+): boolean {
+  if (filters.openNow && restaurant.isOpenNow === false) return false;
+  if (
+    filters.price !== 'all' &&
+    filters.price !== null &&
+    restaurant.priceLevel !== filters.price
+  ) {
+    return false;
+  }
+  if (filters.minRating > 0 && (restaurant.rating ?? 0) < filters.minRating) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Single source of truth for matching a restaurant to a grounded dish chip.
+ * Used for both live chip counts and displayed list filtering so chip counts
+ * always match the exact number of displayed spots when selected.
+ */
+export function matchesGroundedDishChip(
+  restaurant: VerifiedRestaurant,
+  chipId: string,
+  chip: GroundedDishChip | null,
+): boolean {
+  if (restaurant.matchedDishes?.some((d) => d.clusterKey === chipId)) {
+    return true;
+  }
+  return Boolean(chip?.placeIds.includes(restaurant.placeId));
+}
+
+/**
+ * Counts active narrowing filters (excludes `sortBy` since sorting does not hide results).
+ */
+export function countActiveFilters(
+  filters: FilterState,
+  activeDishChipId: string | null = null,
+): number {
+  let count = 0;
+  if (filters.confirmedOnly) count += 1;
+  if (filters.openNow) count += 1;
+  if (filters.price !== 'all' && filters.price !== null) count += 1;
+  if (filters.minRating > 0) count += 1;
+  if (activeDishChipId !== null) count += 1;
+  return count;
+}
+
+/**
+ * Human-readable labels for each currently active narrowing filter.
+ */
+export function getActiveFilterLabels(
+  filters: FilterState,
+  activeDishChipLabel?: string | null,
+): string[] {
+  const labels: string[] = [];
+  if (activeDishChipLabel && activeDishChipLabel.trim()) {
+    labels.push(`Dish: ${activeDishChipLabel.trim()}`);
+  }
+  if (filters.confirmedOnly) {
+    labels.push('On menu only');
+  }
+  if (filters.openNow) {
+    labels.push('Open now');
+  }
+  if (filters.price !== 'all' && filters.price !== null) {
+    labels.push(filters.price);
+  }
+  if (filters.minRating > 0) {
+    labels.push(`${filters.minRating.toFixed(1)}+ stars`);
+  }
+  return labels;
+}
+
+/**
+ * Computes filtered & sorted result buckets, unfiltered baseline counts,
+ * live filtered grounded chip counts, active filter metadata, and filter-empty state.
+ */
+export function filterRestaurantResults({
+  restaurants,
+  filters,
+  groundedChips = [],
+  activeDishChipId = null,
+  searchSource = null,
+  showUnverified = false,
+}: FilterRestaurantResultsInput): FilteredRestaurantResults {
+  let unfilteredVerifiedCount = 0;
+  let unfilteredSimilarCount = 0;
+  let unfilteredUnverifiedCount = 0;
+
+  for (const r of restaurants) {
+    if (
+      r.evidence.tier === 'confirmed_menu' ||
+      r.evidence.tier === 'mentioned'
+    ) {
+      unfilteredVerifiedCount += 1;
+    } else if (r.evidence.tier === 'similar_dish') {
+      unfilteredSimilarCount += 1;
+    } else if (r.evidence.tier === 'cuisine_only') {
+      unfilteredUnverifiedCount += 1;
+    }
+  }
+
+  const unfilteredMatchCount = unfilteredVerifiedCount + unfilteredSimilarCount;
+  const unfilteredTotalCount = restaurants.length;
+
+  const verifiedBeforeChip = restaurants
+    .filter((r) => {
+      if (filters.confirmedOnly) return r.evidence.tier === 'confirmed_menu';
+      return (
+        r.evidence.tier === 'confirmed_menu' ||
+        r.evidence.tier === 'mentioned'
+      );
+    })
+    .filter((r) => matchesCommonFilters(r, filters));
+
+  const similarBeforeChip = restaurants
+    .filter((r) => r.evidence.tier === 'similar_dish')
+    .filter((r) => matchesCommonFilters(r, filters));
+
+  const groundedPool =
+    verifiedBeforeChip.length > 0 ? verifiedBeforeChip : similarBeforeChip;
+  const totalGroundedCount = groundedPool.length;
+
+  const groundedChipsWithCounts: GroundedDishChipWithCount[] =
+    groundedChips.map((chip) => ({
+      ...chip,
+      filteredCount: groundedPool.filter((r) =>
+        matchesGroundedDishChip(r, chip.id, chip),
+      ).length,
+    }));
+
+  const activeChip = activeDishChipId
+    ? groundedChips.find((c) => c.id === activeDishChipId) ?? null
+    : null;
+  const activeDishChipLabel = activeDishChipId
+    ? activeChip?.label ?? activeDishChipId
+    : null;
+
+  const passesDishChip = (r: VerifiedRestaurant) => {
+    if (!activeDishChipId) return true;
+    return matchesGroundedDishChip(r, activeDishChipId, activeChip);
+  };
+
+  const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) =>
+    compareRestaurants(a, b, filters.sortBy, searchSource);
+
+  const verified = verifiedBeforeChip.filter(passesDishChip).sort(sortFn);
+  const similar = similarBeforeChip.filter(passesDishChip).sort(sortFn);
+  const unverified = restaurants
+    .filter((r) => r.evidence.tier === 'cuisine_only')
+    .filter((r) => matchesCommonFilters(r, filters))
+    .sort((a, b) => a.distanceMiles - b.distanceMiles);
+
+  const mapRestaurants: VerifiedRestaurant[] = [
+    ...verified,
+    ...similar,
+    ...(showUnverified ? unverified : []),
+  ];
+
+  const shownMatchCount = verified.length + similar.length;
+  const hiddenMatchCount = Math.max(0, unfilteredMatchCount - shownMatchCount);
+  const hiddenUnverifiedCount = Math.max(
+    0,
+    unfilteredUnverifiedCount - unverified.length,
+  );
+
+  const activeFilterCount = countActiveFilters(filters, activeDishChipId);
+  const hasActiveFilters = activeFilterCount > 0;
+  const activeFilterLabels = getActiveFilterLabels(filters, activeDishChipLabel);
+
+  const isFilterEmpty =
+    verified.length === 0 &&
+    similar.length === 0 &&
+    hasActiveFilters &&
+    (unfilteredMatchCount > 0 ||
+      (unfilteredUnverifiedCount > 0 && unverified.length === 0));
+
+  return {
+    verified,
+    similar,
+    unverified,
+    mapRestaurants,
+    verifiedBeforeChip,
+    similarBeforeChip,
+    groundedPool,
+    groundedChipsWithCounts,
+    totalGroundedCount,
+    unfilteredVerifiedCount,
+    unfilteredSimilarCount,
+    unfilteredMatchCount,
+    unfilteredUnverifiedCount,
+    unfilteredTotalCount,
+    shownMatchCount,
+    hiddenMatchCount,
+    hiddenUnverifiedCount,
+    activeFilterCount,
+    hasActiveFilters,
+    activeFilterLabels,
+    isFilterEmpty,
+  };
+}
+
+function pluralize(count: number, singular: string, plural: string): string {
+  return count === 1 ? singular : plural;
+}
+
+/**
+ * Formats the FilterBar summary heading consistently across filtered, unfiltered,
+ * similar-only, and empty states.
+ */
+export function formatResultSummary({
+  verifiedCount,
+  similarCount,
+  unfilteredVerifiedCount,
+  unfilteredSimilarCount,
+  hasActiveFilters,
+}: ResultSummaryInput): string {
+  const unfilteredMatchCount = unfilteredVerifiedCount + unfilteredSimilarCount;
+  const shownMatchCount = verifiedCount + similarCount;
+
+  if (!hasActiveFilters) {
+    if (verifiedCount > 0 && similarCount > 0) {
+      return `${verifiedCount} ${pluralize(verifiedCount, 'verified spot', 'verified spots')} + ${similarCount} similar`;
+    }
+    if (verifiedCount > 0) {
+      return `${verifiedCount} ${pluralize(verifiedCount, 'verified spot', 'verified spots')}`;
+    }
+    if (similarCount > 0) {
+      return `${similarCount} ${pluralize(similarCount, 'similar spot', 'similar spots')}`;
+    }
+    return '0 verified spots';
+  }
+
+  if (unfilteredMatchCount === 0) {
+    return '0 verified spots';
+  }
+
+  if (shownMatchCount === 0) {
+    return `0 of ${unfilteredMatchCount} ${pluralize(unfilteredMatchCount, 'spot', 'spots')} shown`;
+  }
+
+  if (unfilteredVerifiedCount > 0) {
+    const base = `${verifiedCount} of ${unfilteredVerifiedCount} verified ${pluralize(unfilteredVerifiedCount, 'spot', 'spots')}`;
+    return similarCount > 0 ? `${base} + ${similarCount} similar` : base;
+  }
+
+  return `${similarCount} of ${unfilteredSimilarCount} similar ${pluralize(unfilteredSimilarCount, 'spot', 'spots')}`;
+}
