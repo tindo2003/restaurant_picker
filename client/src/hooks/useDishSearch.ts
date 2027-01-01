@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { deduplicateRestaurants } from '../../../shared/cardFormat';
 import type {
   DishExpansion,
   ExpandResponse,
@@ -276,7 +277,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
                         : r,
                     )
                   : [...prev.restaurants, event.restaurant];
-                return { ...prev, restaurants: nextList };
+                return {
+                  ...prev,
+                  restaurants: deduplicateRestaurants(nextList),
+                };
               });
               break;
             case 'done':

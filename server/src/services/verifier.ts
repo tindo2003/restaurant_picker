@@ -1,3 +1,9 @@
+import {
+  cleanCardText,
+  cleanDishTitleAndPrice,
+  cleanProofSnippet,
+  inferPriceLevelFromPrices,
+} from '../../../shared/cardFormat.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -47,27 +53,47 @@ function hasModifierInText(text: string, modifiers: string[]): boolean {
   });
 }
 
+function sanitizeEvidence(evidence: DishEvidence): DishEvidence {
+  if (evidence.tier === 'cuisine_only') return evidence;
+  const { title, price } = cleanDishTitleAndPrice(
+    evidence.matchedItemName,
+    evidence.price,
+  );
+  const matchedItemName =
+    title || cleanCardText(evidence.matchedItemName) || null;
+  const snippet = cleanProofSnippet(evidence.snippet, 190);
+  return {
+    ...evidence,
+    matchedItemName,
+    price,
+    snippet,
+  };
+}
+
 function toVerifiedRestaurant(
   candidate: CandidatePlace,
   evidence: DishEvidence,
 ): VerifiedRestaurant {
+  const cleanEvidence = sanitizeEvidence(evidence);
   return {
     placeId: candidate.placeId,
-    name: candidate.name,
-    address: candidate.address,
-    city: candidate.city,
+    name: cleanCardText(candidate.name) || candidate.name,
+    address: cleanCardText(candidate.address),
+    city: cleanCardText(candidate.city),
     lat: candidate.lat,
     lng: candidate.lng,
     distanceMiles: candidate.distanceMiles,
     rating: candidate.rating,
     ratingCount: candidate.ratingCount,
-    priceLevel: candidate.priceLevel,
+    priceLevel:
+      candidate.priceLevel ??
+      inferPriceLevelFromPrices([cleanEvidence.price]),
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
     websiteUri: candidate.websiteUri,
     googleMapsUri: candidate.googleMapsUri,
-    cuisineLabel: candidate.cuisineLabel,
-    evidence,
+    cuisineLabel: cleanCardText(candidate.cuisineLabel) || 'Restaurant',
+    evidence: cleanEvidence,
   };
 }
 
@@ -306,7 +332,7 @@ export async function verifyCandidateWave(params: {
         hit?.tier === 'confirmed_menu' && !hit.sourceUrl?.trim();
 
       if (hit && hit.tier !== 'cuisine_only' && !isUncitedConfirmed) {
-        finalEvidence = {
+        finalEvidence = sanitizeEvidence({
           tier: hit.tier,
           matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
           price: hit.price,
@@ -317,10 +343,10 @@ export async function verifyCandidateWave(params: {
           modifierMatch: hit.modifierMatch,
           verifiedAt: Date.now(),
           fromCache: false,
-        };
+        });
       } else if (fallbackEvidence) {
         // Preserve verified similar_dish evidence from website/OCR instead of losing it
-        finalEvidence = fallbackEvidence;
+        finalEvidence = sanitizeEvidence(fallbackEvidence);
       } else {
         finalEvidence = makeCuisineOnlyEvidence(false);
         // Never poison SQLite cache if grounding failed, timed out, or omitted this placeId
@@ -597,13 +623,14 @@ export async function verifyCandidateWave(params: {
       }
 
       if (exactEvidence) {
+        const cleanExact = sanitizeEvidence(exactEvidence);
         await cache.setVerification(
           candidate.placeId,
           expansion.canonicalName,
-          exactEvidence,
+          cleanExact,
           expansion.modifiers,
         );
-        const verified = toVerifiedRestaurant(candidate, exactEvidence);
+        const verified = toVerifiedRestaurant(candidate, cleanExact);
         emitted.push(verified);
         onResult(verified);
         onProgress(1, `Verified ${candidate.name}`);
@@ -611,7 +638,9 @@ export async function verifyCandidateWave(params: {
         // Push immediately into streaming Stage 4 grounding queue (carrying any similarFallback)
         enqueueForGrounding({ candidate, fallbackEvidence: similarFallback });
       } else {
-        const finalEvidence = similarFallback ?? makeCuisineOnlyEvidence(false);
+        const finalEvidence = sanitizeEvidence(
+          similarFallback ?? makeCuisineOnlyEvidence(false),
+        );
         await cache.setVerification(
           candidate.placeId,
           expansion.canonicalName,

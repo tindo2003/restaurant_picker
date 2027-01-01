@@ -286,6 +286,80 @@ export function htmlToCleanText(html: string): {
   return { text, menuLinks, menuImages };
 }
 
+function extractCharsetFromHeader(contentType?: string | null): string | null {
+  if (!contentType) return null;
+  const m = contentType.match(/charset\s*=\s*["']?([^"';\s]+)/i);
+  return m?.[1]?.trim() || null;
+}
+
+function extractCharsetFromHtmlMeta(bytes: Uint8Array): string | null {
+  const headLen = Math.min(bytes.byteLength, 2048);
+  let head = '';
+  for (let i = 0; i < headLen; i++) {
+    head += String.fromCharCode(bytes[i]);
+  }
+  const direct = head.match(
+    /<meta\b[^>]*\bcharset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i,
+  );
+  if (direct?.[1]) return direct[1].trim();
+
+  const httpEquiv = head.match(
+    /<meta\b[^>]*\bhttp-equiv\s*=\s*["']?content-type["']?[^>]*\bcontent\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)/i,
+  );
+  if (httpEquiv?.[1]) return httpEquiv[1].trim();
+
+  const reversedHttpEquiv = head.match(
+    /<meta\b[^>]*\bcontent\s*=\s*["'][^"']*charset\s*=\s*([a-zA-Z0-9._-]+)[^"']*["'][^>]*\bhttp-equiv\s*=\s*["']?content-type["']?/i,
+  );
+  return reversedHttpEquiv?.[1]?.trim() || null;
+}
+
+function detectBomCharset(bytes: Uint8Array): string | null {
+  if (
+    bytes.byteLength >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    return 'utf-8';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return 'utf-16le';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return 'utf-16be';
+  }
+  return null;
+}
+
+/**
+ * Decodes an HTML byte buffer using the charset declared in the HTTP
+ * `Content-Type` header, byte-order mark, or `<meta charset>` tag, falling back
+ * gracefully to UTF-8 on missing or unsupported encoding labels.
+ */
+export function decodeHtmlBuffer(
+  buffer: Buffer | Uint8Array,
+  contentType?: string | null,
+): string {
+  const bytes =
+    buffer instanceof Uint8Array
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
+
+  const bomCharset = detectBomCharset(bytes);
+  const headerCharset = extractCharsetFromHeader(contentType);
+  const metaCharset = headerCharset ? null : extractCharsetFromHtmlMeta(bytes);
+  const rawLabel = (bomCharset ?? headerCharset ?? metaCharset ?? 'utf-8')
+    .trim()
+    .toLowerCase();
+
+  try {
+    return new TextDecoder(rawLabel, { fatal: false }).decode(bytes);
+  } catch {
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  }
+}
+
 function resolveUrl(base: string, candidate: string): string | null {
   try {
     const u = new URL(candidate, base);
@@ -420,7 +494,7 @@ export async function fetchRestaurantMenu(
     return handlePdfBuffer(root.buffer, root.finalUrl);
   }
 
-  const html = root.buffer.toString('utf8');
+  const html = decodeHtmlBuffer(root.buffer, root.contentType);
   const { text: homeText, menuLinks, menuImages } = htmlToCleanText(html);
 
   const combinedTextParts: string[] = [];
@@ -458,7 +532,9 @@ export async function fetchRestaurantMenu(
         }
       }
     } else if (sub.contentType.includes('text/html')) {
-      const parsed = htmlToCleanText(sub.buffer.toString('utf8'));
+      const parsed = htmlToCleanText(
+        decodeHtmlBuffer(sub.buffer, sub.contentType),
+      );
       if (parsed.text.length > 80) {
         combinedTextParts.push(parsed.text.slice(0, 25000));
         if (!hasSubPageUrl) {

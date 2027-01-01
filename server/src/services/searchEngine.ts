@@ -1,3 +1,7 @@
+import {
+  areSamePhysicalVenue,
+  type VenueIdentity,
+} from '../../../shared/cardFormat.js';
 import type {
   DishExpansion,
   SearchSSEEvent,
@@ -145,6 +149,25 @@ export async function runDishSearchStream(
   };
 
   const seenPlaceIds = new Set<string>();
+  const seenVenues: VenueIdentity[] = [];
+  const hasSeenVenue = (candidate: VenueIdentity): boolean =>
+    Boolean(candidate.placeId && seenPlaceIds.has(candidate.placeId)) ||
+    seenVenues.some((v) => areSamePhysicalVenue(v, candidate));
+  const markVenueSeen = (candidate: VenueIdentity): void => {
+    if (candidate.placeId) {
+      seenPlaceIds.add(candidate.placeId);
+    }
+    seenVenues.push({
+      placeId: candidate.placeId,
+      externalId: candidate.externalId,
+      name: candidate.name,
+      address: candidate.address,
+      city: candidate.city,
+      phone: candidate.phone,
+      lat: candidate.lat,
+      lng: candidate.lng,
+    });
+  };
   let keptTier0Radius = requestedRadius;
 
   // =========================================================================
@@ -465,7 +488,7 @@ export async function runDishSearchStream(
 
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
-          seenPlaceIds.add(restaurant.placeId);
+          markVenueSeen(restaurant);
           tallyAndEmit(restaurant);
         }
       }
@@ -586,14 +609,14 @@ export async function runDishSearchStream(
         req.offset > 0
           ? mockAll.slice(req.offset, req.offset + waveSize)
           : mockAll
-              .filter((r) => !seenPlaceIds.has(r.placeId))
+              .filter((r) => !hasSeenVenue(r))
               .slice(0, waveSize);
 
       const stepTotal = req.offset > 0 ? slice.length : Math.min(totalCandidatesAtEffectiveRadius, waveSize);
 
       for (const item of slice) {
         if (aborted()) return;
-        seenPlaceIds.add(item.placeId);
+        markVenueSeen(item);
         liveSeenPlaceIds.add(item.placeId);
         await sleep(85);
         stats.checkedCount += 1;
@@ -640,18 +663,19 @@ export async function runDishSearchStream(
         0,
         waveSize - (req.offset === 0 ? liveCheckedCount : 0),
       );
-      const batch: CandidatePlace[] =
+      const rawCandidates =
         req.offset > 0
-          ? discovered.candidates
-              .slice(req.offset, req.offset + waveSize)
-              .filter((c) => !seenPlaceIds.has(c.placeId))
-          : discovered.candidates
-              .filter((c) => !seenPlaceIds.has(c.placeId))
-              .slice(0, Math.max(remainingBudget, 8));
-
-      for (const c of batch) {
-        seenPlaceIds.add(c.placeId);
+          ? discovered.candidates.slice(req.offset, req.offset + waveSize)
+          : discovered.candidates;
+      const batchLimit =
+        req.offset > 0 ? waveSize : Math.max(remainingBudget, 8);
+      const batch: CandidatePlace[] = [];
+      for (const c of rawCandidates) {
+        if (batch.length >= batchLimit) break;
+        if (hasSeenVenue(c)) continue;
+        markVenueSeen(c);
         liveSeenPlaceIds.add(c.placeId);
+        batch.push(c);
       }
 
       const counters = {

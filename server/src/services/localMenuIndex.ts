@@ -1,6 +1,12 @@
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import {
+  areSamePhysicalVenue,
+  cleanCardText,
+  cleanDishTitleAndPrice,
+  normalizeDishKey,
+} from '../../../shared/cardFormat.js';
 import type {
   GroundedDishChip,
   LocalIndexBounds,
@@ -88,30 +94,6 @@ function boxIntersectsBounds(
   );
 }
 
-function nameTokenOverlap(a: string, b: string): number {
-  const normA = normalizeText(a);
-  const normB = normalizeText(b);
-  if (!normA || !normB) return 0;
-  if (normA === normB) return 1;
-  const toSet = (s: string) =>
-    new Set(s.split(' ').filter((t) => t.length >= 2));
-  const sa = toSet(normA);
-  const sb = toSet(normB);
-  if (sa.size === 0 || sb.size === 0) return 0;
-  let inter = 0;
-  for (const t of sa) {
-    if (sb.has(t)) inter++;
-  }
-  const union = sa.size + sb.size - inter;
-  if (union === 0) return 0;
-  const jaccard = inter / union;
-  // Extra guard for short generic names (<= 2 tokens) so e.g. "Sushi Bar"
-  // does not collapse with "Kura Revolving Sushi Bar" in a border strip mall.
-  if (Math.min(sa.size, sb.size) <= 2 && jaccard < 0.75) {
-    return 0;
-  }
-  return jaccard;
-}
 
 /**
  * Computes a deterministic content-based SHA-256 signature hash for a dish row
@@ -234,8 +216,8 @@ function looksLikeVibeQuery(norm: string): boolean {
 }
 
 function cleanClusterLabel(raw: string): string {
-  return raw
-    .replace(/^\s*(?:[A-Za-z]?\d{1,3}[.)\-:]\s*)+/, '')
+  return cleanCardText(raw)
+    .replace(/^\s*(?:#\s*)?(?:[A-Za-z]?\d{1,3}[.)\-:]\s*)+/, '')
     .replace(/\([^)]{1,40}\)/g, ' ')
     .replace(/\b(small|medium|large|regular|combo|special|house|bowl|plate|order|w\/.*)\b/gi, ' ')
     .replace(/\s+/g, ' ')
@@ -2178,13 +2160,32 @@ export class LocalMenuIndex {
           bestVectorScore = item.vecScore;
         }
         const { row } = item.entry;
-        const { clusterKey, displayLabel } = buildDishCluster(row);
+        const { title: cleanedName, price: formattedPrice } =
+          cleanDishTitleAndPrice(
+            row.raw_name,
+            row.price_raw,
+            row.price_min_cents,
+          );
+        const cleanedCanonical =
+          cleanCardText(row.canonical_name) || cleanedName || row.canonical_name;
+        const cleanedNative = row.native_name
+          ? cleanCardText(row.native_name) || null
+          : null;
+        const cleanedDescription = row.description
+          ? cleanCardText(row.description) || null
+          : null;
+        const { clusterKey, displayLabel } = buildDishCluster({
+          raw_name: cleanedName || row.raw_name,
+          canonical_name: cleanedCanonical,
+          native_name: cleanedNative,
+        });
         const dishKeys = Array.from(
           new Set(
             [
-              canonicalKey(row.raw_name),
-              canonicalKey(row.canonical_name),
-              row.native_name ? canonicalKey(row.native_name) : '',
+              normalizeDishKey(cleanedName || row.raw_name),
+              canonicalKey(cleanedName || row.raw_name),
+              canonicalKey(cleanedCanonical),
+              cleanedNative ? canonicalKey(cleanedNative) : '',
             ].filter(Boolean),
           ),
         );
@@ -2193,11 +2194,11 @@ export class LocalMenuIndex {
           for (const k of dishKeys) seenDishKeys.add(k);
           matchedDishes.push({
             dishId: row.dish_id,
-            name: row.raw_name,
-            canonicalName: row.canonical_name,
-            nativeName: row.native_name,
-            price: row.price_raw,
-            description: row.description,
+            name: cleanedName || row.raw_name,
+            canonicalName: cleanedCanonical,
+            nativeName: cleanedNative,
+            price: formattedPrice,
+            description: cleanedDescription,
             sourceUrl: row.source_url,
             clusterKey,
           });
@@ -2210,6 +2211,10 @@ export class LocalMenuIndex {
       if (matchedDishes.length === 0) continue;
       const { shardId, baseRow, distMiles } = bucket;
       const restaurantKey = formatPlaceLinkKey(shardId, baseRow.restaurant_id);
+      const cleanedRestName =
+        cleanCardText(baseRow.restaurant_name) || baseRow.restaurant_name;
+      const cleanedAddress = cleanCardText(baseRow.address);
+      const cleanedCity = formatCityTitle(cleanCardText(baseRow.city));
       restaurantPool.push({
         shardId,
         restaurantKey,
@@ -2217,9 +2222,9 @@ export class LocalMenuIndex {
         restaurantId: baseRow.restaurant_id,
         placeId: `local:${shardId}:${baseRow.restaurant_id}`,
         matchTier,
-        name: baseRow.restaurant_name,
-        address: baseRow.address,
-        city: formatCityTitle(baseRow.city),
+        name: cleanedRestName,
+        address: cleanedAddress,
+        city: cleanedCity,
         postalCode: baseRow.postal_code,
         lat: baseRow.lat!,
         lng: baseRow.lng!,
@@ -2247,11 +2252,10 @@ export class LocalMenuIndex {
       return a.distanceMiles - b.distanceMiles;
     });
 
-    // Deduplicate cross-shard border duplicates (when >= 2 shards were queried)
+    // Deduplicate physical-venue duplicates unconditionally (both intra-shard and cross-shard)
+    // before slicing to maxRestaurants so duplicate health permits / suite rows never consume slots.
     const dedupedPool: LocalMatchedRestaurant[] =
-      pinned.length >= 2
-        ? deduplicateCrossShardRestaurants(restaurantPool)
-        : restaurantPool;
+      deduplicateLocalRestaurants(restaurantPool);
 
     const rankedRestaurants = dedupedPool.slice(0, maxRestaurants);
 
@@ -2321,41 +2325,48 @@ export class LocalMenuIndex {
 }
 
 /**
- * Deduplicates physical border restaurants returned by two adjacent regional shards.
+ * Deduplicates physical restaurant duplicates across both intra-shard rows
+ * (e.g., dual health permits, suite variations) and cross-shard border entries.
  * Input must already be sorted by tier + RRF score descending so the stronger match wins.
  */
-function deduplicateCrossShardRestaurants(
+function deduplicateLocalRestaurants(
   sorted: LocalMatchedRestaurant[],
 ): LocalMatchedRestaurant[] {
   const kept: LocalMatchedRestaurant[] = [];
 
   for (const candidate of sorted) {
-    const match = kept.find((existing) => {
-      if (existing.shardId === candidate.shardId) return false;
-      if (
-        existing.externalId &&
-        candidate.externalId &&
-        existing.externalId.trim().length > 0 &&
-        existing.externalId.trim() === candidate.externalId.trim()
-      ) {
-        return true;
-      }
-      const dist = haversineMiles(
-        existing.lat,
-        existing.lng,
-        candidate.lat,
-        candidate.lng,
-      );
-      if (dist <= 0.05 && nameTokenOverlap(existing.name, candidate.name) >= 0.7) {
-        return true;
-      }
-      return false;
-    });
+    const match = kept.find((existing) =>
+      areSamePhysicalVenue(
+        {
+          externalId: existing.externalId,
+          name: existing.name,
+          address: existing.address,
+          city: existing.city,
+          phone: existing.phone,
+          lat: existing.lat,
+          lng: existing.lng,
+        },
+        {
+          externalId: candidate.externalId,
+          name: candidate.name,
+          address: candidate.address,
+          city: candidate.city,
+          phone: candidate.phone,
+          lat: candidate.lat,
+          lng: candidate.lng,
+        },
+      ),
+    );
 
     if (!match) {
       kept.push(candidate);
       continue;
     }
+
+    // Backfill optional metadata if missing on the winning record
+    if (!match.phone && candidate.phone) match.phone = candidate.phone;
+    if (!match.websiteUrl && candidate.websiteUrl) match.websiteUrl = candidate.websiteUrl;
+    if (!match.address && candidate.address) match.address = candidate.address;
 
     // Merge unique dishes (up to 3) from same tier into the winning entry
     if (
@@ -2363,12 +2374,17 @@ function deduplicateCrossShardRestaurants(
       match.matchedDishes.length < 3
     ) {
       const existingDishKeys = new Set(
-        match.matchedDishes.map((d) => canonicalKey(d.canonicalName || d.name)),
+        match.matchedDishes.map(
+          (d) =>
+            normalizeDishKey(d.name) ||
+            canonicalKey(d.canonicalName || d.name),
+        ),
       );
       for (const d of candidate.matchedDishes) {
         if (match.matchedDishes.length >= 3) break;
-        const k = canonicalKey(d.canonicalName || d.name);
-        if (!existingDishKeys.has(k)) {
+        const k =
+          normalizeDishKey(d.name) || canonicalKey(d.canonicalName || d.name);
+        if (k && !existingDishKeys.has(k)) {
           existingDishKeys.add(k);
           match.matchedDishes.push(d);
           const lbl = candidate.clusterLabels.get(d.clusterKey);
