@@ -18,6 +18,7 @@ interface ResultListProps {
   loading: boolean;
   loadingMore: boolean;
   hasSearched: boolean;
+  nowMs?: number;
   onLoadMore: () => void;
 }
 
@@ -37,6 +38,7 @@ export function ResultList({
   loading,
   loadingMore,
   hasSearched,
+  nowMs,
   onLoadMore,
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
@@ -102,6 +104,7 @@ export function ResultList({
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
+                    nowMs={nowMs}
                     onSelect={onSelectPlace}
                   />
                 ))}
@@ -126,6 +129,7 @@ export function ResultList({
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
+              nowMs={nowMs}
               onSelect={onSelectPlace}
             />
           ))}
@@ -148,6 +152,7 @@ export function ResultList({
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
+                nowMs={nowMs}
                 onSelect={onSelectPlace}
               />
             ))}
@@ -197,6 +202,7 @@ export function ResultList({
                   searchId={searchId}
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
+                  nowMs={nowMs}
                   onSelect={onSelectPlace}
                 />
               ))}

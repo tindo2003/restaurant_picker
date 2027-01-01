@@ -820,6 +820,7 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       const h1 = await hydrateLocalRestaurants(phoOnly, cache, {
         apiKey: 'test-places-key',
         fetchImpl: mockFetch,
+        nowMs: Date.UTC(2026, 4, 1, 20, 0, 0), // Friday 1:00 PM PDT (inside 9:00 AM – 11:00 PM)
       });
       expect(h1.placesApiCalls).toBe(1);
       expect(h1.restaurants[0].placeId).toBe('gplace-1');

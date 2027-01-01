@@ -5,6 +5,7 @@ import type {
   LocalIndexStatus,
   VerifiedRestaurant,
 } from '../../shared/types';
+import { resolveRestaurantOpenState } from '../../shared/hours';
 import { compareRestaurants } from '../../shared/sortRestaurants';
 import { FilterBar, type FilterState } from './components/FilterBar';
 import { MapView } from './components/MapView';
@@ -45,6 +46,7 @@ export function App() {
   const [serverMockMode, setServerMockMode] = useState(true);
   const [localIndexStatus, setLocalIndexStatus] =
     useState<LocalIndexStatus | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
   const [filters, setFilters] = useState<FilterState>({
     openNow: false,
@@ -87,6 +89,21 @@ export function App() {
       },
     });
     return bindHealthRefreshLifecycle(refresher);
+  }, []);
+
+  useEffect(() => {
+    const refreshNow = () => setNowMs(Date.now());
+    const intervalId = window.setInterval(refreshNow, 60_000);
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        refreshNow();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
   }, []);
 
   const executeSearch = useCallback(
@@ -211,7 +228,9 @@ export function App() {
       };
 
       const passesCommonFilters = (r: VerifiedRestaurant) => {
-        if (filters.openNow && r.isOpenNow === false) return false;
+        if (filters.openNow && resolveRestaurantOpenState(r, nowMs).isOpenNow !== true) {
+          return false;
+        }
         if (filters.price !== 'all' && r.priceLevel !== filters.price) return false;
         if (filters.minRating > 0 && (r.rating ?? 0) < filters.minRating) return false;
         return true;
@@ -265,6 +284,7 @@ export function App() {
       };
     }, [
       filters,
+      nowMs,
       showUnverified,
       state.activeDishChipId,
       state.groundedChips,
@@ -320,7 +340,9 @@ export function App() {
         ) {
           return false;
         }
-        if (next.openNow && r.isOpenNow === false) return false;
+        if (next.openNow && resolveRestaurantOpenState(r, nowMs).isOpenNow !== true) {
+          return false;
+        }
         if (next.price !== 'all' && r.priceLevel !== next.price) return false;
         if (next.minRating > 0 && (r.rating ?? 0) < next.minRating) return false;
         return true;
@@ -337,7 +359,7 @@ export function App() {
       );
       setFilters(next);
     },
-    [filters, state.restaurants, state.searchId],
+    [filters, nowMs, state.restaurants, state.searchId],
   );
 
   const effectiveRadius =
@@ -469,6 +491,7 @@ export function App() {
               loading={state.loading}
               loadingMore={state.loadingMore}
               hasSearched={state.hasSearched}
+              nowMs={nowMs}
               onLoadMore={loadMore}
             />
           )}

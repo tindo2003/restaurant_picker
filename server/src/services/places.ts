@@ -1,3 +1,9 @@
+import {
+  evaluateOpeningHours,
+  mergeGoogleOpeningHours,
+  parseHoursDaySchedule,
+  type OpeningPeriod,
+} from '../../../shared/hours.js';
 import type { DishExpansion, PriceLevel } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type {
@@ -16,23 +22,15 @@ import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
  */
 export function isOpenLateHours(todayHours: string | null): boolean {
   if (!todayHours) return false;
-  const lower = todayHours.toLowerCase();
-  if (lower.includes('24 hours') || lower.includes('24/7')) return true;
+  const schedule = parseHoursDaySchedule(todayHours);
+  if (schedule.kind === 'open_24h') return true;
+  if (schedule.kind !== 'intervals') return false;
 
-  const rangeRegex =
-    /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[–—-]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = rangeRegex.exec(lower)) !== null) {
-    const closeHourRaw = Number.parseInt(match[4], 10);
-    const closeMin = Number.parseInt(match[5] ?? '0', 10);
-    const closePeriod = match[6].toLowerCase();
-
-    if (Number.isNaN(closeHourRaw)) continue;
-    let close24 = closeHourRaw % 12;
-    if (closePeriod === 'pm') close24 += 12;
-
-    const closeMinutes = close24 * 60 + closeMin;
-    if (closeMinutes >= 22 * 60 || closeMinutes <= 5 * 60) {
+  for (const iv of schedule.intervals) {
+    if (iv.endMin >= 22 * 60) {
+      return true;
+    }
+    if (iv.startMin === 0 && iv.endMin <= 5 * 60) {
       return true;
     }
   }
@@ -56,13 +54,16 @@ interface GooglePlaceApiItem {
   websiteUri?: string;
   googleMapsUri?: string;
   primaryTypeDisplayName?: { text?: string };
+  utcOffsetMinutes?: number;
   currentOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
   regularOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
   reviews?: Array<{
     text?: { text?: string };
@@ -84,6 +85,7 @@ const PLACES_FIELD_MASK = [
   'places.websiteUri',
   'places.googleMapsUri',
   'places.primaryTypeDisplayName',
+  'places.utcOffsetMinutes',
   'places.currentOpeningHours',
   'places.regularOpeningHours',
   'places.reviews',
@@ -121,21 +123,31 @@ export function extractCityFromAddress(address: string): string {
   return 'Bay Area';
 }
 
-function extractTodayHours(weekdayDescriptions?: string[]): string | null {
-  if (!weekdayDescriptions || weekdayDescriptions.length === 0) return null;
-  // JS getDay(): 0 = Sunday, 1 = Monday ... Google weekdayDescriptions starts on Monday (index 0)
-  const jsDay = new Date().getDay();
-  const googleIdx = jsDay === 0 ? 6 : jsDay - 1;
-  const line = weekdayDescriptions[googleIdx];
-  if (!line) return null;
-  const colon = line.indexOf(':');
-  return colon !== -1 ? line.slice(colon + 1).trim() : line;
-}
-
-function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
+function toCachedPlace(
+  item: GooglePlaceApiItem,
+  nowMs: number = Date.now(),
+): CachedPlace | null {
   if (!item.id || !item.displayName?.text || !item.location) return null;
 
-  const hours = item.currentOpeningHours ?? item.regularOpeningHours;
+  const hours = mergeGoogleOpeningHours(
+    item.currentOpeningHours,
+    item.regularOpeningHours,
+  );
+  const utcOffsetMinutes =
+    typeof item.utcOffsetMinutes === 'number' &&
+    Number.isFinite(item.utcOffsetMinutes)
+      ? item.utcOffsetMinutes
+      : null;
+  const evaluatedHours = evaluateOpeningHours({
+    periods: hours.periods,
+    weekdayDescriptions: hours.weekdayDescriptions,
+    utcOffsetMinutes,
+    lat: item.location.latitude,
+    lng: item.location.longitude,
+    fallbackOpenNow: typeof hours.openNow === 'boolean' ? hours.openNow : null,
+    nowMs,
+  });
+
   const reviews: CachedPlaceReview[] = (item.reviews ?? [])
     .filter((r) => Boolean(r.text?.text))
     .map((r) => ({
@@ -155,8 +167,11 @@ function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
     rating: typeof item.rating === 'number' ? item.rating : null,
     ratingCount: item.userRatingCount ?? 0,
     priceLevel: mapPriceLevel(item.priceLevel),
-    isOpenNow: typeof hours?.openNow === 'boolean' ? hours.openNow : null,
-    todayHours: extractTodayHours(hours?.weekdayDescriptions),
+    isOpenNow: evaluatedHours.isOpenNow,
+    todayHours: evaluatedHours.todayHours,
+    weekdayDescriptions: hours.weekdayDescriptions ?? null,
+    openingPeriods: hours.periods ?? null,
+    utcOffsetMinutes,
     websiteUri: item.websiteUri ?? null,
     googleMapsUri:
       item.googleMapsUri ??
@@ -334,8 +349,10 @@ export async function discoverCandidatesFromPlaces(params: {
   cache: DishCacheStore;
   refresh?: boolean;
   signal?: AbortSignal;
+  nowMs?: number;
 }): Promise<DiscoverCandidatesResult> {
   const { expansion, lat, lng, radiusMiles, cache, refresh, signal } = params;
+  const evalNowMs = params.nowMs ?? Date.now();
   const maxQueries =
     expansion.selectedDishes && expansion.selectedDishes.length > 1 ? 3 : 2;
   const queries = expansion.searchQueries.slice(0, maxQueries);
@@ -351,8 +368,25 @@ export async function discoverCandidatesFromPlaces(params: {
   if (!refresh) {
     const cachedPool = await cache.getCandidatePool<CandidatePlace>(poolKey);
     if (cachedPool) {
+      const refreshedCandidates = cachedPool.map((candidate) => {
+        const evaluatedHours = evaluateOpeningHours({
+          periods: candidate.openingPeriods,
+          weekdayDescriptions: candidate.weekdayDescriptions,
+          utcOffsetMinutes: candidate.utcOffsetMinutes,
+          lat: candidate.lat,
+          lng: candidate.lng,
+          fallbackOpenNow: candidate.isOpenNow,
+          fallbackTodayHours: candidate.todayHours,
+          nowMs: evalNowMs,
+        });
+        return {
+          ...candidate,
+          isOpenNow: evaluatedHours.isOpenNow,
+          todayHours: evaluatedHours.todayHours,
+        };
+      });
       return {
-        candidates: cachedPool,
+        candidates: refreshedCandidates,
         placesApiCalls: 0,
         fromPoolCache: true,
       };
@@ -383,7 +417,7 @@ export async function discoverCandidatesFromPlaces(params: {
         idx === 0);
 
     for (const item of rawPlaces) {
-      const place = toCachedPlace(item);
+      const place = toCachedPlace(item, evalNowMs);
       if (!place) continue;
 
       const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
