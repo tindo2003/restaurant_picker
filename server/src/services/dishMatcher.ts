@@ -36,10 +36,16 @@ function buildLineMatch(
   lines: string[],
   idx: number,
   variant: string,
+  matchedLineIndices?: ReadonlySet<number>,
 ): TextVariantMatch {
+  const nextLine = lines[idx + 1];
+  const nextIsSeparateItem =
+    Boolean(nextLine) &&
+    (Boolean(matchedLineIndices?.has(idx + 1)) ||
+      (PRICE_REGEX.test(lines[idx]) && PRICE_REGEX.test(nextLine)));
   const combined =
-    lines[idx].length < 90 && lines[idx + 1]
-      ? `${lines[idx]} ${lines[idx + 1]}`
+    lines[idx].length < 90 && nextLine && !nextIsSeparateItem
+      ? `${lines[idx]} ${nextLine}`
       : lines[idx];
   const priceMatch = combined.match(PRICE_REGEX);
   const snippet =
@@ -52,15 +58,17 @@ function buildLineMatch(
 }
 
 /**
- * Finds the best matching variant inside raw text (menu HTML, PDF text, or review)
- * using diacritic-insensitive + CJK-aware matching, followed by a flexible token-order
- * pass for multi-word Latin dish names (e.g. "Crab, Corn & Asparagus Soup" matches "crab asparagus soup").
+ * Finds up to `maxMatches` distinct line matches for the target variants inside raw text
+ * (menu HTML, PDF text, or review) using diacritic-insensitive + CJK-aware matching,
+ * followed by a flexible token-order pass for multi-word Latin dish names.
+ * Prevents adjacent distinct menu items from bleeding into a matched item's snippet.
  */
-export function findVariantInText(
+export function findVariantMatchesInText(
   rawText: string,
   variants: string[],
-): TextVariantMatch | null {
-  if (!rawText || variants.length === 0) return null;
+  maxMatches = 8,
+): TextVariantMatch[] {
+  if (!rawText || variants.length === 0 || maxMatches <= 0) return [];
 
   const sortedVariants = [...variants]
     .map((v) => v.trim())
@@ -71,15 +79,20 @@ export function findVariantInText(
     })
     .sort((a, b) => b.length - a.length);
 
+  if (sortedVariants.length === 0) return [];
+
   const lines = rawText
     .split(/\r?\n|(?<=[.!?])\s+/)
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter((l) => l.length > 0);
 
   const normLines = lines.map((l) => normalizeText(l));
+  const rawHits: Array<{ idx: number; variant: string }> = [];
+  const seenLineIndices = new Set<number>();
 
   // Pass 1: exact contiguous phrase match (word-boundary for Latin, substring for CJK)
   for (const variant of sortedVariants) {
+    if (rawHits.length >= maxMatches) break;
     const normVariant = normalizeText(variant);
     if (!normVariant) continue;
 
@@ -92,11 +105,14 @@ export function findVariantInText(
         );
 
     for (let i = 0; i < normLines.length; i++) {
+      if (seenLineIndices.has(i)) continue;
       const hit = isNonLatin
         ? normLines[i].includes(normVariant)
         : regex!.test(normLines[i]);
       if (hit) {
-        return buildLineMatch(lines, i, variant);
+        seenLineIndices.add(i);
+        rawHits.push({ idx: i, variant });
+        if (rawHits.length >= maxMatches) break;
       }
     }
   }
@@ -105,6 +121,7 @@ export function findVariantInText(
   // (e.g. "crab asparagus soup" matches "Crab, Corn & Asparagus Soup", while generic 2-word
   // "crab soup" will NOT falsely match "Vietnamese crab noodle soup" like Bún Riêu / Bánh Canh Cua).
   for (const variant of sortedVariants) {
+    if (rawHits.length >= maxMatches) break;
     const normVariant = normalizeText(variant);
     if (!normVariant || NON_LATIN_REGEX.test(normVariant)) continue;
 
@@ -120,13 +137,30 @@ export function findVariantInText(
     );
 
     for (let i = 0; i < normLines.length; i++) {
+      if (seenLineIndices.has(i)) continue;
       if (tokenRegexes.every((rx) => rx.test(normLines[i]))) {
-        return buildLineMatch(lines, i, variant);
+        seenLineIndices.add(i);
+        rawHits.push({ idx: i, variant });
+        if (rawHits.length >= maxMatches) break;
       }
     }
   }
 
-  return null;
+  return rawHits.map(({ idx, variant }) =>
+    buildLineMatch(lines, idx, variant, seenLineIndices),
+  );
+}
+
+/**
+ * Finds the best matching variant inside raw text (menu HTML, PDF text, or review)
+ * using diacritic-insensitive + CJK-aware matching, followed by a flexible token-order
+ * pass for multi-word Latin dish names (e.g. "Crab, Corn & Asparagus Soup" matches "crab asparagus soup").
+ */
+export function findVariantInText(
+  rawText: string,
+  variants: string[],
+): TextVariantMatch | null {
+  return findVariantMatchesInText(rawText, variants, 1)[0] ?? null;
 }
 
 const NOODLE_DISH_MARKERS =
@@ -146,6 +180,7 @@ export function classifyGroundedDishMatch(params: {
   rawQuery?: string | null;
   canonicalQueryName?: string | null;
   modifiers?: string[];
+  isVibe?: boolean;
   dietaryTags?: string[] | string | null;
   description?: string | null;
 }): EvidenceTier {
@@ -164,6 +199,7 @@ export function classifyGroundedDishMatch(params: {
       canonicalQueryName: params.canonicalQueryName ?? null,
       queryVariants: variants,
       modifiers: params.modifiers,
+      isVibe: params.isVibe,
       candidate: {
         dishName: matchedItemName,
         description: params.description ?? trimmedSnippet,
@@ -393,6 +429,7 @@ export function finalizeGroundedEvidence(params: {
   rawQuery?: string | null;
   canonicalQueryName?: string | null;
   modifiers?: string[];
+  isVibe?: boolean;
 }): FinalizedGroundedMatch {
   const { item, candidateName, variants, relatedCousins, citations } = params;
   const validCitations = citations
@@ -423,6 +460,7 @@ export function finalizeGroundedEvidence(params: {
     rawQuery: params.rawQuery,
     canonicalQueryName: params.canonicalQueryName,
     modifiers: params.modifiers,
+    isVibe: params.isVibe,
   });
 
   if (tier === 'cuisine_only') {

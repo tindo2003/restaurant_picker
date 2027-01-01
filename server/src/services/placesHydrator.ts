@@ -458,13 +458,18 @@ function buildLocalEvidence(
     .map((d) => `${d.name} ${d.canonicalName} ${d.description ?? ''}`)
     .join(' ');
   const normCombined = normalizeText(combinedText);
-  const vegContext = detectVegetarianContext({
-    dishName: top?.name,
-    canonicalName: top?.canonicalName,
-    nativeName: top?.nativeName,
-    description: top?.description,
-    restaurantName: r.name,
-  });
+  const isVegMatched = r.matchedDishes.some(
+    (d) =>
+      detectVegetarianContext({
+        dishName: d.name,
+        canonicalName: d.canonicalName,
+        nativeName: d.nativeName,
+        category: d.category,
+        description: d.description,
+        dietaryTags: d.dietaryTags,
+        restaurantName: r.name,
+      }).isVegetarian,
+  );
   const modifierMatch = modifiers.some((m) => {
     const nm = normalizeText(m);
     if (
@@ -477,7 +482,7 @@ function buildLocalEvidence(
     ) {
       return false;
     }
-    if (queryRequestsVegetarianOrVegan(m) && vegContext.isVegetarian) {
+    if (queryRequestsVegetarianOrVegan(m) && isVegMatched) {
       return true;
     }
     return normCombined.includes(nm);

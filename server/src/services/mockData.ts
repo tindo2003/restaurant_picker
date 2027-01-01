@@ -4,6 +4,11 @@ import type {
   PriceLevel,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import {
+  detectVegetarianContext,
+  evaluateDietaryMismatch,
+  queryRequestsVegetarianOrVegan,
+} from '../utils/dietaryContext.js';
 import { haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
 
@@ -599,6 +604,61 @@ export function getMockRestaurantsForQuery(params: {
   }
   const dishKey = normalizeText(expansion.canonicalName);
   const inferredCuisine = normalizeText(expansion.inferredCuisine);
+  const queryWantsVeg = queryRequestsVegetarianOrVegan(
+    expansion.rawQuery,
+    expansion.modifiers,
+  );
+  const isVibe = expansion.queryType === 'vibe';
+
+  const makeMockCuisineOnlyEvidence = (): DishEvidence => ({
+    tier: 'cuisine_only',
+    matchedItemName: null,
+    price: null,
+    snippet: null,
+    sourceUrl: null,
+    sourceLabel: null,
+    sourceType: 'none',
+    modifierMatch: false,
+    verifiedAt: Date.now(),
+    fromCache: false,
+  });
+
+  const guardMockDishEvidence = (
+    placeName: string,
+    dish: Omit<DishEvidence, 'verifiedAt' | 'fromCache'>,
+  ): DishEvidence => {
+    const dietary = evaluateDietaryMismatch({
+      rawQuery: expansion.rawQuery,
+      canonicalQueryName: expansion.canonicalName,
+      queryVariants: expansion.variants,
+      modifiers: expansion.modifiers,
+      isVibe,
+      candidate: {
+        dishName: dish.matchedItemName,
+        description: dish.snippet,
+        restaurantName: placeName,
+      },
+    });
+    if (
+      dietary.alignment === 'non_veg_for_veg_query' ||
+      (dietary.queryWantsVegetarian && !dietary.candidateContext.isVegetarian)
+    ) {
+      return makeMockCuisineOnlyEvidence();
+    }
+    const tier =
+      dietary.alignment === 'veg_substitute_for_meat_query' &&
+      (dish.tier === 'confirmed_menu' || dish.tier === 'mentioned')
+        ? 'similar_dish'
+        : dish.tier;
+    return {
+      ...dish,
+      tier,
+      modifierMatch:
+        dish.modifierMatch || dietary.alignment === 'veg_match_for_veg_query',
+      verifiedAt: Date.now(),
+      fromCache: false,
+    };
+  };
 
   const results: VerifiedRestaurant[] = [];
 
@@ -610,6 +670,9 @@ export function getMockRestaurantsForQuery(params: {
       if (!place.cuisines.includes(inferredCuisine) && inferredCuisine !== 'restaurant') {
         continue;
       }
+      const isVegPlace = detectVegetarianContext({
+        restaurantName: place.name,
+      }).isVegetarianRestaurant;
       results.push({
         placeId: place.placeId,
         name: place.name,
@@ -626,18 +689,21 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
-        evidence: {
-          tier: 'confirmed_menu',
-          matchedItemName: `${expansion.canonicalName} Cuisine`,
-          price: null,
-          snippet: `Nearby ${place.cuisineLabel} within ${distanceMiles} mi.`,
-          sourceUrl: place.websiteUri ?? place.googleMapsUri,
-          sourceLabel: place.websiteUri ? 'Official Website' : 'Google Maps',
-          sourceType: 'official_menu',
-          modifierMatch: false,
-          verifiedAt: Date.now(),
-          fromCache: false,
-        },
+        evidence:
+          queryWantsVeg && !isVegPlace
+            ? makeMockCuisineOnlyEvidence()
+            : {
+                tier: 'confirmed_menu',
+                matchedItemName: `${queryWantsVeg ? 'Vegetarian ' : ''}${expansion.canonicalName} Cuisine`,
+                price: null,
+                snippet: `Nearby ${place.cuisineLabel} within ${distanceMiles} mi.`,
+                sourceUrl: place.websiteUri ?? place.googleMapsUri,
+                sourceLabel: place.websiteUri ? 'Official Website' : 'Google Maps',
+                sourceType: 'official_menu',
+                modifierMatch: queryWantsVeg && isVegPlace,
+                verifiedAt: Date.now(),
+                fromCache: false,
+              },
       });
       continue;
     }
@@ -655,8 +721,7 @@ export function getMockRestaurantsForQuery(params: {
         ].map((v) => normalizeText(v)),
       );
 
-      let matchedEntry: Omit<DishEvidence, 'verifiedAt' | 'fromCache'> | null =
-        null;
+      let matchedEntry: DishEvidence | null = null;
       for (const [mockDishKey, evidence] of Object.entries(place.dishes)) {
         if (
           evidence.tier === 'similar_dish' ||
@@ -673,8 +738,11 @@ export function getMockRestaurantsForQuery(params: {
             (normItem.includes(tok) || normSnippet.includes(tok)),
         );
         if (matchesKey || matchesText) {
-          matchedEntry = evidence;
-          break;
+          const guarded = guardMockDishEvidence(place.name, evidence);
+          if (guarded.tier !== 'cuisine_only') {
+            matchedEntry = guarded;
+            break;
+          }
         }
       }
 
@@ -695,11 +763,7 @@ export function getMockRestaurantsForQuery(params: {
           websiteUri: place.websiteUri,
           googleMapsUri: place.googleMapsUri,
           cuisineLabel: place.cuisineLabel,
-          evidence: {
-            ...matchedEntry,
-            verifiedAt: Date.now(),
-            fromCache: false,
-          },
+          evidence: matchedEntry,
         });
       }
       continue;
@@ -708,6 +772,7 @@ export function getMockRestaurantsForQuery(params: {
     // Exact dish search: check exact mock dish record first
     const dishMatch = place.dishes[dishKey];
     if (dishMatch) {
+      const guarded = guardMockDishEvidence(place.name, dishMatch);
       results.push({
         placeId: place.placeId,
         name: place.name,
@@ -724,11 +789,7 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
-        evidence: {
-          ...dishMatch,
-          verifiedAt: Date.now(),
-          fromCache: false,
-        },
+        evidence: guarded,
       });
     } else if (place.cuisines.includes(inferredCuisine)) {
       results.push({
@@ -747,18 +808,7 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
-        evidence: {
-          tier: 'cuisine_only',
-          matchedItemName: null,
-          price: null,
-          snippet: null,
-          sourceUrl: null,
-          sourceLabel: null,
-          sourceType: 'none',
-          modifierMatch: false,
-          verifiedAt: Date.now(),
-          fromCache: false,
-        },
+        evidence: makeMockCuisineOnlyEvidence(),
       });
     }
   }

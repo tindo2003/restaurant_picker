@@ -700,6 +700,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
   variants: string[];
   modifiers: string[];
   relatedCousins: string[];
+  isVibe?: boolean;
   signal?: AbortSignal;
 }): Promise<GroundedBatchResult> {
   const matches = new Map<string, GroundedVerificationMatch>();
@@ -869,6 +870,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
           rawQuery: params.rawQuery ?? params.canonicalDish,
           canonicalQueryName: params.canonicalDish,
           modifiers: params.modifiers,
+          isVibe: params.isVibe,
         }),
       );
     }

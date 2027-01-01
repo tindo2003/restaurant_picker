@@ -792,7 +792,15 @@ export async function expandDishQuery(
   options: ExpandDishOptions = {},
 ): Promise<ExpandDishResult> {
   const cleanedRaw = rawQuery.trim();
-  const cacheKey = options.forceLiteral ? `literal::${cleanedRaw}` : cleanedRaw;
+  const normRaw = normalizeText(cleanedRaw);
+  const { baseQuery, modifiers, openLateRequested } =
+    extractModifiersFromQuery(cleanedRaw);
+  const normBase = normalizeText(baseQuery);
+  const queryWantsVeg = queryRequestsVegetarianOrVegan(cleanedRaw, modifiers);
+  const baseCacheKey = options.forceLiteral
+    ? `literal::${cleanedRaw}`
+    : cleanedRaw;
+  const cacheKey = queryWantsVeg ? `${baseCacheKey} vegintent1` : baseCacheKey;
 
   if (!options.skipCache) {
     const cached = await cache.getDishExpansion(cacheKey);
@@ -800,11 +808,6 @@ export async function expandDishQuery(
       return { expansion: cached, usedBedrock: false, fromCache: true };
     }
   }
-
-  const normRaw = normalizeText(cleanedRaw);
-  const { baseQuery, modifiers, openLateRequested } =
-    extractModifiersFromQuery(cleanedRaw);
-  const normBase = normalizeText(baseQuery);
 
   // 1. Broad cuisine check (unless user forced literal dish)
   if (!options.forceLiteral && BROAD_CUISINES.has(normBase)) {
@@ -816,13 +819,24 @@ export async function expandDishQuery(
       rawQuery: cleanedRaw,
       queryType: 'cuisine',
       canonicalName: title,
-      variants: [title],
+      variants: queryWantsVeg
+        ? [
+            `vegetarian ${title}`,
+            `vegan ${title}`,
+            'vegetarian',
+            'vegan',
+            'chay',
+            'plant-based',
+          ]
+        : [title],
       suggestedDishes: [],
       modifiers,
       inferredCuisine: title,
       relatedCousins: [],
       openLateRequested,
-      searchQueries: [`${title} restaurant`],
+      searchQueries: queryWantsVeg
+        ? [`vegetarian ${title} restaurant`, `vegan ${title} restaurant`]
+        : [`${title} restaurant`],
     };
     await cache.setDishExpansion(cacheKey, expansion);
     return { expansion, usedBedrock: false, fromCache: false };

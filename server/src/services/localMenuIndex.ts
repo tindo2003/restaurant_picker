@@ -27,6 +27,8 @@ import {
   parseDietaryTags,
   queryRequestsVegetarianOrVegan,
   type DietaryAlignment,
+  type DietaryMismatchEvaluation,
+  type VegetarianContextInput,
   type VegetarianContextResult,
 } from '../utils/dietaryContext.js';
 import {
@@ -130,9 +132,11 @@ function nameTokenOverlap(a: string, b: string): number {
 export function computeDishSignatureHash(dish: {
   rawName: string;
   canonicalName: string;
+  nativeName?: string | null;
   category?: string | null;
   description?: string | null;
   dietaryTags?: string[] | string | null;
+  isVegetarianDish?: boolean;
   isVegetarianRestaurant?: boolean;
 }): string {
   const parts = [
@@ -141,12 +145,29 @@ export function computeDishSignatureHash(dish: {
     normalizeText(dish.category || ''),
     normalizeText(dish.description || ''),
   ];
+  const normNative = normalizeText(dish.nativeName || '');
+  if (normNative) {
+    parts.push(`native:${normNative}`);
+  }
   const tags = parseDietaryTags(dish.dietaryTags)
     .map((t) => normalizeText(t))
     .filter(Boolean)
     .sort();
   if (tags.length > 0) {
     parts.push(`tags:${tags.join(',')}`);
+  }
+  const isVegDish =
+    dish.isVegetarianDish ??
+    detectVegetarianContext({
+      dishName: dish.rawName,
+      canonicalName: dish.canonicalName,
+      nativeName: dish.nativeName,
+      category: dish.category,
+      description: dish.description,
+      dietaryTags: dish.dietaryTags,
+    }).isVegetarianDish;
+  if (isVegDish) {
+    parts.push('veg_dish:1');
   }
   if (dish.isVegetarianRestaurant) {
     parts.push('veg_rest:1');
@@ -1936,9 +1957,11 @@ export class LocalMenuIndex {
       const sigHash = computeDishSignatureHash({
         rawName: row.raw_name,
         canonicalName: row.canonical_name,
+        nativeName: row.native_name,
         category: row.category,
         description: row.description,
         dietaryTags,
+        isVegetarianDish: vegContext.isVegetarianDish,
         isVegetarianRestaurant: vegContext.isVegetarianRestaurant,
       });
 
@@ -1987,14 +2010,125 @@ export class LocalMenuIndex {
     const baseStageBQueryKey = hasSelectedDishes
       ? normalizeText(
           [...params.dishes!]
-            .map((d) => normalizeText(stripHoursModifiers(d).strippedQuery))
+            .map((d) => {
+              const dMod = extractModifiersFromQuery(d);
+              const dWantsVeg = queryRequestsVegetarianOrVegan(d, dMod.modifiers);
+              const dNorm = normalizeText(stripHoursModifiers(d).strippedQuery);
+              return dNorm ? `${dWantsVeg ? 'veg' : 'std'} ${dNorm}` : '';
+            })
+            .filter(Boolean)
             .sort()
             .join(' | '),
         )
       : normalizeText(hoursStrippedQuery);
+    const stageBQueryWantsVeg =
+      !isVibe && queryRequestsVegetarianOrVegan(stageBRawQuery, stageBModifiers);
     const stageBQueryKey = baseStageBQueryKey
-      ? `${STAGE_B_RUBRIC_VERSION} ${baseStageBQueryKey}`
+      ? hasSelectedDishes
+        ? `${STAGE_B_RUBRIC_VERSION} multi ${baseStageBQueryKey}`
+        : `${STAGE_B_RUBRIC_VERSION} ${stageBQueryWantsVeg ? 'veg' : 'std'} ${baseStageBQueryKey}`
       : '';
+
+    const alignmentPriority = (a: DietaryAlignment): number => {
+      switch (a) {
+        case 'veg_match_for_veg_query':
+          return 0;
+        case 'neutral':
+          return 1;
+        case 'veg_substitute_for_meat_query':
+          return 2;
+        case 'non_veg_for_veg_query':
+          return 3;
+      }
+    };
+
+    const selectedDishProfiles =
+      hasSelectedDishes && params.dishes!.length > 1
+        ? params.dishes!.map((dishQuery) => {
+            const mod = extractModifiersFromQuery(dishQuery);
+            const baseQ = mod.baseQuery || dishQuery;
+            const variants = getCuratedDishVariants(baseQ);
+            const phrases = Array.from(
+              new Set(
+                [dishQuery, baseQ, ...variants]
+                  .map((t) => normalizeText(t))
+                  .filter((t) => t.length >= 2),
+              ),
+            );
+            const tokens = Array.from(
+              new Set(
+                phrases
+                  .flatMap((p) => p.split(/\s+/))
+                  .filter(
+                    (tok) => tok.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(tok),
+                  ),
+              ),
+            );
+            return {
+              rawQuery: dishQuery,
+              baseQuery: baseQ,
+              modifiers: mod.modifiers,
+              variants,
+              phrases,
+              tokens,
+            };
+          })
+        : null;
+
+    const evaluateCandidateDietary = (
+      candidate: VegetarianContextInput,
+    ): DietaryMismatchEvaluation => {
+      if (!selectedDishProfiles || selectedDishProfiles.length <= 1) {
+        return evaluateDietaryMismatch({
+          rawQuery: stageBRawQuery,
+          canonicalQueryName: stageBBaseQuery,
+          queryVariants: curatedVariants,
+          modifiers: stageBModifiers,
+          isVibe,
+          candidate,
+        });
+      }
+
+      const candText = normalizeText(
+        [
+          candidate.dishName,
+          candidate.canonicalName,
+          candidate.nativeName,
+          candidate.description,
+        ]
+          .filter(Boolean)
+          .join(' '),
+      );
+      const candTokenSet = new Set(candText.split(/\s+/).filter(Boolean));
+
+      const matchedProfiles = selectedDishProfiles.filter((p) => {
+        if (p.phrases.some((ph) => candText.includes(ph))) return true;
+        const overlap = p.tokens.filter((tok) => candTokenSet.has(tok)).length;
+        return p.tokens.length > 0 && overlap * 2 >= p.tokens.length;
+      });
+
+      const profilesToEval =
+        matchedProfiles.length > 0 ? matchedProfiles : selectedDishProfiles;
+
+      let bestEval: DietaryMismatchEvaluation | null = null;
+      for (const p of profilesToEval) {
+        const ev = evaluateDietaryMismatch({
+          rawQuery: p.rawQuery,
+          canonicalQueryName: p.baseQuery,
+          queryVariants: p.variants,
+          modifiers: p.modifiers,
+          isVibe: false,
+          candidate,
+        });
+        if (
+          !bestEval ||
+          alignmentPriority(ev.alignment) < alignmentPriority(bestEval.alignment)
+        ) {
+          bestEval = ev;
+        }
+      }
+      return bestEval!;
+    };
 
     const applyDietaryGuard = (
       verdict: StageBVerdict,
@@ -2014,21 +2148,14 @@ export class LocalMenuIndex {
 
     const sigAlignmentMap = new Map<string, DietaryAlignment>();
     for (const [sigHash, cand] of signatureCandidates.entries()) {
-      const evaluation = evaluateDietaryMismatch({
-        rawQuery: stageBRawQuery,
-        canonicalQueryName: stageBBaseQuery,
-        queryVariants: curatedVariants,
-        modifiers: stageBModifiers,
-        isVibe,
-        candidate: {
-          dishName: cand.rawName,
-          canonicalName: cand.canonicalName,
-          nativeName: cand.nativeName,
-          category: cand.category,
-          description: cand.description,
-          dietaryTags: cand.dietaryTags,
-          restaurantName: cand.restaurantName,
-        },
+      const evaluation = evaluateCandidateDietary({
+        dishName: cand.rawName,
+        canonicalName: cand.canonicalName,
+        nativeName: cand.nativeName,
+        category: cand.category,
+        description: cand.description,
+        dietaryTags: cand.dietaryTags,
+        restaurantName: cand.restaurantName,
       });
       sigAlignmentMap.set(sigHash, evaluation.alignment);
     }
@@ -2224,26 +2351,24 @@ export class LocalMenuIndex {
     const classifiedDishes: ClassifiedDishRow[] = [];
     for (const item of stageARows) {
       const { row } = item.entry;
-      const dietaryEval = evaluateDietaryMismatch({
-        rawQuery: stageBRawQuery,
-        canonicalQueryName: stageBBaseQuery,
-        queryVariants: curatedVariants,
-        modifiers: stageBModifiers,
-        isVibe,
-        candidate: {
-          dishName: row.raw_name,
-          canonicalName: row.canonical_name,
-          nativeName: row.native_name,
-          category: row.category,
-          description: row.description,
-          dietaryTags: item.dietaryTags,
-          restaurantName: row.restaurant_name,
-        },
+      const dietaryEval = evaluateCandidateDietary({
+        dishName: row.raw_name,
+        canonicalName: row.canonical_name,
+        nativeName: row.native_name,
+        category: row.category,
+        description: row.description,
+        dietaryTags: item.dietaryTags,
+        restaurantName: row.restaurant_name,
       });
       const known = verdictBySig.get(item.signatureHash);
+      const canRescueStrictAnd =
+        !isVibe &&
+        item.isStrictAnd &&
+        (!dietaryEval.queryWantsVegetarian ||
+          dietaryEval.candidateContext.isVegetarian);
       const rawVerdict: StageBVerdict = known
         ? known
-        : !isVibe && item.isStrictAnd
+        : canRescueStrictAnd
           ? 'exact'
           : 'reject';
       const verdict = applyDietaryGuard(rawVerdict, dietaryEval.alignment);
@@ -2292,7 +2417,14 @@ export class LocalMenuIndex {
     const dietaryRankByRestKey = new Map<string, number>();
     for (const bucket of buckets.values()) {
       const hasExact = bucket.exactItems.length > 0;
-      const winningItems = hasExact ? bucket.exactItems : bucket.similarItems;
+      const winningItems = [
+        ...(hasExact ? bucket.exactItems : bucket.similarItems),
+      ].sort((a, b) => {
+        const pa = alignmentPriority(a.dietaryAlignment);
+        const pb = alignmentPriority(b.dietaryAlignment);
+        if (pa !== pb) return pa - pb;
+        return b.rrf - a.rrf;
+      });
       if (winningItems.length === 0) continue;
 
       const matchTier: 'confirmed_menu' | 'similar_dish' = hasExact
@@ -2343,6 +2475,9 @@ export class LocalMenuIndex {
             description: row.description,
             sourceUrl: row.source_url,
             clusterKey,
+            category: row.category ?? null,
+            dietaryTags:
+              item.dietaryTags.length > 0 ? item.dietaryTags : undefined,
           });
           if (!clusterLabels.has(clusterKey)) {
             clusterLabels.set(clusterKey, displayLabel);
