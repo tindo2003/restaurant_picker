@@ -897,4 +897,187 @@ describe('Phase 2 Forward-Looking Geo-Guard — urlResolver integration', () => 
       store.close();
     }
   });
+
+  it('pickBestLiveCandidate prefers a clean first_party_ordering URL when official_site returns SiteGround HTTP 202 CAPTCHA', async () => {
+    const ducHuongTarget: GeoTarget = {
+      name: 'DUC HUONG SANDWICHES / BAKERY',
+      address: '1020 STORY RD C',
+      city: 'SAN JOSE',
+      postal_code: '95122',
+      phone: '408-286-2222',
+      state: 'CA',
+    };
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = String(input);
+      if (url.includes('duchuongsandwiches.com')) {
+        const res = new Response(
+          '<html><head><meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2F"></head></html>',
+          {
+            status: 202,
+            headers: {
+              'content-type': 'text/html',
+              'sg-captcha': 'challenge',
+            },
+          },
+        );
+        Object.defineProperty(res, 'url', { value: url });
+        return res;
+      }
+      if (url.includes('order.online')) {
+        return makeResponse(
+          '<html><title>Duc Huong Sandwiches San Jose</title><body>1020 Story Rd, San Jose, CA 95122 Banh Mi Dac Biet $8.50</body></html>',
+          { url },
+        );
+      }
+      return makeResponse('Not Found', { status: 404, url });
+    };
+
+    // When both CAPTCHA-gated official site and clean order.online exist -> prefer order.online
+    const pickedWithOrdering = await pickBestLiveCandidate(
+      [
+        'https://duchuongsandwiches.com/',
+        'https://order.online/store/duc-huong-sandwiches-san-jose-26326847',
+      ],
+      [],
+      {
+        target: ducHuongTarget,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+      },
+    );
+    assert.equal(
+      pickedWithOrdering.primaryUrl,
+      'https://order.online/store/duc-huong-sandwiches-san-jose-26326847',
+    );
+    assert.equal(pickedWithOrdering.primaryType, 'first_party_ordering');
+
+    // When ONLY the CAPTCHA-gated official site exists -> fall back to preserving it as primaryUrl
+    const pickedOfficialOnly = await pickBestLiveCandidate(
+      ['https://duchuongsandwiches.com/'],
+      [],
+      {
+        target: ducHuongTarget,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+      },
+    );
+    assert.equal(pickedOfficialOnly.primaryUrl, 'https://duchuongsandwiches.com/');
+    assert.equal(pickedOfficialOnly.primaryType, 'official_site');
+  });
+
+  it('runResolveStage preserves probe-timed-out and probe-blocked candidate URLs instead of collapsing to no_website', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const timeoutId = store.upsertRestaurant({
+        external_id: 'res-probe-timeout',
+        name: 'DUC HUONG',
+        address: '2345 MCKEE RD',
+        city: 'SAN JOSE',
+        postal_code: '95116',
+        lat: 37.367,
+        lng: -121.849,
+        phone: '+14089299923',
+      });
+
+      const blockedId = store.upsertRestaurant({
+        external_id: 'res-probe-503',
+        name: 'DUC HUONG SANDWICHES / BAKERY',
+        address: '1020 STORY RD C',
+        city: 'SAN JOSE',
+        postal_code: '95122',
+        lat: 37.331,
+        lng: -121.855,
+      });
+
+      const dead404Id = store.upsertRestaurant({
+        external_id: 'res-probe-404',
+        name: 'DEAD LINK BISTRO',
+        address: '123 MAIN ST',
+        city: 'SAN JOSE',
+        postal_code: '95112',
+        lat: 37.338,
+        lng: -121.886,
+      });
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('duchuong-timeout.example.com')) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        if (url.includes('duchuong-503.example.com')) {
+          return makeResponse('Service Unavailable', { status: 503, url });
+        }
+        return makeResponse('Not Found', { status: 404, url });
+      };
+
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runResolveStage(store, budget, {
+        skipOverture: true,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+        lookupGroundingFn: async (r) => {
+          if (r.address.includes('2345 MCKEE')) {
+            return {
+              official_url: 'https://duchuong-timeout.example.com/',
+              ordering_url: null,
+              link_hub_url: null,
+              fallback_url: null,
+              citation_urls: [],
+              permanently_closed: false,
+              inputTokens: 100,
+              outputTokens: 40,
+            };
+          }
+          if (r.address.includes('1020 STORY')) {
+            return {
+              official_url: 'https://duchuong-503.example.com/',
+              ordering_url: null,
+              link_hub_url: null,
+              fallback_url: 'https://www.facebook.com/duchuongsandwiches',
+              citation_urls: [],
+              permanently_closed: false,
+              inputTokens: 100,
+              outputTokens: 40,
+            };
+          }
+          return {
+            official_url: 'https://dead-404.example.com/',
+            ordering_url: null,
+            link_hub_url: null,
+            fallback_url: null,
+            citation_urls: [],
+            permanently_closed: false,
+            inputTokens: 100,
+            outputTokens: 40,
+          };
+        },
+      });
+
+      assert.equal(summary.probeFailed, 2);
+      assert.equal(summary.noWebsite, 1);
+
+      const timeoutRec = store.getRestaurantById(timeoutId)!;
+      assert.equal(timeoutRec.website_url, 'https://duchuong-timeout.example.com/');
+      assert.equal(timeoutRec.website_source, 'nova_grounding');
+      assert.equal(timeoutRec.crawl_status, 'failed');
+      assert.ok(timeoutRec.error_reason?.startsWith('probe_timeout:'));
+
+      const blockedRec = store.getRestaurantById(blockedId)!;
+      assert.equal(blockedRec.website_url, 'https://duchuong-503.example.com/');
+      assert.equal(blockedRec.fallback_url, 'https://www.facebook.com/duchuongsandwiches');
+      assert.equal(blockedRec.crawl_status, 'failed');
+      assert.equal(blockedRec.error_reason, 'probe_blocked: HTTP 503');
+
+      // True 404 is NOT preserved as probe_blocked
+      const deadRec = store.getRestaurantById(dead404Id)!;
+      assert.equal(deadRec.website_url, null);
+      assert.equal(deadRec.crawl_status, 'no_website');
+      assert.equal(deadRec.error_reason, 'no_website');
+    } finally {
+      store.close();
+    }
+  });
 });

@@ -295,6 +295,73 @@ describe('Stage 3 — SSRF, WAF detection, magic-byte sniffing, and HTML/JSON-LD
     );
   });
 
+  it('includes probe_blocked and probe_timeout in SerpApi --verified-only Priority #1 ahead of marketplace_only', () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const mktId = store.upsertRestaurant({
+        external_id: 'serp-prio-mkt',
+        name: 'Marketplace Spot',
+        postal_code: '95122',
+      });
+      store.updateRestaurantResolution(mktId, {
+        website_url: null,
+        website_source: 'nova_grounding',
+        source_type: 'third_party_marketplace',
+        fallback_url: 'https://www.facebook.com/example',
+        crawl_status: 'no_website',
+        error_reason: 'marketplace_only',
+      });
+
+      const noWebId = store.upsertRestaurant({
+        external_id: 'serp-prio-noweb',
+        name: 'Ghost Permit',
+        postal_code: '95122',
+      });
+      store.updateRestaurantResolution(noWebId, {
+        website_url: null,
+        website_source: 'none',
+        source_type: null,
+        crawl_status: 'no_website',
+        error_reason: 'no_website',
+      });
+
+      const probeTimeoutId = store.upsertRestaurant({
+        external_id: 'serp-prio-timeout',
+        name: 'DUC HUONG',
+        postal_code: '95116',
+      });
+      store.updateRestaurantResolution(probeTimeoutId, {
+        website_url: 'https://duchuongsandwiches.com/',
+        website_source: 'nova_grounding',
+        source_type: 'official_site',
+        crawl_status: 'failed',
+        error_reason: 'probe_timeout: timeout',
+      });
+
+      const probeBlockedId = store.upsertRestaurant({
+        external_id: 'serp-prio-blocked',
+        name: 'BANH MI OVEN',
+        postal_code: '95122',
+      });
+      store.updateRestaurantResolution(probeBlockedId, {
+        website_url: 'https://banhmioven.com/',
+        website_source: 'nova_grounding',
+        source_type: 'official_site',
+        crawl_status: 'failed',
+        error_reason: 'probe_blocked: HTTP 503',
+      });
+
+      const verified = store.getRestaurantsForStage('serpapi_backfill', {
+        verifiedOnly: true,
+      });
+      const ids = verified.map((r) => r.id);
+      assert.deepEqual(ids, [probeTimeoutId, probeBlockedId, mktId]);
+      assert.ok(!ids.includes(noWebId));
+    } finally {
+      store.close();
+    }
+  });
+
   it('sniffs WebP/PDF magic bytes regardless of Content-Type and extracts JSON-LD menus', () => {
     const webpBuf = Buffer.from('RIFF\x10\x00\x00\x00WEBPVP8 ', 'binary');
     assert.equal(detectMediaKind(webpBuf, 'image/jpeg'), 'webp');

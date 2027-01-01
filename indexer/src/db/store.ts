@@ -496,6 +496,8 @@ export class MenuStore {
         `(r.is_golden = 1
           OR r.overture_id IS NOT NULL
           OR COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
+          OR COALESCE(r.error_reason, '') LIKE 'probe_blocked%'
+          OR COALESCE(r.error_reason, '') LIKE 'probe_timeout%'
           OR COALESCE(r.error_reason, '') LIKE 'blocked_robots%'
           OR COALESCE(r.error_reason, '') LIKE 'marketplace_only%')`,
       );
@@ -524,7 +526,9 @@ export class MenuStore {
       ORDER BY
         r.is_golden DESC,
         CASE
-          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%' THEN 1
+          WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
+            OR COALESCE(r.error_reason, '') LIKE 'probe_blocked%'
+            OR COALESCE(r.error_reason, '') LIKE 'probe_timeout%' THEN 1
           WHEN COALESCE(r.error_reason, '') LIKE 'blocked_robots%' THEN 2
           WHEN COALESCE(r.error_reason, '') LIKE 'marketplace_only%' THEN 3
           WHEN r.crawl_status = 'no_website' AND r.overture_id IS NOT NULL THEN 4

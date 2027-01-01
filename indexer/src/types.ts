@@ -23,6 +23,8 @@ export type FailureTaxonomy =
   | 'no_website'
   | 'marketplace_only'
   | 'permanently_closed'
+  | 'probe_blocked'
+  | 'probe_timeout'
   | 'blocked_robots'
   | 'blocked_waf'
   | 'dead_domain'
