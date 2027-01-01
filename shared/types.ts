@@ -1,4 +1,4 @@
-export type QueryType = 'dish' | 'cuisine' | 'vibe';
+export type QueryType = 'dish' | 'cuisine' | 'vibe' | 'non_food';
 
 export type EvidenceTier =
   | 'confirmed_menu'
@@ -30,6 +30,7 @@ export interface DishExpansion {
   relatedCousins: string[];
   openLateRequested: boolean;
   searchQueries: string[];
+  rejectionReason?: string;
 }
 
 export interface ExpandResponse {

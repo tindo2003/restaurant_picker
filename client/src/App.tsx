@@ -426,7 +426,9 @@ export function App() {
             onRefreshVibeIdeas={() => refreshVibeIdeas(radiusMiles)}
           />
 
-          {state.hasSearched && !state.vibePicker && (
+          {state.hasSearched &&
+            !state.vibePicker &&
+            state.expansion?.queryType !== 'non_food' && (
             <FilterBar
               filters={filters}
               onChange={handleFiltersChange}

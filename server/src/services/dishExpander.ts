@@ -371,6 +371,284 @@ export function isBroadCuisineQuery(rawQuery: string): boolean {
   return withoutSuffix.length > 0 && BROAD_CUISINES.has(withoutSuffix);
 }
 
+const NON_LATIN_LETTER_REGEX = /(?!\p{Script=Latin})\p{L}/u;
+
+const KEYBOARD_ROWS = [
+  'qwertyuiop',
+  'poiuytrewq',
+  'asdfghjkl',
+  'lkjhgfdsa',
+  'zxcvbnm',
+  'mnbvcxz',
+];
+
+const VOWELLESS_CULINARY_ALLOWLIST = new Set([
+  'bbq',
+  'kbbq',
+  'jbbq',
+  'tbbq',
+  'xlb',
+  'bbh',
+  'blt',
+  'pbj',
+  'msg',
+  'chkn',
+  'brgr',
+  'szchwn',
+  'shrmp',
+  'sndwch',
+  'cwrw',
+]);
+
+const NON_FOOD_CONNECTORS = new Set(['a', 'an', 'the', 'my', 'and', '&']);
+
+/**
+ * Conservative vocabulary of unambiguous non-culinary everyday objects, tools,
+ * electronics, stationery, furniture, vehicles, clothing, and household items.
+ * Strictly excludes any term that overlaps with a food, drink, kitchenware,
+ * or restaurant concept.
+ */
+const NON_FOOD_NOUNS = new Set([
+  // Stationery & office
+  'pencil',
+  'pencils',
+  'pen',
+  'pens',
+  'eraser',
+  'erasers',
+  'stapler',
+  'staplers',
+  'paperclip',
+  'paperclips',
+  'notebook',
+  'notebooks',
+  'scissors',
+  'ruler',
+  'rulers',
+  'calculator',
+  'calculators',
+  // Hardware & tools
+  'screwdriver',
+  'screwdrivers',
+  'hammer',
+  'hammers',
+  'wrench',
+  'wrenches',
+  'pliers',
+  'drill',
+  'drills',
+  'saw',
+  'nail',
+  'nails',
+  'bolt',
+  'bolts',
+  // Electronics
+  'laptop',
+  'laptops',
+  'computer',
+  'computers',
+  'keyboard',
+  'keyboards',
+  'monitor',
+  'monitors',
+  'printer',
+  'printers',
+  'router',
+  'routers',
+  'charger',
+  'chargers',
+  'headphone',
+  'headphones',
+  'earbud',
+  'earbuds',
+  'smartphone',
+  'smartphones',
+  'iphone',
+  'iphones',
+  'television',
+  'televisions',
+  'camera',
+  'cameras',
+  'battery',
+  'batteries',
+  'cable',
+  'cables',
+  // Furniture & household
+  'chair',
+  'chairs',
+  'couch',
+  'couches',
+  'sofa',
+  'sofas',
+  'desk',
+  'desks',
+  'mattress',
+  'mattresses',
+  'pillow',
+  'pillows',
+  'blanket',
+  'blankets',
+  'lamp',
+  'lamps',
+  'mirror',
+  'mirrors',
+  'backpack',
+  'backpacks',
+  'suitcase',
+  'suitcases',
+  'umbrella',
+  'umbrellas',
+  'toothbrush',
+  'toothbrushes',
+  'toothpaste',
+  'shampoo',
+  'detergent',
+  'soap',
+  'toilet',
+  'toilets',
+  'broom',
+  'brooms',
+  'vacuum',
+  'vacuums',
+  // Vehicles & accessories
+  'bicycle',
+  'bicycles',
+  'car',
+  'cars',
+  'truck',
+  'trucks',
+  'airplane',
+  'airplanes',
+  'motorcycle',
+  'motorcycles',
+  'tire',
+  'tires',
+  // Clothing & personal items
+  'shirt',
+  'shirts',
+  'pants',
+  'jeans',
+  'jacket',
+  'jackets',
+  'sweater',
+  'sweaters',
+  'shoe',
+  'shoes',
+  'sneaker',
+  'sneakers',
+  'sock',
+  'socks',
+  'watch',
+  'watches',
+  'wallet',
+  'wallets',
+  'key',
+  'keys',
+]);
+
+function hasKeyboardRowMash(token: string): boolean {
+  if (token.length < 5) return false;
+  for (let i = 0; i <= token.length - 5; i++) {
+    const slice = token.slice(i, i + 5);
+    if (KEYBOARD_ROWS.some((row) => row.includes(slice))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function buildNonFoodMessage(rawQuery: string): string {
+  const cleaned = rawQuery.trim() || 'That query';
+  return `"${cleaned}" doesn't look like a dish, cuisine, or food craving. Try a dish name, cuisine, or flavor craving.`;
+}
+
+export function buildNonFoodExpansion(cleanedRaw: string): DishExpansion {
+  const cleaned = cleanedRaw.trim();
+  return {
+    rawQuery: cleaned,
+    queryType: 'non_food',
+    canonicalName: cleaned,
+    variants: [],
+    suggestedDishes: [],
+    modifiers: [],
+    inferredCuisine: '',
+    relatedCousins: [],
+    openLateRequested: false,
+    searchQueries: [],
+    rejectionReason: buildNonFoodMessage(cleaned),
+  };
+}
+
+/**
+ * Conservative, zero-cost pre-flight filter for obvious gibberish and unambiguous
+ * non-culinary objects. Designed for zero false positives on obscure, regional,
+ * misspelled, or multilingual dishes.
+ */
+export function isDeterministicNonFoodQuery(rawQuery: string): boolean {
+  const cleaned = rawQuery.trim();
+  if (!cleaned) return true;
+
+  // Never deterministically reject queries containing CJK or other non-Latin scripts
+  if (NON_LATIN_LETTER_REGEX.test(cleaned)) {
+    return false;
+  }
+
+  const normRaw = normalizeText(cleaned);
+  if (!normRaw) return true;
+
+  // Never reject known cuisines, curated dishes, or vibe cravings
+  if (isBroadCuisineQuery(cleaned)) return false;
+  if (getCuratedDishVariants(cleaned).length > 0) return false;
+  if (looksLikeVibeQuery(normRaw)) return false;
+
+  const { strippedQuery } = stripHoursModifiers(cleaned);
+  const normStripped = normalizeText(strippedQuery) || normRaw;
+
+  // Digits / symbols only (zero Latin letters)
+  if (!/[a-z]/.test(normStripped)) return true;
+
+  const tokens = normStripped.split(/\s+/).filter(Boolean);
+  if (tokens.length === 0) return true;
+
+  // Single ASCII letter (e.g. "a", "x")
+  if (tokens.length === 1 && tokens[0].length === 1) return true;
+
+  // Repeated-character spam (e.g. "aaaaa", "zzzzz")
+  if (tokens.every((tok) => /^([a-z])\1{3,}$/.test(tok))) return true;
+
+  // Contiguous 5+ char QWERTY keyboard-row mash (e.g. "asdfgh", "asdfghjkl", "qwerty")
+  if (tokens.some((tok) => hasKeyboardRowMash(tok))) return true;
+
+  // Vowelless Latin gibberish: single Latin-only token of length >= 4 with zero vowels
+  if (tokens.length === 1) {
+    const single = tokens[0];
+    const inAllowlist =
+      VOWELLESS_CULINARY_ALLOWLIST.has(single) ||
+      (single.endsWith('s') &&
+        VOWELLESS_CULINARY_ALLOWLIST.has(single.slice(0, -1)));
+    if (/^[a-z]{4,}$/.test(single) && !/[aeiouy]/.test(single) && !inAllowlist) {
+      return true;
+    }
+  }
+
+  // Unambiguous non-culinary everyday-object guard:
+  // ALL meaningful tokens must belong to NON_FOOD_NOUNS (so "pencil asparagus",
+  // "screwdriver cocktail", and "mac and cheese" are NOT rejected, and standalone
+  // Vietnamese "mỳ" -> "my" is preserved).
+  const contentTokens =
+    tokens.length > 1
+      ? tokens.filter((tok) => !NON_FOOD_CONNECTORS.has(tok))
+      : tokens;
+  if (
+    contentTokens.length > 0 &&
+    contentTokens.every((tok) => NON_FOOD_NOUNS.has(tok))
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 /**
  * Unanchored, Bay Area menu-grounded Stage 1 expansion prompt.
  * Exported so the eval harness benchmarks the exact production prompt.
@@ -400,22 +678,33 @@ export function buildExpansionPrompt(
     options.forceLiteral
       ? ''
       : '- "vibe": user described an aroma, flavor, texture, temperature, or mood craving rather than a single named dish.',
+    options.forceLiteral
+      ? ''
+      : '- "non_food": query is clearly NOT a food, dish, drink, cuisine, or food craving (e.g. everyday objects, tools, electronics, non-food topics, or random gibberish).',
     '',
     'Return JSON matching this exact schema (replace every placeholder with values derived strictly from the user query):',
     '{',
-    '  "queryType": "dish" | "cuisine" | "vibe",',
+    options.forceLiteral
+      ? '  "queryType": "dish",'
+      : '  "queryType": "dish" | "cuisine" | "vibe" | "non_food",',
     '  "canonicalName": "<properly capitalized canonical dish, cuisine, or short craving title>",',
     '  "suggestedDishes": ["<ONLY if queryType is vibe: 4-6 distinct, concrete dishes genuinely served at Bay Area restaurants that directly satisfy this exact craving. Otherwise []>"],',
-    '  "variants": ["<For dish: 4-8 exact spellings, diacritic/ASCII forms, native script (e.g. CJK/Vietnamese if applicable), and English menu aliases of ONLY this exact dish. For vibe: 6-12 concrete menu names/aliases across suggestedDishes. For cuisine: [canonicalName]>"],',
+    '  "variants": ["<For dish: 4-8 exact spellings, diacritic/ASCII forms, native script (e.g. CJK/Vietnamese if applicable), and English menu aliases of ONLY this exact dish. For vibe: 6-12 concrete menu names/aliases across suggestedDishes. For cuisine: [canonicalName]. For non_food: []>"],',
     '  "modifiers": ["<only modifiers explicitly requested by the user, e.g. toppings, spice level, dietary needs, or open late>"],',
-    '  "inferredCuisine": "<primary cuisine or culinary category>",',
-    '  "relatedCousins": ["<ONLY for dish: 2-4 close cousin dishes from adjacent traditions to label as similar_dish rather than exact match. For vibe/cuisine: []>"],',
+    '  "inferredCuisine": "<primary cuisine or culinary category, or empty string for non_food>",',
+    '  "relatedCousins": ["<ONLY for dish: 2-4 close cousin dishes from adjacent traditions to label as similar_dish rather than exact match. For vibe/cuisine/non_food: []>"],',
     '  "openLateRequested": false,',
-    '  "searchQueries": ["<1-2 concise Google Places Text Search queries that best surface Bay Area restaurants serving this>"]',
+    '  "searchQueries": ["<1-2 concise Google Places Text Search queries that best surface Bay Area restaurants serving this, or [] for non_food>"]',
     '}',
     '',
     'Strict quality rules:',
     '- NEVER suggest dishes unrelated to the user query.',
+    options.forceLiteral
+      ? ''
+      : '- For "non_food" queries: set variants to [], suggestedDishes to [], relatedCousins to [], searchQueries to [], inferredCuisine to "", and openLateRequested to false.',
+    options.forceLiteral
+      ? ''
+      : '- NEVER rationalize a non-food word or gibberish into a fabricated dish (e.g., do NOT invent "Pencil Asparagus" for "pencil"). When in doubt about an unfamiliar word that could be an obscure, regional, or misspelled dish, prefer "dish".',
     '- For "dish" queries: fix obvious typos/phonetic spellings; do NOT pollute variants with different dishes from the same cuisine; set suggestedDishes to [].',
     '- For "vibe" queries: every suggestedDish MUST directly fit the user\'s exact craving AND be realistically orderable at Bay Area restaurants (do NOT include obscure foreign novelties unavailable on Bay Area menus such as surströmming or hákarl).',
     '- Set openLateRequested to true ONLY if the user mentioned late-night / open late / after midnight.',
@@ -511,6 +800,13 @@ export async function expandDishQuery(
     }
   }
 
+  // 2.5. Deterministic non-food / gibberish guard (zero-cost pre-flight)
+  if (!options.forceLiteral && isDeterministicNonFoodQuery(cleanedRaw)) {
+    const expansion = buildNonFoodExpansion(cleanedRaw);
+    await cache.setDishExpansion(cacheKey, expansion);
+    return { expansion, usedBedrock: false, fromCache: false };
+  }
+
   // 3. Offline/mock-only vibe shortcut (never intercepts live LLM mode)
   if (options.skipLlm && !options.forceLiteral) {
     for (const vibe of OFFLINE_VIBES) {
@@ -553,6 +849,16 @@ export async function expandDishQuery(
     }
     if (!llmResult && !options.signal?.aborted && isGeminiConfigured()) {
       llmResult = await invokeGeminiTextJson(systemPrompt, userPrompt);
+    }
+
+    if (
+      llmResult &&
+      !options.forceLiteral &&
+      llmResult.queryType === 'non_food'
+    ) {
+      const expansion = buildNonFoodExpansion(cleanedRaw);
+      await cache.setDishExpansion(cacheKey, expansion);
+      return { expansion, usedBedrock, fromCache: false };
     }
 
     if (llmResult && llmResult.canonicalName) {

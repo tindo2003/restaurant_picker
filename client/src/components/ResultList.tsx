@@ -56,6 +56,18 @@ export function ResultList({
     );
   }
 
+  if (!loading && expansion?.queryType === 'non_food') {
+    return (
+      <div className="empty-state">
+        <h2>That doesn&apos;t look like a food search</h2>
+        <p>
+          {expansion.rejectionReason ||
+            `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like a dish, cuisine, or food craving. Try a dish name, cuisine, or flavor craving.`}
+        </p>
+      </div>
+    );
+  }
+
   if (!loading && verified.length === 0 && similar.length === 0) {
     return (
       <div className="status-stack">

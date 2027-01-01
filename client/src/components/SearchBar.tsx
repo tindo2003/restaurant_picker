@@ -58,19 +58,25 @@ export function SearchBar({
   };
 
   const cityShort = locationText.split(',')[0]?.trim() || 'Bay Area';
-  const heroHeading = hasSearched && expansion
-    ? `${expansion.canonicalName} near ${cityShort}`
-    : `${query.trim() || 'Bay Area dishes'} near ${cityShort}`;
+  const heroHeading =
+    hasSearched && expansion
+      ? expansion.queryType === 'non_food'
+        ? `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`
+        : `${expansion.canonicalName} near ${cityShort}`
+      : `${query.trim() || 'Bay Area dishes'} near ${cityShort}`;
 
   const heroSubtitle =
     hasSearched && expansion
-      ? expansion.selectedDishes && expansion.selectedDishes.length > 1
-        ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
-        : expansion.queryType === 'vibe'
-          ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
-          : expansion.queryType === 'cuisine'
-            ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
-            : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
+      ? expansion.queryType === 'non_food'
+        ? expansion.rejectionReason ||
+          `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like a dish, cuisine, or food craving. Try a dish name, cuisine, or flavor craving.`
+        : expansion.selectedDishes && expansion.selectedDishes.length > 1
+          ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
+          : expansion.queryType === 'vibe'
+            ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
+            : expansion.queryType === 'cuisine'
+              ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
+              : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
       : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
 
   const modeTagLabel =

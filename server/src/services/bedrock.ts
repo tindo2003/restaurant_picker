@@ -11,8 +11,7 @@ import { config } from '../config.js';
 import type { StageBMode, StageBVerdict } from '../db/cache.js';
 import { extractJsonFromText } from '../utils/text.js';
 import {
-  classifyGroundedDishMatch,
-  findMatchingCitation,
+  finalizeGroundedEvidence,
   type CitationCandidate,
 } from './dishMatcher.js';
 import { recordApiUsage } from '../telemetry/context.js';
@@ -743,6 +742,7 @@ export async function verifyBatchWithBedrockGrounding(params: {
     '- Do NOT match a different dish category just because it shares an ingredient (for example, do NOT match crab noodle soups like "mì tôm cua", "bánh canh cua", or "bún riêu" as "súp cua").',
     '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
+    '- Your "snippet" MUST quote the actual menu item line or review sentence mentioning the dish (never quote a different menu item or omit the dish name).',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
   ]
     .filter(Boolean)
@@ -851,59 +851,20 @@ export async function verifyBatchWithBedrockGrounding(params: {
       if (!item.placeId) continue;
       respondedPlaceIds.add(item.placeId);
 
-      const tier = classifyGroundedDishMatch({
-        proposedTier: item.tier ?? 'cuisine_only',
-        matchedItemName: item.matchedItemName ?? null,
-        snippet: item.snippet ?? null,
-        variants: params.variants,
-        relatedCousins: params.relatedCousins,
-      });
+      const candidateName =
+        params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
 
-      if (tier === 'cuisine_only') {
-        matches.set(item.placeId, {
-          placeId: item.placeId,
-          tier: 'cuisine_only',
-          matchedItemName: null,
-          price: null,
-          snippet: null,
-          sourceUrl: null,
-          sourceLabel: null,
-          sourceType: 'none',
-          modifierMatch: false,
-        });
-        continue;
-      }
-
-      // Only trust URLs actually returned in AWS Bedrock citationsContent (never model-invented URLs)
-      let sourceUrl: string | null =
-        item.sourceUrl && verifiedUrlSet.has(item.sourceUrl)
-          ? item.sourceUrl
-          : null;
-      let sourceLabel = item.sourceLabel;
-
-      if (!sourceUrl && citations.length > 0) {
-        const candidateName =
-          params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
-        const matchingCitation = findMatchingCitation(candidateName, citations);
-        if (matchingCitation) {
-          sourceUrl = matchingCitation.url;
-          sourceLabel = sourceLabel ?? matchingCitation.title ?? 'Web source';
-        }
-      }
-
-      matches.set(item.placeId, {
-        placeId: item.placeId,
-        tier,
-        matchedItemName: item.matchedItemName ?? null,
-        price: item.price ?? null,
-        snippet: item.snippet ?? null,
-        sourceUrl,
-        sourceLabel: sourceUrl
-          ? sourceLabel ?? 'Web Menu / Reviews'
-          : 'Web Verification',
-        sourceType: item.sourceType ?? 'none',
-        modifierMatch: Boolean(item.modifierMatch),
-      });
+      matches.set(
+        item.placeId,
+        finalizeGroundedEvidence({
+          item,
+          candidateName,
+          variants: params.variants,
+          relatedCousins: params.relatedCousins,
+          citations,
+          verifiedUrlSet,
+        }),
+      );
     }
 
     return { matches, respondedPlaceIds, succeeded: true };
@@ -1076,8 +1037,9 @@ export async function embedQueryCohereInt8(
 }
 
 interface RawHydeExpansion {
-  hydeText?: string;
-  canonicalTitle?: string;
+  isNonFood?: boolean;
+  hydeText?: string | null;
+  canonicalTitle?: string | null;
 }
 
 /**
@@ -1091,6 +1053,7 @@ export async function generateHydeQueryExpansion(
   hydeText: string;
   canonicalTitle: string | null;
   modelId: string;
+  isNonFood?: boolean;
 } | null> {
   const cleaned = rawQuery.trim();
   if (!cleaned || !isBedrockConfigured() || options.signal?.aborted) {
@@ -1098,11 +1061,12 @@ export async function generateHydeQueryExpansion(
   }
 
   const systemPrompt =
-    'You are a San Francisco Bay Area culinary search assistant. Expand food cravings into concrete menu language for multilingual semantic dish retrieval. Return ONLY valid JSON.';
+    'You are a San Francisco Bay Area culinary search assistant. Expand food cravings into concrete menu language for multilingual semantic dish retrieval, and flag clearly non-food queries. Return ONLY valid JSON.';
   const userPrompt = [
-    `User food query: "${cleaned}"`,
-    'Write a 35-50 word hypothetical menu description combining key sensory cues (flavor, texture, temperature, broth/sauce) and 4-6 concrete dishes commonly found on Santa Clara County / Bay Area restaurant menus (including Vietnamese, Chinese, Taiwanese, Japanese, Korean, Thai, Mexican, Indian, or American names where relevant).',
-    'Return ONLY JSON: {"canonicalTitle": "<2-4 word clean title>", "hydeText": "<35-50 word menu-style sensory & dish text>"}',
+    `User search query: "${cleaned}"`,
+    'First decide whether this query is food/dish/drink/cuisine/craving related. If it is clearly NOT food (everyday objects, tools, electronics, non-food topics, or random gibberish), return ONLY JSON: {"isNonFood": true, "canonicalTitle": null, "hydeText": null} — never fabricate menu text for non-food queries. When in doubt about an unfamiliar word that could be an obscure, regional, or misspelled dish, treat it as food ("isNonFood": false).',
+    'Otherwise write a 35-50 word hypothetical menu description combining key sensory cues (flavor, texture, temperature, broth/sauce) and 4-6 concrete dishes commonly found on Santa Clara County / Bay Area restaurant menus (including Vietnamese, Chinese, Taiwanese, Japanese, Korean, Thai, Mexican, Indian, or American names where relevant).',
+    'Return ONLY JSON: {"isNonFood": false, "canonicalTitle": "<2-4 word clean title>", "hydeText": "<35-50 word menu-style sensory & dish text>"}',
   ].join('\n');
 
   const parsed = await invokeBedrockJson<RawHydeExpansion>(
@@ -1117,6 +1081,15 @@ export async function generateHydeQueryExpansion(
       operation: 'hyde_expand',
     },
   );
+
+  if (parsed?.isNonFood === true) {
+    return {
+      hydeText: '',
+      canonicalTitle: null,
+      modelId: config.bedrockExpandModelId,
+      isNonFood: true,
+    };
+  }
 
   const hydeText = parsed?.hydeText?.trim();
   if (!hydeText) return null;

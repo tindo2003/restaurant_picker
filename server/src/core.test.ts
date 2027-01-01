@@ -8,13 +8,17 @@ import type { SearchSSEEvent, VerifiedRestaurant } from '../../shared/types.js';
 import { buildDishKey, DishCacheDb } from './db/cache.js';
 import { parseStageBVerdictsResponse } from './services/bedrock.js';
 import {
+  buildExpansionPrompt,
+  buildNonFoodExpansion,
   expandDishQuery,
   expandMultipleDishes,
   extractModifiersFromQuery,
   isBroadCuisineQuery,
+  isDeterministicNonFoodQuery,
 } from './services/dishExpander.js';
 import {
   classifyGroundedDishMatch,
+  finalizeGroundedEvidence,
   findMatchingCitation,
   findVariantInText,
 } from './services/dishMatcher.js';
@@ -48,6 +52,7 @@ import {
   buildAutoWidenSteps,
   runDishSearchStream,
 } from './services/searchEngine.js';
+import { verifyCandidateWave } from './services/verifier.js';
 import {
   circleToBoundingBox,
   haversineMiles,
@@ -3111,4 +3116,783 @@ describe('RAG Pipeline Bug Audit regressions (P1–P4)', () => {
     }
   });
 });
+
+describe('Issue #20: non-food query rejection, echo-hallucination guard, and uncited grounding downgrade', () => {
+  let cache: DishCacheDb | null = null;
+
+  afterEach(() => {
+    cache?.close();
+    cache = null;
+  });
+
+  it('AC #1 & #5: expandDishQuery rejects clear non-food objects and gibberish while preserving forceLiteral override', async () => {
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    for (const q of [
+      'pencil',
+      'screwdriver',
+      'asdfgh',
+      'asdfghjkl',
+      '12345',
+      '!!!',
+      'a',
+      'aaaaa',
+      'laptop charger',
+      'hammer and wrench',
+    ]) {
+      expect(isDeterministicNonFoodQuery(q), `Expected "${q}" to be rejected`).toBe(true);
+
+      const res = await expandDishQuery(q, cache, { skipLlm: true });
+      expect(res.expansion.queryType).toBe('non_food');
+      expect(res.expansion.variants).toEqual([]);
+      expect(res.expansion.relatedCousins).toEqual([]);
+      expect(res.expansion.searchQueries).toEqual([]);
+      expect(res.expansion.rejectionReason).toBeTruthy();
+      expect(res.usedBedrock).toBe(false);
+    }
+
+    // Explicit forceLiteral bypasses non-food classification
+    const literalRes = await expandDishQuery('pencil', cache, {
+      skipLlm: true,
+      forceLiteral: true,
+    });
+    expect(literalRes.expansion.queryType).toBe('dish');
+    expect(literalRes.expansion.variants.length).toBeGreaterThan(0);
+
+    // Stage 1 LLM prompt exposes non_food escape hatch when !forceLiteral, and omits it when forceLiteral
+    const normalPrompt = buildExpansionPrompt('quantum physics');
+    expect(normalPrompt.userPrompt).toContain('"non_food"');
+    expect(normalPrompt.userPrompt).toContain('Pencil Asparagus');
+    const literalPrompt = buildExpansionPrompt('pencil', { forceLiteral: true });
+    expect(literalPrompt.userPrompt).not.toContain('"non_food"');
+  });
+
+  it('AC #2: zero false positives on legitimate obscure, misspelled, multilingual, and compound food queries', async () => {
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    const legitimateQueries = [
+      'sup cua',
+      'súp cua',
+      'khao soi',
+      'xlb',
+      'bánh cuốn',
+      'spicy noodle soup',
+      'pho',
+      'phở',
+      'borscht',
+      'luosifen',
+      'xiao long boa',
+      'kao soy',
+      '小笼包',
+      '螺蛳粉',
+      'zanzibari urojo mix',
+      'pencil asparagus',
+      'screwdriver cocktail',
+      'mỳ',
+      'kbbq',
+      'bbqs',
+      'jbbq',
+      'kbbq open late',
+      'xlbs',
+      "xlb's",
+      'blts',
+      'pbjs',
+      'szchwn',
+      'tbbq',
+      'shrmp',
+      'sndwch',
+      'mac and cheese',
+      'Vietnamese',
+      'Burmese',
+    ];
+
+    for (const q of legitimateQueries) {
+      expect(
+        isDeterministicNonFoodQuery(q),
+        `Legitimate food query "${q}" must NOT be rejected as non_food`,
+      ).toBe(false);
+
+      const res = await expandDishQuery(q, cache, { skipLlm: true });
+      expect(
+        res.expansion.queryType,
+        `expandDishQuery("${q}") must NOT return non_food`,
+      ).not.toBe('non_food');
+    }
+  });
+
+  it('AC #1 & #5: runDishSearchStream exits immediately with 0 widening and 0 external/index calls for deterministic non-food queries (inside and outside coverage)', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    let hydeCalls = 0;
+    let embedCalls = 0;
+    let stageBCalls = 0;
+    let placesCalls = 0;
+    let verifyCalls = 0;
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => {
+        hydeCalls += 1;
+        return null;
+      },
+      embedQueryFn: async () => {
+        embedCalls += 1;
+        return null;
+      },
+      stageBClassifyFn: async () => {
+        stageBCalls += 1;
+        return null;
+      },
+    });
+
+    try {
+      for (const localIndexArg of [index, null] as const) {
+        for (const q of ['pencil', 'asdfgh']) {
+          const events: SearchSSEEvent[] = [];
+          await runDishSearchStream(
+            {
+              query: q,
+              lat: 37.3382,
+              lng: -121.8863,
+              radiusMiles: 5,
+              offset: 0,
+              refresh: false,
+              forceMock: false,
+            },
+            cache,
+            (ev) => events.push(ev),
+            () => false,
+            undefined,
+            {
+              localIndex: localIndexArg,
+              discoverCandidatesFn: async () => {
+                placesCalls += 1;
+                return { candidates: [], placesApiCalls: 1 };
+              },
+              verifyCandidateWaveFn: async () => {
+                verifyCalls += 1;
+                return [];
+              },
+            },
+          );
+
+          const expEv = events.find((e) => e.type === 'expansion');
+          expect(expEv?.type).toBe('expansion');
+          if (expEv?.type === 'expansion') {
+            expect(expEv.expansion.queryType).toBe('non_food');
+            expect(expEv.expansion.rejectionReason).toBeTruthy();
+          }
+
+          const doneEv = events.find((e) => e.type === 'done');
+          expect(doneEv?.type).toBe('done');
+          if (doneEv?.type === 'done') {
+            expect(doneEv.widened).toBe(false);
+            expect(doneEv.effectiveRadiusMiles).toBe(5);
+            expect(doneEv.requestedRadiusMiles).toBe(5);
+          }
+
+          expect(events.filter((e) => e.type === 'widened')).toHaveLength(0);
+          expect(events.filter((e) => e.type === 'restaurant')).toHaveLength(0);
+        }
+      }
+
+      expect(hydeCalls).toBe(0);
+      expect(embedCalls).toBe(0);
+      expect(stageBCalls).toBe(0);
+      expect(placesCalls).toBe(0);
+      expect(verifyCalls).toBe(0);
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('AC #1 & #5: Tier 0 HyDE isNonFood breaks on first radius step with 0 embed/Stage B/Places/grounding calls and caches sentinel cleanly', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    let hydeCalls = 0;
+    let embedCalls = 0;
+    let stageBCalls = 0;
+    let placesCalls = 0;
+    let verifyCalls = 0;
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => {
+        hydeCalls += 1;
+        return {
+          hydeText: '',
+          canonicalTitle: null,
+          modelId: 'test-haiku-4.5',
+          isNonFood: true,
+        };
+      },
+      embedQueryFn: async () => {
+        embedCalls += 1;
+        const vec = new Int8Array([100, 0, 0, 0]);
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async () => {
+        stageBCalls += 1;
+        return null;
+      },
+    });
+
+    try {
+      // First run: HyDE returns isNonFood: true -> breaks at 5 mi, zero widening/embed/Stage B/live fallthrough
+      const firstEvents: SearchSSEEvent[] = [];
+      await runDishSearchStream(
+        {
+          query: 'quantum physics',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 5,
+          offset: 0,
+          refresh: false,
+          forceMock: false,
+        },
+        cache,
+        (ev) => firstEvents.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          discoverCandidatesFn: async () => {
+            placesCalls += 1;
+            return { candidates: [], placesApiCalls: 1 };
+          },
+          verifyCandidateWaveFn: async () => {
+            verifyCalls += 1;
+            return [];
+          },
+        },
+      );
+
+      expect(hydeCalls).toBe(1);
+      expect(embedCalls).toBe(0);
+      expect(stageBCalls).toBe(0);
+      expect(placesCalls).toBe(0);
+      expect(verifyCalls).toBe(0);
+      expect(firstEvents.filter((e) => e.type === 'widened')).toHaveLength(0);
+      expect(firstEvents.filter((e) => e.type === 'restaurant')).toHaveLength(0);
+
+      const firstExp = firstEvents.find((e) => e.type === 'expansion');
+      expect(firstExp?.type === 'expansion' && firstExp.expansion.queryType).toBe('non_food');
+      const firstDone = firstEvents.find((e) => e.type === 'done');
+      expect(firstDone?.type === 'done' && firstDone.widened).toBe(false);
+
+      // Second run: hits cached NON_FOOD_HYDE_SENTINEL without calling hydeFn again
+      const secondEvents: SearchSSEEvent[] = [];
+      await runDishSearchStream(
+        {
+          query: 'quantum physics',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 5,
+          offset: 0,
+          refresh: false,
+          forceMock: false,
+        },
+        cache,
+        (ev) => secondEvents.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          discoverCandidatesFn: async () => {
+            placesCalls += 1;
+            return { candidates: [], placesApiCalls: 1 };
+          },
+          verifyCandidateWaveFn: async () => {
+            verifyCalls += 1;
+            return [];
+          },
+        },
+      );
+
+      expect(hydeCalls).toBe(1);
+      expect(embedCalls).toBe(0);
+      expect(placesCalls).toBe(0);
+      const secondDone = secondEvents.find((e) => e.type === 'done');
+      expect(secondDone?.type).toBe('done');
+      if (secondDone?.type === 'done') {
+        expect(secondDone.stats.hydeCacheHit).toBe(true);
+        expect(secondDone.widened).toBe(false);
+      }
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('AC #1 & #5: literal:true / selectedDishes bypass does not poison NON_FOOD_HYDE_SENTINEL and cold-LRU instance hits persisted SQLite sentinel', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    let hydeCalls = 0;
+    let embedCalls = 0;
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => {
+        hydeCalls += 1;
+        return {
+          hydeText: '',
+          canonicalTitle: null,
+          modelId: 'test-haiku-4.5',
+          isNonFood: true,
+        };
+      },
+      embedQueryFn: async () => {
+        embedCalls += 1;
+        const vec = new Int8Array([100, 0, 0, 0]);
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async () => null,
+    });
+
+    let freshIndex: LocalMenuIndex | null = null;
+    try {
+      // 1. Normal search caches NON_FOOD_HYDE_SENTINEL in both LRU and SQLite
+      const normalFirst = await index.searchLocalIndex({
+        query: 'quantum physics',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(normalFirst.isNonFood).toBe(true);
+      expect(hydeCalls).toBe(1);
+      expect(embedCalls).toBe(0);
+
+      // 2. Explicit literal:true search bypasses sentinel (separate cacheKey namespace + skips overwrite on isNonFood)
+      const literalRun = await index.searchLocalIndex({
+        query: 'quantum physics',
+        literal: true,
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(literalRun.isNonFood).toBeUndefined();
+      expect(embedCalls).toBe(1);
+
+      // 3. Explicit selected dishes bypass also must not overwrite the cached normal-mode sentinel
+      const selectedRun = await index.searchLocalIndex({
+        query: 'quantum physics',
+        dishes: ['quantum physics'],
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(selectedRun.isNonFood).toBeUndefined();
+      expect(embedCalls).toBe(2);
+
+      // 4. Subsequent normal search on the same instance still hits the LRU sentinel with 0 new calls
+      const hydeBeforeLru = hydeCalls;
+      const embedBeforeLru = embedCalls;
+      const normalAfterLiteral = await index.searchLocalIndex({
+        query: 'quantum physics',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(normalAfterLiteral.isNonFood).toBe(true);
+      expect(normalAfterLiteral.hydeCacheHit).toBe(true);
+      expect(hydeCalls).toBe(hydeBeforeLru);
+      expect(embedCalls).toBe(embedBeforeLru);
+
+      // 5. Fresh LocalMenuIndex (cold LRU, warm SQLite hyde_cache) hits persisted SQLite sentinel with 0 calls
+      let freshHydeCalls = 0;
+      let freshEmbedCalls = 0;
+      freshIndex = new LocalMenuIndex({
+        dbPath: fixture.dbPath,
+        minCoverageRestaurants: 3,
+        hydeFn: async () => {
+          freshHydeCalls += 1;
+          return null;
+        },
+        embedQueryFn: async () => {
+          freshEmbedCalls += 1;
+          return null;
+        },
+        stageBClassifyFn: async () => null,
+      });
+
+      const sqliteHit = await freshIndex.searchLocalIndex({
+        query: 'quantum physics',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(sqliteHit.isNonFood).toBe(true);
+      expect(sqliteHit.hydeCacheHit).toBe(true);
+      expect(freshHydeCalls).toBe(0);
+      expect(freshEmbedCalls).toBe(0);
+    } finally {
+      freshIndex?.close();
+      index.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('AC #1 & #5: Stage 1 LLM non_food expansion terminates immediately outside indexed coverage with 0 Places/grounding calls', async () => {
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    let placesCalls = 0;
+    let verifyCalls = 0;
+    const events: SearchSSEEvent[] = [];
+
+    await runDishSearchStream(
+      {
+        query: 'tax return',
+        lat: 37.7749,
+        lng: -122.4194,
+        radiusMiles: 5,
+        offset: 0,
+        refresh: false,
+        forceMock: false,
+      },
+      cache,
+      (ev) => events.push(ev),
+      () => false,
+      undefined,
+      {
+        localIndex: null,
+        expandDishFn: async (q) => ({
+          expansion: buildNonFoodExpansion(q),
+          usedBedrock: true,
+          fromCache: false,
+        }),
+        discoverCandidatesFn: async () => {
+          placesCalls += 1;
+          return { candidates: [], placesApiCalls: 1 };
+        },
+        verifyCandidateWaveFn: async () => {
+          verifyCalls += 1;
+          return [];
+        },
+      },
+    );
+
+    expect(placesCalls).toBe(0);
+    expect(verifyCalls).toBe(0);
+    expect(events.filter((e) => e.type === 'widened')).toHaveLength(0);
+    expect(events.filter((e) => e.type === 'restaurant')).toHaveLength(0);
+
+    const expEv = events.find((e) => e.type === 'expansion');
+    expect(expEv?.type === 'expansion' && expEv.expansion.queryType).toBe('non_food');
+    const doneEv = events.find((e) => e.type === 'done');
+    expect(doneEv?.type === 'done' && doneEv.widened).toBe(false);
+  });
+
+  it('AC #3 & #5: classifyGroundedDishMatch rejects matchedItemName echo hallucinations when snippet is unrelated or empty', () => {
+    // Exact Issue #20 reproduction
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Pencil',
+        snippet: 'Kids Pancakes $12.00 • 96% (29)',
+        variants: ['Pencil', 'Pencil Asparagus', 'Pencil Thin Asparagus'],
+        relatedCousins: [],
+      }),
+    ).toBe('cuisine_only');
+
+    // Echoed real dish name with unrelated menu snippet
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        snippet: 'Kids Pancakes $12.00 • 96% (29)',
+        variants: ['súp cua', 'crab soup'],
+        relatedCousins: [],
+      }),
+    ).toBe('cuisine_only');
+
+    // Echoed matchedItemName with empty or null snippet
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        snippet: null,
+        variants: ['súp cua', 'crab soup'],
+        relatedCousins: [],
+      }),
+    ).toBe('cuisine_only');
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'mentioned',
+        matchedItemName: 'Súp Cua',
+        snippet: '   ',
+        variants: ['súp cua', 'crab soup'],
+        relatedCousins: [],
+      }),
+    ).toBe('cuisine_only');
+
+    // Mentioned and similar_dish rejected when snippet names an unrelated item
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'mentioned',
+        matchedItemName: 'Súp Cua',
+        snippet: 'Great pho and spring rolls here!',
+        variants: ['súp cua', 'crab soup'],
+        relatedCousins: ['crab and corn soup'],
+      }),
+    ).toBe('cuisine_only');
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'similar_dish',
+        matchedItemName: 'Crab and Corn Soup',
+        snippet: 'Garlic Noodles $14.95',
+        variants: ['súp cua', 'crab soup'],
+        relatedCousins: ['crab and corn soup'],
+      }),
+    ).toBe('cuisine_only');
+
+    // Genuine snippet-corroborated matches continue to pass
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua Măng Tây',
+        snippet: 'A14. Súp Cua Măng Tây (Crab & Asparagus Soup) $12.95',
+        variants: ['súp cua', 'crab asparagus soup'],
+        relatedCousins: ['crab and corn soup'],
+      }),
+    ).toBe('confirmed_menu');
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'mentioned',
+        matchedItemName: 'Súp Cua',
+        snippet: 'Their súp cua is rich and full of crab meat.',
+        variants: ['súp cua', 'crab asparagus soup'],
+        relatedCousins: ['crab and corn soup'],
+      }),
+    ).toBe('mentioned');
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'similar_dish',
+        matchedItemName: 'Crab and Corn Soup',
+        snippet: 'Cantonese crab meat & sweet corn soup $14.50',
+        variants: ['súp cua', 'crab asparagus soup'],
+        relatedCousins: ['crab and corn soup'],
+      }),
+    ).toBe('similar_dish');
+  });
+
+  it('AC #4 & #5: finalizeGroundedEvidence downgrades uncited confirmed_menu to cuisine_only and preserves cited confirmed_menu', () => {
+    // Uncited confirmed_menu (no matching citations, hallucinated URL) -> downgraded to cuisine_only with nulled fields
+    const uncited = finalizeGroundedEvidence({
+      item: {
+        placeId: 'place-1',
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.95',
+        snippet: 'Súp Cua Măng Tây $12.95',
+        sourceUrl: 'https://invented.example.com/fake-menu',
+        sourceLabel: 'Official Menu',
+        sourceType: 'official_menu',
+        modifierMatch: true,
+      },
+      candidateName: 'Oc Lau Nuong Restaurant',
+      variants: ['súp cua', 'crab asparagus soup'],
+      relatedCousins: [],
+      citations: [],
+    });
+
+    expect(uncited.tier).toBe('cuisine_only');
+    expect(uncited.matchedItemName).toBeNull();
+    expect(uncited.price).toBeNull();
+    expect(uncited.snippet).toBeNull();
+    expect(uncited.sourceUrl).toBeNull();
+    expect(uncited.sourceLabel).toBeNull();
+    expect(uncited.sourceType).toBe('none');
+    expect(uncited.modifierMatch).toBe(false);
+
+    // Direct verified citation URL -> preserved as confirmed_menu
+    const directCited = finalizeGroundedEvidence({
+      item: {
+        placeId: 'place-1',
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.95',
+        snippet: 'Súp Cua Măng Tây $12.95',
+        sourceUrl: 'https://yelp.com/biz/oc-lau-nuong-san-jose',
+        sourceLabel: 'Yelp Menu',
+        sourceType: 'delivery_menu',
+        modifierMatch: false,
+      },
+      candidateName: 'Oc Lau Nuong Restaurant',
+      variants: ['súp cua', 'crab asparagus soup'],
+      relatedCousins: [],
+      citations: [
+        {
+          url: 'https://yelp.com/biz/oc-lau-nuong-san-jose',
+          title: 'Oc Lau Nuong San Jose',
+        },
+      ],
+    });
+
+    expect(directCited.tier).toBe('confirmed_menu');
+    expect(directCited.sourceUrl).toBe('https://yelp.com/biz/oc-lau-nuong-san-jose');
+    expect(directCited.sourceLabel).toBe('Yelp Menu');
+
+    // Citation matched via findMatchingCitation fallback -> preserved as confirmed_menu
+    const fallbackCited = finalizeGroundedEvidence({
+      item: {
+        placeId: 'place-1',
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.95',
+        snippet: 'Súp Cua Măng Tây $12.95',
+        sourceUrl: null,
+        sourceLabel: null,
+        sourceType: 'official_menu',
+        modifierMatch: false,
+      },
+      candidateName: 'Oc Lau Nuong Restaurant',
+      variants: ['súp cua', 'crab asparagus soup'],
+      relatedCousins: [],
+      citations: [
+        {
+          url: 'https://yelp.com/biz/oc-lau-nuong-san-jose',
+          title: 'Oc Lau Nuong San Jose',
+        },
+      ],
+    });
+
+    expect(fallbackCited.tier).toBe('confirmed_menu');
+    expect(fallbackCited.sourceUrl).toBe('https://yelp.com/biz/oc-lau-nuong-san-jose');
+    expect(fallbackCited.sourceLabel).toBe('Oc Lau Nuong San Jose');
+
+    // Whitespace-only citation URL must NOT bypass uncited confirmed_menu downgrade
+    const blankCitationUrl = finalizeGroundedEvidence({
+      item: {
+        placeId: 'place-1',
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.95',
+        snippet: 'Súp Cua Măng Tây $12.95',
+        sourceUrl: null,
+        sourceLabel: null,
+        sourceType: 'official_menu',
+        modifierMatch: false,
+      },
+      candidateName: 'Oc Lau Nuong Restaurant',
+      variants: ['súp cua', 'crab asparagus soup'],
+      relatedCousins: [],
+      citations: [{ url: '   ', title: 'Oc Lau Nuong San Jose' }],
+    });
+    expect(blankCitationUrl.tier).toBe('cuisine_only');
+    expect(blankCitationUrl.sourceUrl).toBeNull();
+
+    // Citation URL with surrounding whitespace still matches and emits trimmed URL
+    const paddedCitationUrl = finalizeGroundedEvidence({
+      item: {
+        placeId: 'place-1',
+        tier: 'confirmed_menu',
+        matchedItemName: 'Súp Cua',
+        price: '$12.95',
+        snippet: 'Súp Cua Măng Tây $12.95',
+        sourceUrl: 'https://yelp.com/biz/oc-lau-nuong-san-jose',
+        sourceLabel: 'Yelp Menu',
+        sourceType: 'delivery_menu',
+        modifierMatch: false,
+      },
+      candidateName: 'Oc Lau Nuong Restaurant',
+      variants: ['súp cua', 'crab asparagus soup'],
+      relatedCousins: [],
+      citations: [
+        {
+          url: '  https://yelp.com/biz/oc-lau-nuong-san-jose  ',
+          title: 'Oc Lau Nuong San Jose',
+        },
+      ],
+    });
+    expect(paddedCitationUrl.tier).toBe('confirmed_menu');
+    expect(paddedCitationUrl.sourceUrl).toBe('https://yelp.com/biz/oc-lau-nuong-san-jose');
+  });
+
+  it('AC #4 & #5: verifyCandidateWave defense-in-depth never emits uncited confirmed_menu with googleMapsUri / Web Verification', async () => {
+    cache = new DishCacheDb(':memory:', 60_000);
+    const emitted: VerifiedRestaurant[] = [];
+
+    const candidate: CandidatePlace = {
+      placeId: 'place-uncited-test',
+      name: 'Sunny Diner',
+      address: '100 Main St, San Jose, CA 95113',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles: 0.4,
+      rating: 4.5,
+      ratingCount: 200,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '8:00 AM – 8:00 PM',
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?q=place_id:place-uncited-test',
+      cuisineLabel: 'American Diner',
+      reviews: [],
+      updatedAt: Date.now(),
+      isDirectDishHit: false,
+    };
+
+    const expansion = {
+      rawQuery: 'sup cua',
+      queryType: 'dish' as const,
+      canonicalName: 'Súp Cua',
+      variants: ['súp cua', 'sup cua', 'crab asparagus soup'],
+      suggestedDishes: [],
+      modifiers: [],
+      inferredCuisine: 'Vietnamese',
+      relatedCousins: [],
+      openLateRequested: false,
+      searchQueries: ['Súp Cua restaurant'],
+    };
+
+    await verifyCandidateWave({
+      candidates: [candidate],
+      expansion,
+      cache,
+      refresh: true,
+      counters: { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 },
+      onResult: (r) => emitted.push(r),
+      onProgress: () => {},
+      verifyGroundingBatchFn: async () => ({
+        matches: new Map([
+          [
+            candidate.placeId,
+            {
+              placeId: candidate.placeId,
+              tier: 'confirmed_menu',
+              matchedItemName: 'Súp Cua',
+              price: '$12.95',
+              snippet: 'Súp Cua Măng Tây $12.95',
+              sourceUrl: null,
+              sourceLabel: 'Web Verification',
+              sourceType: 'official_menu',
+              modifierMatch: false,
+            },
+          ],
+        ]),
+        respondedPlaceIds: new Set([candidate.placeId]),
+        succeeded: true,
+      }),
+    });
+
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0].evidence.tier).toBe('cuisine_only');
+    expect(emitted[0].evidence.sourceUrl).toBeNull();
+    expect(emitted[0].evidence.sourceLabel).toBeNull();
+  });
+});
+
 

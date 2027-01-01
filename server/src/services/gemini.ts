@@ -3,8 +3,7 @@ import type { VerificationSourceType } from '../../../shared/types.js';
 import { config } from '../config.js';
 import { extractJsonFromText } from '../utils/text.js';
 import {
-  classifyGroundedDishMatch,
-  findMatchingCitation,
+  finalizeGroundedEvidence,
   type CitationCandidate,
 } from './dishMatcher.js';
 import type {
@@ -141,6 +140,7 @@ export async function verifyBatchWithGeminiGrounding(params: {
     '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving an accepted exact dish.',
     '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
+    '- Your "snippet" MUST quote the actual menu item line or review sentence mentioning the dish (never quote a different menu item or omit the dish name).',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
   ]
     .filter(Boolean)
@@ -195,62 +195,20 @@ export async function verifyBatchWithGeminiGrounding(params: {
       if (!item.placeId) continue;
       respondedPlaceIds.add(item.placeId);
 
-      const tier = classifyGroundedDishMatch({
-        proposedTier: item.tier ?? 'cuisine_only',
-        matchedItemName: item.matchedItemName ?? null,
-        snippet: item.snippet ?? null,
-        variants: params.variants,
-        relatedCousins: params.relatedCousins,
-      });
+      const candidateName =
+        params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
 
-      if (tier === 'cuisine_only') {
-        matches.set(item.placeId, {
-          placeId: item.placeId,
-          tier: 'cuisine_only',
-          matchedItemName: null,
-          price: null,
-          snippet: null,
-          sourceUrl: null,
-          sourceLabel: null,
-          sourceType: 'none',
-          modifierMatch: false,
-        });
-        continue;
-      }
-
-      // Strictly whitelist URLs against groundingMetadata chunks
-      let sourceUrl: string | null =
-        item.sourceUrl && verifiedUrlSet.has(item.sourceUrl)
-          ? item.sourceUrl
-          : null;
-      let sourceLabel = item.sourceLabel;
-
-      if (!sourceUrl && groundedCitations.length > 0) {
-        const candidateName =
-          params.candidates.find((c) => c.placeId === item.placeId)?.name ?? '';
-        const matchingChunk = findMatchingCitation(
+      matches.set(
+        item.placeId,
+        finalizeGroundedEvidence({
+          item,
           candidateName,
-          groundedCitations,
-        );
-        if (matchingChunk) {
-          sourceUrl = matchingChunk.url;
-          sourceLabel = sourceLabel ?? matchingChunk.title ?? 'Web source';
-        }
-      }
-
-      matches.set(item.placeId, {
-        placeId: item.placeId,
-        tier,
-        matchedItemName: item.matchedItemName ?? null,
-        price: item.price ?? null,
-        snippet: item.snippet ?? null,
-        sourceUrl,
-        sourceLabel: sourceUrl
-          ? sourceLabel ?? 'Web Menu / Reviews'
-          : 'Web Verification',
-        sourceType: item.sourceType ?? 'none',
-        modifierMatch: Boolean(item.modifierMatch),
-      });
+          variants: params.variants,
+          relatedCousins: params.relatedCousins,
+          citations: groundedCitations,
+          verifiedUrlSet,
+        }),
+      );
     }
 
     return { matches, respondedPlaceIds, succeeded: true };
