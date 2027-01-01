@@ -165,7 +165,8 @@ describe('Accessibility: WCAG 2.1 color contrast in client/src/index.css', () =>
   });
 });
 
-function extractJsxTag(src: string, tagName: string, mustContain: string): string | null {
+function extractAllJsxTags(src: string, tagName: string): string[] {
+  const tags: string[] = [];
   const openRe = new RegExp(`<${tagName}\\b`, 'g');
   for (const m of src.matchAll(openRe)) {
     const start = m.index!;
@@ -189,13 +190,19 @@ function extractJsxTag(src: string, tagName: string, mustContain: string): strin
       } else if (ch === '}') {
         braceDepth = Math.max(0, braceDepth - 1);
       } else if (ch === '>' && braceDepth === 0) {
-        const tag = src.slice(start, i + 1);
-        if (tag.includes(mustContain)) {
-          return tag;
-        }
+        tags.push(src.slice(start, i + 1));
         break;
       }
       i += 1;
+    }
+  }
+  return tags;
+}
+
+function extractJsxTag(src: string, tagName: string, mustContain: string): string | null {
+  for (const tag of extractAllJsxTags(src, tagName)) {
+    if (tag.includes(mustContain)) {
+      return tag;
     }
   }
   return null;
@@ -247,10 +254,12 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(css).toMatch(/\.skip-link\s*\{/);
     expect(css).toMatch(/\.skip-link:focus/);
 
-    // Skip link points to #results-section
+    // Skip link points to #results-section and transfers focus after switching from mobile map view
     const skipLinkTag = extractJsxTag(appSrc, 'a', 'className="skip-link"');
     expect(skipLinkTag).not.toBeNull();
     expect(skipLinkTag!).toMatch(/href="#results-section"/);
+    expect(skipLinkTag!).toMatch(/setMobileView\('list'\)/);
+    expect(skipLinkTag!).toMatch(/requestAnimationFrame\([\s\S]*?getElementById\('results-section'\)\?\.focus\(\)/);
 
     // Results section has id="results-section" and tabIndex={-1}
     const resultsSection = extractJsxTag(appSrc, 'section', 'id="results-section"');
@@ -348,13 +357,18 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(gridTargets).toHaveLength(toggleButtons.length);
   });
 
-  it('MapView.tsx sets role="region", marker title & alt options, and >= 44px centered pin hit target', () => {
+  it('MapView.tsx sets role="region", role="group" on legend, marker title/alt/aria-label with empty guard, and >= 44px centered pin hit target', () => {
     const src = readClientFile('components/MapView.tsx');
 
-    const mapDiv = src.match(/<div\b[^>]*id="bay-area-map"[^>]*\/>/);
+    const mapDiv = extractJsxTag(src, 'div', 'id="bay-area-map"');
     expect(mapDiv).not.toBeNull();
-    expect(mapDiv![0]).toMatch(/role="region"/);
-    expect(mapDiv![0]).toMatch(/aria-label=/);
+    expect(mapDiv!).toMatch(/role="region"/);
+    expect(mapDiv!).toMatch(/aria-label=/);
+
+    const legendDiv = extractJsxTag(src, 'div', 'className="map-legend-inline"');
+    expect(legendDiv).not.toBeNull();
+    expect(legendDiv!).toMatch(/role="group"/);
+    expect(legendDiv!).toMatch(/aria-label="Map pin legend"/);
 
     const markerCalls = [...src.matchAll(/L\.marker\([\s\S]*?\}\)/g)].map((m) => m[0]);
     expect(markerCalls.length).toBeGreaterThanOrEqual(2);
@@ -363,10 +377,42 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
       expect(call).toMatch(/\balt\s*:/);
     }
 
+    // Leaflet 1.9.4 ignores options.alt on L.divIcon (<div>); verify aria-label is applied on the DOM element
+    expect(src).toMatch(
+      /originMarkerRef\.current\.getElement\(\)\?\.setAttribute\('aria-label',\s*'Search center'\)/,
+    );
+    expect(src).toMatch(/marker\.getElement\(\)\?\.setAttribute\('aria-label',\s*markerLabel\)/);
+    // Guard against empty matchedLabel so markerLabel never ends with a trailing em-dash
+    expect(src).toMatch(/matchedLabel\s*\?\s*`\$\{r\.name\}\s*—\s*\$\{matchedLabel\}`\s*:\s*r\.name/);
+
     const targetMatch = src.match(/const\s+PIN_HIT_TARGET_PX\s*=\s*(\d+)/);
     expect(targetMatch).not.toBeNull();
     expect(Number(targetMatch![1])).toBeGreaterThanOrEqual(44);
     expect(src).toMatch(/iconAnchor:\s*\[PIN_HIT_TARGET_PX\s*\/\s*2,\s*PIN_HIT_TARGET_PX\s*\/\s*2\]/);
+  });
+
+  it('never places aria-label on a plain <div> without an explicit valid role across client/src/', () => {
+    const tsxFiles = collectTsxFiles(CLIENT_SRC);
+    let checkedLabeledDivs = 0;
+
+    for (const filePath of tsxFiles) {
+      const src = readFileSync(filePath, 'utf8');
+      for (const divTag of extractAllJsxTags(src, 'div')) {
+        if (!/\baria-label(?:ledby)?\s*=/.test(divTag)) continue;
+        checkedLabeledDivs += 1;
+        const roleMatch = divTag.match(/\brole\s*=\s*"([^"]+)"/);
+        expect(
+          roleMatch,
+          `${filePath} renders <div> with aria-label/aria-labelledby but no explicit role: ${divTag}`,
+        ).not.toBeNull();
+        expect(
+          ['generic', 'presentation', 'none'],
+          `${filePath} uses prohibited role on labeled <div>: ${divTag}`,
+        ).not.toContain(roleMatch![1]);
+      }
+    }
+
+    expect(checkedLabeledDivs).toBeGreaterThanOrEqual(5);
   });
 
   it('hides every rendered Lucide icon across client/src/ with aria-hidden="true"', () => {
@@ -432,6 +478,7 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     const touchCss = touchQueryMatch![1];
 
     const requiredTouchSelectors = [
+      '.zine-field',
       '.gps-btn',
       '.mobile-tab-btn',
       '.zine-chip',

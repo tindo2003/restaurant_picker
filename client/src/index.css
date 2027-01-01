@@ -1275,6 +1275,9 @@ a:focus-visible {
 }
 
 @media (max-width: 768px), (pointer: coarse) {
+  .zine-field {
+    min-height: 44px;
+  }
   .gps-btn {
     min-width: 44px;
     min-height: 44px;

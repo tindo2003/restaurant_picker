@@ -350,7 +350,12 @@ export function App() {
       <a
         href="#results-section"
         className="skip-link"
-        onClick={() => setMobileView('list')}
+        onClick={() => {
+          setMobileView('list');
+          requestAnimationFrame(() => {
+            document.getElementById('results-section')?.focus();
+          });
+        }}
       >
         Skip to results
       </a>

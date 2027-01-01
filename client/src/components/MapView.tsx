@@ -123,6 +123,7 @@ export function MapView({
       })
         .bindTooltip('Search center', { direction: 'top', offset: [0, -8] })
         .addTo(map);
+      originMarkerRef.current.getElement()?.setAttribute('aria-label', 'Search center');
     }
 
     const bounds = circleRef.current.getBounds();
@@ -142,16 +143,19 @@ export function MapView({
 
     for (const r of restaurants) {
       const isSelected = r.placeId === selectedPlaceId;
-      const matchedLabel =
+      const matchedLabel = (
         r.evidence.tier === 'cuisine_only'
           ? r.cuisineLabel
-          : r.evidence.matchedItemName || r.cuisineLabel;
+          : r.evidence.matchedItemName || r.cuisineLabel
+      ).trim();
+      const markerLabel = matchedLabel ? `${r.name} — ${matchedLabel}` : r.name;
       const marker = L.marker([r.lat, r.lng], {
         icon: createPinIcon(r.evidence.tier, isSelected),
-        title: r.name,
-        alt: `${r.name} — ${matchedLabel}`,
+        title: markerLabel,
+        alt: markerLabel,
         zIndexOffset: isSelected ? 400 : r.evidence.tier === 'confirmed_menu' ? 200 : 100,
       }).addTo(map);
+      marker.getElement()?.setAttribute('aria-label', markerLabel);
 
       const dishLine = r.evidence.matchedItemName
         ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(r.evidence.matchedItemName)}${r.evidence.price ? ` (${escapeHtml(r.evidence.price)})` : ''}</div>`
@@ -200,7 +204,7 @@ export function MapView({
         <span>
           {shortLoc}, {radiusMiles} mi straight-line radius
         </span>
-        <div className="map-legend-inline" aria-label="Map pin legend">
+        <div className="map-legend-inline" role="group" aria-label="Map pin legend">
           <span className="legend-item">
             <span className="legend-dot" style={{ background: '#197249' }} aria-hidden="true" />
             On menu
