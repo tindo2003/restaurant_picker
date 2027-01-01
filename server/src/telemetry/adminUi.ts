@@ -386,7 +386,7 @@ export function renderTelemetryAdminHtml(): string {
       ['Est. Spend', usd(c.totalCostUsd), usd(c.avgCostPerSearchUsd) + ' / search'],
       ['Cache Hit Rate', pct(c.cacheHitRate), c.cacheHits + ' hits / ' + c.cacheMisses + ' misses'],
       ['Stage B Health', q.stageBFailClosedCount + ' fail-closed', q.stageBOmittedRuns + ' runs w/ omissions · ' + pct(q.widenedRate) + ' widened'],
-      ['Reliability', pct(l.abortRate) + ' abort', l.errorCount + ' errors (' + pct(l.errorRate) + ')'],
+      ['Reliability', pct(l.abortRate) + ' abort', l.errorCount + ' stream (' + pct(l.errorRate) + ') · ' + (l.stageErrorCount || 0) + ' stage · ' + (l.apiErrorCount || 0) + ' API err'],
     ];
     $('kpi-grid').innerHTML = cards.map(([label, val, sub]) =>
       '<div class="card"><div class="kpi-label">' + esc(label) + '</div><div class="kpi-val">' + esc(val) + '</div><div class="kpi-sub">' + esc(sub) + '</div></div>'
