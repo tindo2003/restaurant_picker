@@ -7,12 +7,14 @@ import { gunzipSync } from 'node:zlib';
 import express from 'express';
 import { afterEach, describe, expect, it } from 'vitest';
 import { config } from './config.js';
+import { DishCacheDb } from './db/cache.js';
 import { searchRouter } from './routes/search.js';
 import {
   createMemoryRateLimiter,
   createTelemetryRouter,
   timingSafeTokenMatch,
 } from './routes/telemetry.js';
+import { computeL2NormInt8, LocalMenuIndex } from './services/localMenuIndex.js';
 import {
   createTelemetryContext,
   markFirstResult,
@@ -1285,3 +1287,832 @@ describe('Telemetry Review Fix Regressions (H1, H3, H4, M1, M3)', () => {
   });
 });
 
+function createIssue25MenuFixtureDb(): { dbPath: string; cleanup: () => void } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-issue25-menu-'));
+  const dbPath = path.join(dir, 'menu.db');
+  const db = new DatabaseSync(dbPath);
+
+  db.exec(`
+    CREATE TABLE restaurants (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      name TEXT NOT NULL,
+      address TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT 'SAN JOSE',
+      postal_code TEXT NOT NULL DEFAULT '',
+      lat REAL,
+      lng REAL,
+      phone TEXT,
+      website_url TEXT,
+      source_type TEXT
+    );
+
+    CREATE TABLE dishes (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      restaurant_id INTEGER NOT NULL,
+      raw_name TEXT NOT NULL,
+      canonical_name TEXT NOT NULL,
+      native_name TEXT,
+      category TEXT,
+      description TEXT,
+      price_raw TEXT,
+      price_min_cents INTEGER,
+      is_addon INTEGER NOT NULL DEFAULT 0,
+      flavor_tags TEXT NOT NULL DEFAULT '[]',
+      dietary_tags TEXT NOT NULL DEFAULT '[]',
+      source_url TEXT NOT NULL
+    );
+
+    CREATE VIRTUAL TABLE dishes_fts USING fts5(
+      raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+      content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+    );
+
+    CREATE VIRTUAL TABLE dishes_fts_cjk USING fts5(
+      cjk_tokens, tokenize='unicode61'
+    );
+
+    CREATE TABLE dish_embeddings (
+      dish_id INTEGER PRIMARY KEY,
+      model_id TEXT NOT NULL,
+      dims INTEGER NOT NULL,
+      text_hash TEXT NOT NULL,
+      vector_i8 BLOB NOT NULL,
+      l2_norm REAL NOT NULL,
+      vibe_cues TEXT
+    );
+  `);
+
+  const insertRest = db.prepare(
+    `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, phone, website_url, source_type)
+     VALUES (?, ?, 'SAN JOSE', '95122', ?, ?, '(408) 555-0100', ?, 'official_site') RETURNING id`,
+  );
+  const insertDish = db.prepare(
+    `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+     VALUES (?, ?, ?, ?, 'Noodle Soups', ?, '$15.50', 1550, 0, ?, '[]', ?) RETURNING id`,
+  );
+  const insertFts = db.prepare(
+    `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+     VALUES (?, ?, ?, ?, ?, ?, '')`,
+  );
+  const insertEmb = db.prepare(
+    `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+     VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+  );
+
+  // 5 distinct "Phở Gà" dishes across 3 restaurants so `pho ga` yields >= 5 FTS hits
+  // (needsHyde === false) and 5 unique Stage B candidate signatures.
+  const fixtureRestaurants = [
+    {
+      name: 'Pho Ga Nha',
+      address: '100 Story Rd',
+      lat: 37.3316,
+      lng: -121.8568,
+      url: 'https://phoganha.example.com/menu',
+      dishes: [
+        {
+          raw: 'Phở Gà Ta',
+          canonical: 'Phở Gà',
+          native: 'Phở Gà',
+          desc: 'Free-range chicken noodle soup with ginger',
+          flavors: ['brothy', 'comforting'],
+          vec: [100, 15, 0, 0],
+        },
+        {
+          raw: 'Phở Gà Đùi',
+          canonical: 'Phở Gà',
+          native: 'Phở Gà',
+          desc: 'Dark meat chicken thigh rice noodle soup',
+          flavors: ['brothy', 'savory'],
+          vec: [98, 18, 0, 0],
+        },
+      ],
+    },
+    {
+      name: 'Pho Ga An Nam',
+      address: '200 Story Rd',
+      lat: 37.3324,
+      lng: -121.8581,
+      url: 'https://phogaannam.example.com/menu',
+      dishes: [
+        {
+          raw: 'Phở Gà Xé Phay',
+          canonical: 'Phở Gà',
+          native: 'Phở Gà',
+          desc: 'Shredded poached chicken pho broth',
+          flavors: ['brothy', 'warm'],
+          vec: [96, 20, 0, 0],
+        },
+        {
+          raw: 'Phở Gà Trứng Non',
+          canonical: 'Phở Gà',
+          native: 'Phở Gà',
+          desc: 'Chicken noodle soup with quail egg yolks',
+          flavors: ['brothy', 'rich'],
+          vec: [94, 22, 0, 0],
+        },
+      ],
+    },
+    {
+      name: 'Pho Ga Story',
+      address: '300 Story Rd',
+      lat: 37.3335,
+      lng: -121.8601,
+      url: 'https://phogastory.example.com/menu',
+      dishes: [
+        {
+          raw: 'Phở Gà Đặc Biệt',
+          canonical: 'Phở Gà',
+          native: 'Phở Gà',
+          desc: 'House special chicken pho with white and dark meat',
+          flavors: ['brothy', 'comforting'],
+          vec: [92, 25, 0, 0],
+        },
+      ],
+    },
+  ];
+
+  const fold = (s: string) => s.replace(/đ/g, 'd').replace(/Đ/g, 'D');
+  for (const r of fixtureRestaurants) {
+    const rRow = insertRest.get(r.name, r.address, r.lat, r.lng, r.url) as { id: number };
+    for (const d of r.dishes) {
+      const dRow = insertDish.get(
+        rRow.id,
+        d.raw,
+        d.canonical,
+        d.native,
+        d.desc,
+        JSON.stringify(d.flavors),
+        r.url,
+      ) as { id: number };
+      insertFts.run(
+        dRow.id,
+        fold(d.raw),
+        fold(d.canonical),
+        fold(d.native),
+        fold(d.desc),
+        d.flavors.join(' '),
+      );
+      const vec = new Int8Array(d.vec);
+      insertEmb.run(
+        dRow.id,
+        `hash-${dRow.id}`,
+        new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+        computeL2NormInt8(vec),
+      );
+    }
+  }
+
+  db.close();
+  return {
+    dbPath,
+    cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
+  };
+}
+
+describe('Issue #25 — L1 LRU Cache Telemetry, Raw Embed hyde_used Guard, and Reliability KPI', () => {
+  it('records L1 LRU hits for hyde_cache and stage_b_verdicts without double-counting L2 hits and skips lookups on refresh', async () => {
+    const fixture = createIssue25MenuFixtureDb();
+    const cache = new DishCacheDb(':memory:', 60_000);
+    let embedCalls = 0;
+    let stageBCalls = 0;
+
+    const makeIndex = () =>
+      new LocalMenuIndex({
+        dbPath: fixture.dbPath,
+        minCoverageRestaurants: 3,
+        cohereModelId: 'cohere.embed-multilingual-v3',
+        hydeFn: async () => {
+          throw new Error('hydeFn should not be called for dense raw dish query');
+        },
+        embedQueryFn: async () => {
+          embedCalls += 1;
+          const vec = new Int8Array([100, 15, 0, 0]);
+          return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+        },
+        stageBClassifyFn: async ({ candidates }) => {
+          stageBCalls += 1;
+          const verdicts = new Map(
+            candidates.map((c) => [c.signatureHash, 'exact' as const]),
+          );
+          return { verdicts, modelId: 'test-stageb' };
+        },
+      });
+
+    const index1 = makeIndex();
+    let index2: LocalMenuIndex | null = null;
+    try {
+      // 1. Cold search: L1 miss -> L2 miss -> populates L1 + L2
+      const ctxCold = createTelemetryContext({ searchId: 'issue25-cold' });
+      const coldRes = await runWithTelemetryContext(ctxCold, () =>
+        index1.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      const nCandidates = ctxCold.stageB.candidates;
+      expect(nCandidates).toBe(5);
+      expect(coldRes.stageBCacheHits).toBe(0);
+      expect(ctxCold.cacheBreakdown.hyde_cache).toEqual({ hits: 0, misses: 1 });
+      expect(ctxCold.cacheBreakdown.stage_b_verdicts).toEqual({
+        hits: 0,
+        misses: nCandidates,
+      });
+      expect(ctxCold.cacheHits).toBe(0);
+      expect(ctxCold.cacheMisses).toBe(1 + nCandidates);
+      expect(embedCalls).toBe(1);
+      expect(stageBCalls).toBe(1);
+
+      // 2. Warm L1 LRU search on same LocalMenuIndex instance: all hits come from L1 LRU
+      const ctxWarmLru = createTelemetryContext({ searchId: 'issue25-warm-lru' });
+      const warmLruRes = await runWithTelemetryContext(ctxWarmLru, () =>
+        index1.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(warmLruRes.stageBCacheHits).toBe(nCandidates);
+      expect(ctxWarmLru.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(ctxWarmLru.cacheBreakdown.stage_b_verdicts).toEqual({
+        hits: nCandidates,
+        misses: 0,
+      });
+      expect(ctxWarmLru.cacheHits).toBe(1 + nCandidates);
+      expect(ctxWarmLru.cacheMisses).toBe(0);
+      expect(embedCalls).toBe(1);
+      expect(stageBCalls).toBe(1);
+
+      // 3. Warm L2 SQLite search on fresh LocalMenuIndex instance (empty L1 LRU, shared SQLite cache):
+      // L1 miss -> L2 hit must record exactly 1 hit per key with 0 misses (no double-counting!)
+      index2 = makeIndex();
+      const ctxWarmSqlite = createTelemetryContext({ searchId: 'issue25-warm-sqlite' });
+      const warmSqliteRes = await runWithTelemetryContext(ctxWarmSqlite, () =>
+        index2!.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(warmSqliteRes.stageBCacheHits).toBe(nCandidates);
+      expect(ctxWarmSqlite.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(ctxWarmSqlite.cacheBreakdown.stage_b_verdicts).toEqual({
+        hits: nCandidates,
+        misses: 0,
+      });
+      expect(ctxWarmSqlite.cacheHits).toBe(1 + nCandidates);
+      expect(ctxWarmSqlite.cacheMisses).toBe(0);
+      expect(embedCalls).toBe(1);
+      expect(stageBCalls).toBe(1);
+
+      // 4. Refresh bypass (`refresh: true`): neither L1 nor L2 is consulted -> 0 hits, 0 misses
+      const ctxRefresh = createTelemetryContext({ searchId: 'issue25-refresh' });
+      await runWithTelemetryContext(ctxRefresh, () =>
+        index1.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+          refresh: true,
+        }),
+      );
+      expect(ctxRefresh.cacheBreakdown.hyde_cache).toBeUndefined();
+      expect(ctxRefresh.cacheBreakdown.stage_b_verdicts).toBeUndefined();
+      expect(ctxRefresh.cacheHits).toBe(0);
+      expect(ctxRefresh.cacheMisses).toBe(0);
+      expect(embedCalls).toBe(2);
+      expect(stageBCalls).toBe(2);
+    } finally {
+      index1.close();
+      index2?.close();
+      cache.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('never marks hydeUsed on raw non-HyDE embed cache hits (including legacy SQLite rows), while preserving vibe HyDE and HyDE-null fallback semantics', async () => {
+    const fixture = createIssue25MenuFixtureDb();
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const modelId = 'cohere.embed-multilingual-v3';
+    const rawCacheKey = `dish::raw::${modelId}::pho ga`;
+    const vec = new Int8Array([100, 15, 0, 0]);
+
+    const makeIndex = (hydeResult: { hydeText: string; canonicalTitle: string | null; modelId: string } | null) =>
+      new LocalMenuIndex({
+        dbPath: fixture.dbPath,
+        minCoverageRestaurants: 3,
+        cohereModelId: modelId,
+        hydeFn: async () => hydeResult,
+        embedQueryFn: async () => ({ vector: vec, l2Norm: computeL2NormInt8(vec) }),
+        stageBClassifyFn: async ({ candidates }) => ({
+          verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+          modelId: 'test-stageb',
+        }),
+      });
+
+    const rawIdx1 = makeIndex(null);
+    let rawIdx2: LocalMenuIndex | null = null;
+    let legacyIdx: LocalMenuIndex | null = null;
+    let vibeIdx1: LocalMenuIndex | null = null;
+    let vibeIdx2: LocalMenuIndex | null = null;
+    let fallbackIdx1: LocalMenuIndex | null = null;
+    let fallbackIdx2: LocalMenuIndex | null = null;
+    let wsSeededIdx: LocalMenuIndex | null = null;
+    let wsColdIdx: LocalMenuIndex | null = null;
+
+    try {
+      // --- A. Dense dish query (`pho ga`, >= 5 FTS hits -> needsHyde === false) ---
+      const ctxCold = createTelemetryContext({ searchId: 'raw-cold' });
+      const resCold = await runWithTelemetryContext(ctxCold, () =>
+        rawIdx1.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxCold.hydeUsed).toBe(false);
+      expect(ctxCold.hydeCacheHit).toBe(false);
+      expect(resCold.hydeCacheHit).toBe(false);
+      expect(resCold.hydeText).toBeNull();
+      const persistedRaw = await cache.getHydeEntry(rawCacheKey);
+      expect(persistedRaw).not.toBeNull();
+      expect(persistedRaw?.hydeText).toBe('');
+
+      // Warm L1 LRU hit
+      const ctxWarmLru = createTelemetryContext({ searchId: 'raw-warm-lru' });
+      const resWarmLru = await runWithTelemetryContext(ctxWarmLru, () =>
+        rawIdx1.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxWarmLru.hydeUsed).toBe(false);
+      expect(ctxWarmLru.hydeCacheHit).toBe(false);
+      expect(resWarmLru.hydeCacheHit).toBe(true);
+      expect(ctxWarmLru.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(resWarmLru.hydeText).toBeNull();
+
+      // Warm L2 SQLite hit (fresh LocalMenuIndex instance)
+      rawIdx2 = makeIndex(null);
+      const ctxWarmSqlite = createTelemetryContext({ searchId: 'raw-warm-sqlite' });
+      const resWarmSqlite = await runWithTelemetryContext(ctxWarmSqlite, () =>
+        rawIdx2!.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxWarmSqlite.hydeUsed).toBe(false);
+      expect(ctxWarmSqlite.hydeCacheHit).toBe(false);
+      expect(resWarmSqlite.hydeCacheHit).toBe(true);
+      expect(ctxWarmSqlite.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(resWarmSqlite.hydeText).toBeNull();
+
+      // Legacy SQLite row regression: row persisted with hydeText = raw embedQueryText
+      await cache.setHydeEntry(rawCacheKey, {
+        hydeText: 'pho ga',
+        canonicalTitle: null,
+        modelId,
+        queryVector: vec,
+      });
+      legacyIdx = makeIndex(null);
+      const ctxLegacyL2 = createTelemetryContext({ searchId: 'raw-legacy-l2' });
+      const resLegacyL2 = await runWithTelemetryContext(ctxLegacyL2, () =>
+        legacyIdx!.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxLegacyL2.hydeUsed).toBe(false);
+      expect(ctxLegacyL2.hydeCacheHit).toBe(false);
+      expect(resLegacyL2.hydeCacheHit).toBe(true);
+      expect(ctxLegacyL2.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(resLegacyL2.hydeText).toBeNull();
+
+      // Subsequent L1 LRU hit after loading legacy SQLite row must also keep hydeUsed = false
+      const ctxLegacyL1 = createTelemetryContext({ searchId: 'raw-legacy-l1' });
+      const resLegacyL1 = await runWithTelemetryContext(ctxLegacyL1, () =>
+        legacyIdx!.searchLocalIndex({
+          query: 'pho ga',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxLegacyL1.hydeUsed).toBe(false);
+      expect(ctxLegacyL1.hydeCacheHit).toBe(false);
+      expect(resLegacyL1.hydeCacheHit).toBe(true);
+      expect(ctxLegacyL1.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(resLegacyL1.hydeText).toBeNull();
+
+      // --- B. Control case: Vibe query (needsHyde === true) with real HyDE output ---
+      const expectedHyde = 'warm comforting rainy day chicken noodle broth Pho Ga';
+      const expectedTitle = 'Comforting Rainy Day Chicken Broth';
+      vibeIdx1 = makeIndex({
+        hydeText: expectedHyde,
+        canonicalTitle: expectedTitle,
+        modelId: 'test-haiku',
+      });
+      const ctxVibeCold = createTelemetryContext({ searchId: 'vibe-cold' });
+      const resVibeCold = await runWithTelemetryContext(ctxVibeCold, () =>
+        vibeIdx1!.searchLocalIndex({
+          query: 'comforting rainy day broth',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(resVibeCold.isVibeQuery).toBe(true);
+      expect(ctxVibeCold.hydeUsed).toBe(true);
+      expect(ctxVibeCold.hydeCacheHit).toBe(false);
+      expect(resVibeCold.hydeText).toBe(expectedHyde);
+      expect(resVibeCold.canonicalTitle).toBe(expectedTitle);
+
+      // Warm L1 LRU hit on vibe query
+      const ctxVibeWarmLru = createTelemetryContext({ searchId: 'vibe-warm-lru' });
+      const resVibeWarmLru = await runWithTelemetryContext(ctxVibeWarmLru, () =>
+        vibeIdx1!.searchLocalIndex({
+          query: 'comforting rainy day broth',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxVibeWarmLru.hydeUsed).toBe(true);
+      expect(ctxVibeWarmLru.hydeCacheHit).toBe(true);
+      expect(resVibeWarmLru.hydeCacheHit).toBe(true);
+      expect(resVibeWarmLru.hydeText).toBe(expectedHyde);
+      expect(resVibeWarmLru.canonicalTitle).toBe(expectedTitle);
+      expect(ctxVibeWarmLru.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+
+      // Warm L2 SQLite hit on vibe query
+      vibeIdx2 = makeIndex(null);
+      const ctxVibeWarmSqlite = createTelemetryContext({ searchId: 'vibe-warm-sqlite' });
+      const resVibeWarmSqlite = await runWithTelemetryContext(ctxVibeWarmSqlite, () =>
+        vibeIdx2!.searchLocalIndex({
+          query: 'comforting rainy day broth',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxVibeWarmSqlite.hydeUsed).toBe(true);
+      expect(ctxVibeWarmSqlite.hydeCacheHit).toBe(true);
+      expect(resVibeWarmSqlite.hydeCacheHit).toBe(true);
+      expect(resVibeWarmSqlite.hydeText).toBe(expectedHyde);
+      expect(resVibeWarmSqlite.canonicalTitle).toBe(expectedTitle);
+
+      // --- C. Control case: needsHyde === true when hydeFn returns null (embed fallback) ---
+      fallbackIdx1 = makeIndex(null);
+      const ctxFallbackCold = createTelemetryContext({ searchId: 'hyde-fallback-cold' });
+      const resFallbackCold = await runWithTelemetryContext(ctxFallbackCold, () =>
+        fallbackIdx1!.searchLocalIndex({
+          query: 'cozy winter noodle soup',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxFallbackCold.hydeUsed).toBe(false);
+      expect(resFallbackCold.hydeCacheHit).toBe(false);
+      expect(resFallbackCold.hydeText).toBeNull();
+
+      // Warm L1 LRU hit after HyDE fallback must still report hydeUsed === false
+      const ctxFallbackWarmLru = createTelemetryContext({ searchId: 'hyde-fallback-lru' });
+      const resFallbackWarmLru = await runWithTelemetryContext(ctxFallbackWarmLru, () =>
+        fallbackIdx1!.searchLocalIndex({
+          query: 'cozy winter noodle soup',
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxFallbackWarmLru.hydeUsed).toBe(false);
+      expect(resFallbackWarmLru.hydeCacheHit).toBe(true);
+      expect(ctxFallbackWarmLru.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(resFallbackWarmLru.hydeText).toBeNull();
+
+      // Warm L2 SQLite hit after HyDE fallback must also report hydeUsed === false
+      fallbackIdx2 = makeIndex(null);
+      const ctxFallbackWarmSqlite = createTelemetryContext({
+        searchId: 'hyde-fallback-sqlite',
+      });
+      const resFallbackWarmSqlite = await runWithTelemetryContext(
+        ctxFallbackWarmSqlite,
+        () =>
+          fallbackIdx2!.searchLocalIndex({
+            query: 'cozy winter noodle soup',
+            lat: 37.332,
+            lng: -121.858,
+            radiusMiles: 5,
+            cache,
+          }),
+      );
+      expect(ctxFallbackWarmSqlite.hydeUsed).toBe(false);
+      expect(resFallbackWarmSqlite.hydeCacheHit).toBe(true);
+      expect(ctxFallbackWarmSqlite.cacheBreakdown.hyde_cache).toEqual({
+        hits: 1,
+        misses: 0,
+      });
+      expect(resFallbackWarmSqlite.hydeText).toBeNull();
+
+      // --- D. Whitespace-only HyDE text regression (pre-seeded SQLite row + cold hydeFn return) ---
+      const wsSeededQuery = 'cozy warm spicy broth';
+      const wsSeededKey = `vibe::hyde::${modelId}::${wsSeededQuery}`;
+      await cache.setHydeEntry(wsSeededKey, {
+        hydeText: '   ',
+        canonicalTitle: null,
+        modelId,
+        queryVector: vec,
+      });
+      wsSeededIdx = makeIndex(null);
+      const ctxWsSeededL2 = createTelemetryContext({ searchId: 'vibe-ws-seeded-l2' });
+      const resWsSeededL2 = await runWithTelemetryContext(ctxWsSeededL2, () =>
+        wsSeededIdx!.searchLocalIndex({
+          query: wsSeededQuery,
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(resWsSeededL2.hydeCacheHit).toBe(true);
+      expect(ctxWsSeededL2.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(ctxWsSeededL2.hydeUsed).toBe(false);
+      expect(resWsSeededL2.hydeText).toBeNull();
+
+      const ctxWsSeededL1 = createTelemetryContext({ searchId: 'vibe-ws-seeded-l1' });
+      const resWsSeededL1 = await runWithTelemetryContext(ctxWsSeededL1, () =>
+        wsSeededIdx!.searchLocalIndex({
+          query: wsSeededQuery,
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(resWsSeededL1.hydeCacheHit).toBe(true);
+      expect(ctxWsSeededL1.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(ctxWsSeededL1.hydeUsed).toBe(false);
+      expect(resWsSeededL1.hydeText).toBeNull();
+
+      // Cold hydeFn returning whitespace-only text must treat it as fallback (store '', span 'error')
+      const wsColdQuery = 'hearty soothing herbal soup';
+      const wsColdKey = `vibe::hyde::${modelId}::${wsColdQuery}`;
+      wsColdIdx = makeIndex({
+        hydeText: '   ',
+        canonicalTitle: 'Should Not Persist',
+        modelId: 'test-haiku',
+      });
+      const ctxWsCold = createTelemetryContext({ searchId: 'vibe-ws-cold' });
+      const resWsCold = await runWithTelemetryContext(ctxWsCold, () =>
+        wsColdIdx!.searchLocalIndex({
+          query: wsColdQuery,
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(ctxWsCold.hydeUsed).toBe(false);
+      expect(resWsCold.hydeText).toBeNull();
+      expect(resWsCold.canonicalTitle).toBeNull();
+      expect(
+        ctxWsCold.spans.find((s) => s.stage === 'tier0.hyde')?.status,
+      ).toBe('error');
+      const persistedWsCold = await cache.getHydeEntry(wsColdKey);
+      expect(persistedWsCold?.hydeText).toBe('');
+
+      const ctxWsColdWarmLru = createTelemetryContext({ searchId: 'vibe-ws-cold-lru' });
+      const resWsColdWarmLru = await runWithTelemetryContext(ctxWsColdWarmLru, () =>
+        wsColdIdx!.searchLocalIndex({
+          query: wsColdQuery,
+          lat: 37.332,
+          lng: -121.858,
+          radiusMiles: 5,
+          cache,
+        }),
+      );
+      expect(resWsColdWarmLru.hydeCacheHit).toBe(true);
+      expect(ctxWsColdWarmLru.cacheBreakdown.hyde_cache).toEqual({ hits: 1, misses: 0 });
+      expect(ctxWsColdWarmLru.hydeUsed).toBe(false);
+      expect(resWsColdWarmLru.hydeText).toBeNull();
+    } finally {
+      rawIdx1.close();
+      rawIdx2?.close();
+      legacyIdx?.close();
+      vibeIdx1?.close();
+      vibeIdx2?.close();
+      fallbackIdx1?.close();
+      fallbackIdx2?.close();
+      wsSeededIdx?.close();
+      wsColdIdx?.close();
+      cache.close();
+      fixture.cleanup();
+    }
+  });
+
+  it('surfaces stageErrorCount and apiErrorCount in getOverview().latency and Reliability KPI without inflating stream errorCount', () => {
+    const nowMs = Date.UTC(2026, 6, 10, 12, 0, 0);
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      enableTimers: false,
+      now: () => nowMs,
+    });
+    try {
+      // Healthy non-mock search run (errorCode: null)
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'rel-live-1',
+          createdAt: nowMs - 1_000,
+          mockMode: false,
+          errorCode: null,
+        }),
+      );
+      // Mock search run with errors (must be excluded when includeMock = false, included when true)
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'rel-mock-1',
+          createdAt: nowMs - 1_000,
+          mockMode: true,
+          searchSource: 'mock',
+          errorCode: null,
+        }),
+      );
+
+      // In-window non-mock pipeline_spans: 2 failures (error + timeout) + 3 non-errors (ok, cache_hit, aborted)
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'live.grounding',
+        startedAt: nowMs - 900,
+        durationMs: 420,
+        status: 'error',
+      });
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'tier0.stage_b',
+        startedAt: nowMs - 800,
+        durationMs: 3000,
+        status: 'timeout',
+      });
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'tier0.fts',
+        startedAt: nowMs - 700,
+        durationMs: 10,
+        status: 'ok',
+      });
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'tier0.hyde',
+        startedAt: nowMs - 650,
+        durationMs: 0,
+        status: 'cache_hit',
+      });
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'live.discover',
+        startedAt: nowMs - 600,
+        durationMs: 150,
+        status: 'aborted',
+      });
+
+      // Out-of-window (> 7d) error span -> must be excluded from 7d overview
+      sink.recordSpan({
+        searchId: 'rel-live-1',
+        sourceApp: 'web_server',
+        stage: 'live.grounding',
+        startedAt: nowMs - 10 * 24 * 60 * 60 * 1000,
+        durationMs: 500,
+        status: 'error',
+      });
+
+      // Mock search error span -> excluded when includeMock = false, included when true
+      sink.recordSpan({
+        searchId: 'rel-mock-1',
+        sourceApp: 'web_server',
+        stage: 'live.grounding',
+        startedAt: nowMs - 500,
+        durationMs: 250,
+        status: 'error',
+      });
+
+      // In-window non-mock api_usage_events: 2 linked failures + 1 unlinked (searchId: null) failure
+      // + 2 non-errors (ok, aborted)
+      const baseApi = {
+        sourceApp: 'web_server' as const,
+        provider: 'bedrock' as const,
+        operation: 'nova_grounding',
+        modelOrSku: 'us.amazon.nova-2-lite-v1:0',
+        inputTokens: 0,
+        outputTokens: 0,
+        requestUnits: 1,
+        estCostUsd: 0,
+        latencyMs: 300,
+        httpStatus: 500,
+        retries: 0,
+        errorMessage: 'upstream error',
+      };
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-live-1',
+        createdAt: nowMs - 900,
+        status: 'error',
+      });
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-live-1',
+        createdAt: nowMs - 850,
+        status: 'timeout',
+        errorMessage: 'timed out',
+      });
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: null,
+        operation: 'embed_query',
+        createdAt: nowMs - 800,
+        status: 'error',
+      });
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-live-1',
+        createdAt: nowMs - 750,
+        status: 'ok',
+        httpStatus: 200,
+        errorMessage: null,
+      });
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-live-1',
+        createdAt: nowMs - 700,
+        status: 'aborted',
+        httpStatus: null,
+        errorMessage: null,
+      });
+
+      // Out-of-window (> 7d) API error -> excluded from 7d overview
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-live-1',
+        createdAt: nowMs - 10 * 24 * 60 * 60 * 1000,
+        status: 'error',
+      });
+
+      // Mock search API error -> excluded when includeMock = false, included when true
+      sink.recordApiUsage({
+        ...baseApi,
+        searchId: 'rel-mock-1',
+        createdAt: nowMs - 500,
+        status: 'error',
+      });
+
+      const liveOv = sink.getOverview(7, false);
+      expect(liveOv.latency.errorCount).toBe(0);
+      expect(liveOv.latency.errorRate).toBe(0);
+      expect(liveOv.latency.stageErrorCount).toBe(2);
+      expect(liveOv.latency.apiErrorCount).toBe(3);
+
+      const allOv = sink.getOverview(7, true);
+      expect(allOv.latency.errorCount).toBe(0);
+      expect(allOv.latency.errorRate).toBe(0);
+      expect(allOv.latency.stageErrorCount).toBe(3);
+      expect(allOv.latency.apiErrorCount).toBe(4);
+
+      const html = renderTelemetryAdminHtml();
+      expect(html).toContain("'Reliability'");
+      expect(html).toContain('l.stageErrorCount');
+      expect(html).toContain('l.apiErrorCount');
+      expect(html).toContain('pct(l.errorRate)');
+    } finally {
+      sink.close();
+    }
+  });
+});

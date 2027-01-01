@@ -42,6 +42,7 @@ import {
   stripHoursModifiers,
 } from './dishExpander.js';
 import {
+  recordCacheLookup,
   recordSpan,
   recordStageBMetrics,
   recordTier0Signals,
@@ -1434,10 +1435,11 @@ export class LocalMenuIndex {
         if (!params.refresh) {
           const lruHit = this.getFromLru(cacheKey);
           if (lruHit) {
-            hydeText = lruHit.hydeText;
+            hydeText = needsHyde ? (lruHit.hydeText.trim() || null) : null;
             canonicalTitle = lruHit.canonicalTitle;
             queryVector = lruHit.queryVector;
             hydeCacheHit = true;
+            recordCacheLookup('hyde_cache', true);
             recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
               layer: 'lru',
               needsHyde,
@@ -1448,7 +1450,7 @@ export class LocalMenuIndex {
               config.hydeCacheTtlMs,
             );
             if (dbHit && dbHit.queryVector) {
-              hydeText = dbHit.hydeText;
+              hydeText = needsHyde ? (dbHit.hydeText.trim() || null) : null;
               canonicalTitle = dbHit.canonicalTitle;
               queryVector = dbHit.queryVector;
               hydeCacheHit = true;
@@ -1457,7 +1459,7 @@ export class LocalMenuIndex {
                 needsHyde,
               });
               this.setInLru(cacheKey, {
-                hydeText: dbHit.hydeText,
+                hydeText: hydeText ?? '',
                 canonicalTitle: dbHit.canonicalTitle,
                 modelId: dbHit.modelId,
                 queryVector: dbHit.queryVector,
@@ -1473,21 +1475,22 @@ export class LocalMenuIndex {
             const hydeStart = performance.now();
             const hydeWallStart = Date.now();
             const hydeRes = await this.hydeFn(embedQueryText, params.signal);
+            const generatedHydeText = hydeRes?.hydeText?.trim() || null;
             recordSpan(
               'tier0.hyde',
               performance.now() - hydeStart,
               params.signal?.aborted
                 ? 'aborted'
-                : hydeRes?.hydeText
+                : generatedHydeText
                   ? 'ok'
                   : 'error',
               { layer: 'bedrock', isVibe },
               hydeWallStart,
             );
-            if (hydeRes?.hydeText) {
-              hydeText = hydeRes.hydeText;
-              canonicalTitle = hydeRes.canonicalTitle;
-              textToEmbed = `${embedQueryText}. ${hydeRes.hydeText}`;
+            if (generatedHydeText) {
+              hydeText = generatedHydeText;
+              canonicalTitle = hydeRes?.canonicalTitle ?? null;
+              textToEmbed = `${embedQueryText}. ${generatedHydeText}`;
               usedBedrock = true;
             }
           }
@@ -1510,7 +1513,7 @@ export class LocalMenuIndex {
             if (emb && emb.vector.length > 0) {
               queryVector = emb.vector;
               usedBedrock = true;
-              const storedText = hydeText ?? embedQueryText;
+              const storedText = needsHyde && hydeText ? hydeText : '';
               this.setInLru(cacheKey, {
                 hydeText: storedText,
                 canonicalTitle,
@@ -1870,6 +1873,7 @@ export class LocalMenuIndex {
           if (hit) {
             verdictBySig.set(sigHash, hit);
             stageBCacheHits += 1;
+            recordCacheLookup('stage_b_verdicts', true);
           } else {
             missingAfterLru.push(sigHash);
           }
@@ -2022,7 +2026,7 @@ export class LocalMenuIndex {
     }
 
     recordTier0Signals({
-      hydeUsed: Boolean(hydeText),
+      hydeUsed: needsHyde && Boolean(hydeText),
       hydeCacheHit: needsHyde && hydeCacheHit,
       vectorUsed: usedVector,
       localIndexMs: performance.now() - start,

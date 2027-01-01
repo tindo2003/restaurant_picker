@@ -1026,6 +1026,40 @@ export class SqliteTelemetrySink implements TelemetrySink {
         .all(cutoff) as Array<{ ttfr_ms: number }>
     ).map((r) => r.ttfr_ms);
 
+    const joinedMockFilter = includeMock
+      ? ''
+      : 'AND (s.mock_mode IS NULL OR s.mock_mode = 0)';
+
+    const stageErrorCount = Number(
+      (
+        this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM pipeline_spans p
+             LEFT JOIN search_runs s ON s.search_id = p.search_id
+             WHERE p.started_at >= ?
+               AND p.status NOT IN ('ok', 'cache_hit', 'aborted')
+               ${joinedMockFilter}`,
+          )
+          .get(cutoff) as { cnt: number }
+      ).cnt ?? 0,
+    );
+
+    const apiErrorCount = Number(
+      (
+        this.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt
+             FROM api_usage_events a
+             LEFT JOIN search_runs s ON s.search_id = a.search_id
+             WHERE a.created_at >= ?
+               AND a.status NOT IN ('ok', 'cache_hit', 'aborted')
+               ${joinedMockFilter}`,
+          )
+          .get(cutoff) as { cnt: number }
+      ).cnt ?? 0,
+    );
+
     // Per-table cache hit breakdown (bounded to cache_breakdown_json only)
     const tableCacheTotals: Record<string, { hits: number; misses: number }> = {};
     const breakdownRows = this.db
@@ -1250,6 +1284,8 @@ export class SqliteTelemetrySink implements TelemetrySink {
         abortRate: rate(abortedCount, totalSearches),
         errorCount,
         errorRate: rate(errorCount, totalSearches),
+        stageErrorCount,
+        apiErrorCount,
       },
       cost: {
         totalCostUsd: Math.round(totalCostUsd * 1_000_000) / 1_000_000,
