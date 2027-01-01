@@ -7,6 +7,11 @@ import {
   getPinIconMetrics,
   isMapVisibleForViewport,
   isNonZeroSize,
+  isSameBoundsTarget,
+  isSameSize,
+  isValidBoundsTarget,
+  MAX_BOUNDS_RADIUS_MILES,
+  MAX_MERCATOR_LATITUDE,
   MOBILE_BREAKPOINT_PX,
   ORIGIN_TOUCH_TARGET_PX,
   PIN_TOUCH_TARGET_PX,
@@ -14,6 +19,7 @@ import {
   reduceContainerSize,
   type BoundsTarget,
   type ContainerSize,
+  type MapSizingController,
   type ResizeEventTargetLike,
   type ResizeObserverConstructorLike,
   type ResizeObserverLike,
@@ -240,13 +246,13 @@ describe('mapSizing (Issue #3: mobile visibility, resize observer, deferred fitB
     expect(onFitBounds).toHaveBeenCalledTimes(1);
     expect(controller.getState().isHidden).toBe(true);
 
-    // User switches back to "Map" tab again -> re-invalidates and re-fits bounds
+    // User switches back to "Map" tab again without changing search target ->
+    // invalidates size to restore tiles WITHOUT hijacking user pan/zoom via fitBounds
     containerSize = { width: 390, height: 523 };
     controller.scheduleSync();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(2);
-    expect(onFitBounds).toHaveBeenCalledTimes(2);
-    expect(onFitBounds).toHaveBeenLastCalledWith(SAN_JOSE_5MI);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
     controller.dispose();
   });
@@ -300,26 +306,26 @@ describe('mapSizing (Issue #3: mobile visibility, resize observer, deferred fitB
     expect(onFitBounds).toHaveBeenCalledTimes(1);
     expect(controller.getState().isHidden).toBe(true);
 
-    // User switches to 'map' tab at 390px (390x523) -> restores cleanly
+    // User switches to 'map' tab at 390px (390x523) -> invalidates size without re-fitting unchanged target
     expect(isMapVisibleForViewport(390, 'map')).toBe(true);
     size = { width: 390, height: 523 };
     controller.scheduleSync();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(2);
-    expect(onFitBounds).toHaveBeenCalledTimes(2);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
-    // Case B: Resize 390 -> 1280 -> 390 while visible on 'map' tab
+    // Case B: Resize 390 -> 1280 -> 390 while visible on 'map' tab -> invalidateSize only (preserves pan/zoom)
     size = { width: 540, height: 733 };
     ro.triggerAll();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(3);
-    expect(onFitBounds).toHaveBeenCalledTimes(3);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
     size = { width: 390, height: 523 };
     ro.triggerAll();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(4);
-    expect(onFitBounds).toHaveBeenCalledTimes(4);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
     cleanup();
   });
@@ -370,7 +376,7 @@ describe('mapSizing (Issue #3: mobile visibility, resize observer, deferred fitB
     controller.dispose();
   });
 
-  it('4. calls invalidateSize and re-fits bounds on resize while already visible, and no-ops when size is unchanged', () => {
+  it('4. calls invalidateSize ONLY (never hijacking pan/zoom via fitBounds) on visible resize, and no-ops when size is unchanged', () => {
     const raf = createFakeRaf();
     let size: ContainerSize = { width: 500, height: 700 };
     const onInvalidateSize = vi.fn();
@@ -388,25 +394,24 @@ describe('mapSizing (Issue #3: mobile visibility, resize observer, deferred fitB
     expect(onFitBounds).toHaveBeenCalledTimes(1);
     expect(onInvalidateSize).toHaveBeenCalledTimes(0);
 
-    // Duplicate sync with identical size is a no-op (does not hijack user pan/zoom)
+    // Duplicate sync with identical size is a no-op
     controller.scheduleSync();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(0);
     expect(onFitBounds).toHaveBeenCalledTimes(1);
 
-    // Container resizes while visible (e.g., mobile address bar collapse or split-pane resize)
+    // Container resizes while visible (split-pane resize) -> invalidateSize ONLY
     size = { width: 500, height: 640 };
     controller.scheduleSync();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(1);
-    expect(onFitBounds).toHaveBeenCalledTimes(2);
-    expect(onFitBounds).toHaveBeenLastCalledWith(SAN_JOSE_5MI);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
     // Another identical sync is again a no-op
     controller.scheduleSync();
     raf.flushAll();
     expect(onInvalidateSize).toHaveBeenCalledTimes(1);
-    expect(onFitBounds).toHaveBeenCalledTimes(2);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
 
     controller.dispose();
   });
@@ -633,5 +638,514 @@ describe('mapSizing (Issue #3: mobile visibility, resize observer, deferred fitB
     ]);
     expect(originIcon.tooltipAnchor[0]).toBe(0);
     expect(originIcon.tooltipAnchor[1]).toBeLessThan(-(originIcon.dotSize / 2));
+  });
+
+  it('9. preserves user pan/zoom across mobile 62dvh address-bar height jitter (invalidateSize only, zero fitBounds)', () => {
+    const raf = createFakeRaf();
+    let size: ContainerSize = { width: 390, height: 480 };
+    const onInvalidateSize = vi.fn();
+    const onFitBounds = vi.fn();
+
+    const controller = createMapSizingController({
+      getContainerSize: () => size,
+      onInvalidateSize,
+      onFitBounds,
+      requestFrame: raf.requestFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    controller.setBoundsTarget(SAN_JOSE_5MI);
+    expect(onInvalidateSize).toHaveBeenCalledTimes(0);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    // Simulated iOS/Android 62dvh address-bar expansion/collapse sequence
+    for (const height of [481, 495, 520, 480]) {
+      size = { width: 390, height };
+      controller.scheduleSync();
+      raf.flushAll();
+    }
+
+    expect(onInvalidateSize).toHaveBeenCalledTimes(4);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+    expect(controller.getState().lastSize).toEqual({ width: 390, height: 480 });
+
+    controller.dispose();
+  });
+
+  it('10. ignores subpixel float jitter (< 1px) without triggering spurious invalidateSize or loops', () => {
+    expect(
+      isSameSize(
+        { width: 389.5, height: 520.25 },
+        { width: 389.4, height: 520.25 },
+      ),
+    ).toBe(true);
+    expect(
+      isSameSize(
+        { width: 389.5, height: 520.25 },
+        { width: 390.5, height: 520.25 },
+      ),
+    ).toBe(false);
+    expect(
+      isSameSize({ width: 0.5, height: 500 }, { width: 0, height: 0 }),
+    ).toBe(false);
+
+    const raf = createFakeRaf();
+    let size: ContainerSize = { width: 389.5, height: 520.25 };
+    const onInvalidateSize = vi.fn();
+    const onFitBounds = vi.fn();
+
+    const controller = createMapSizingController({
+      getContainerSize: () => size,
+      onInvalidateSize,
+      onFitBounds,
+      requestFrame: raf.requestFrame,
+      cancelFrame: raf.cancelFrame,
+    });
+
+    controller.setBoundsTarget(SAN_JOSE_5MI);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    // Alternating subpixel jitter 20 times must produce zero invalidateSize calls
+    for (let i = 0; i < 20; i += 1) {
+      size = { width: i % 2 === 0 ? 389.4 : 389.5, height: 520.25 };
+      controller.scheduleSync();
+      raf.flushAll();
+    }
+    expect(onInvalidateSize).toHaveBeenCalledTimes(0);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    // Genuine >= 1px resize still invalidates size cleanly
+    size = { width: 391, height: 520.25 };
+    controller.scheduleSync();
+    raf.flushAll();
+    expect(onInvalidateSize).toHaveBeenCalledTimes(1);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+  });
+
+  it('11. validates BoundsTarget and deduplicates identical targets via isSameBoundsTarget', () => {
+    expect(isValidBoundsTarget(SAN_JOSE_5MI)).toBe(true);
+    expect(
+      isValidBoundsTarget({
+        centerLat: MAX_MERCATOR_LATITUDE,
+        centerLng: -180,
+        radiusMiles: MAX_BOUNDS_RADIUS_MILES,
+      }),
+    ).toBe(true);
+
+    const invalidTargets: BoundsTarget[] = [
+      { centerLat: Number.NaN, centerLng: -121.88, radiusMiles: 5 },
+      { centerLat: 37.33, centerLng: Number.NaN, radiusMiles: 5 },
+      { centerLat: 37.33, centerLng: -121.88, radiusMiles: Number.NaN },
+      { centerLat: 37.33, centerLng: -121.88, radiusMiles: Number.POSITIVE_INFINITY },
+      { centerLat: 37.33, centerLng: -121.88, radiusMiles: 0 },
+      { centerLat: 37.33, centerLng: -121.88, radiusMiles: -5 },
+      { centerLat: 37.33, centerLng: -121.88, radiusMiles: MAX_BOUNDS_RADIUS_MILES + 1 },
+      { centerLat: 90, centerLng: 0, radiusMiles: 5 },
+      { centerLat: -85.5, centerLng: 0, radiusMiles: 5 },
+      { centerLat: 37.33, centerLng: 181, radiusMiles: 5 },
+    ];
+    for (const bad of invalidTargets) {
+      expect(isValidBoundsTarget(bad)).toBe(false);
+    }
+
+    let size: ContainerSize = { width: 420, height: 540 };
+    const onInvalidateSize = vi.fn();
+    const onFitBounds = vi.fn();
+
+    const controller = createMapSizingController({
+      getContainerSize: () => size,
+      onInvalidateSize,
+      onFitBounds,
+    });
+
+    // Valid target fits once
+    controller.setBoundsTarget(SAN_JOSE_5MI);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+    expect(controller.getState().boundsTarget).toEqual(SAN_JOSE_5MI);
+
+    // Invalid targets are ignored without clobbering stored target or calling onFitBounds
+    for (const bad of invalidTargets) {
+      const action = controller.setBoundsTarget(bad);
+      expect(action).toEqual({
+        shouldInvalidateSize: false,
+        fitBoundsTarget: null,
+      });
+    }
+    expect(controller.getState().boundsTarget).toEqual(SAN_JOSE_5MI);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    // Identical target repeated 3x while visible is deduplicated
+    expect(isSameBoundsTarget(SAN_JOSE_5MI, { ...SAN_JOSE_5MI })).toBe(true);
+    controller.setBoundsTarget({ ...SAN_JOSE_5MI });
+    controller.setBoundsTarget({ ...SAN_JOSE_5MI });
+    expect(onInvalidateSize).toHaveBeenCalledTimes(0);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    // Hide container, re-pass identical target -> must NOT flip needsFitBounds back to true
+    size = { width: 0, height: 0 };
+    controller.syncNow();
+    expect(controller.getState().isHidden).toBe(true);
+    expect(controller.getState().needsFitBounds).toBe(false);
+
+    controller.setBoundsTarget({ ...SAN_JOSE_5MI });
+    expect(controller.getState().needsFitBounds).toBe(false);
+
+    // Reveal container and call setBoundsTarget with identical target before syncNow ->
+    // runs invalidateSize without redundant fitBounds
+    size = { width: 420, height: 540 };
+    const revealAction = controller.setBoundsTarget({ ...SAN_JOSE_5MI });
+    expect(revealAction).toEqual({
+      shouldInvalidateSize: true,
+      fitBoundsTarget: null,
+    });
+    expect(onInvalidateSize).toHaveBeenCalledTimes(1);
+    expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+    controller.dispose();
+  });
+
+  it('12. guards re-entrancy, disposal, container collapse, and exceptions in createMapSizingController', () => {
+    // 12A: onInvalidateSize calls dispose() -> never invokes onFitBounds post-dispose
+    {
+      let size: ContainerSize = { width: 0, height: 0 };
+      const events: string[] = [];
+      let controller!: MapSizingController;
+      controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize: () => {
+          events.push('invalidateSize->dispose');
+          controller.dispose();
+        },
+        onFitBounds: () => {
+          events.push('fitBounds_AFTER_DISPOSE');
+        },
+      });
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      controller.syncNow();
+      expect(events).toEqual(['invalidateSize->dispose']);
+    }
+
+    // 12B: onInvalidateSize calls setBoundsTarget(newTarget) -> newer target is not clobbered by stale target
+    {
+      let size: ContainerSize = { width: 0, height: 0 };
+      const events: string[] = [];
+      let controller!: MapSizingController;
+      controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize: () => {
+          events.push('invalidateSize');
+          controller.setBoundsTarget(SAN_FRANCISCO_10MI);
+        },
+        onFitBounds: (target) => {
+          events.push(`fitBounds:${target.radiusMiles}`);
+        },
+      });
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      controller.syncNow();
+      expect(events).toEqual(['invalidateSize', 'fitBounds:10']);
+      expect(controller.getState().boundsTarget).toEqual(SAN_FRANCISCO_10MI);
+      controller.dispose();
+    }
+
+    // 12C: onInvalidateSize collapses container to 0x0 -> never calls onFitBounds on 0x0, retries on reveal
+    {
+      let size: ContainerSize = { width: 0, height: 0 };
+      const events: string[] = [];
+      let collapseOnce = true;
+      const controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize: () => {
+          events.push(`invalidateSize@${size.width}x${size.height}`);
+          if (collapseOnce) {
+            collapseOnce = false;
+            size = { width: 0, height: 0 };
+          }
+        },
+        onFitBounds: (target) => {
+          events.push(`fitBounds:${target.radiusMiles}@${size.width}x${size.height}`);
+        },
+      });
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      controller.syncNow();
+      expect(events).toEqual(['invalidateSize@390x520']);
+      expect(controller.getState()).toMatchObject({
+        isHidden: true,
+        needsFitBounds: true,
+        lastSize: { width: 0, height: 0 },
+      });
+
+      // Next reveal retries cleanly
+      size = { width: 390, height: 520 };
+      controller.syncNow();
+      expect(events).toEqual([
+        'invalidateSize@390x520',
+        'invalidateSize@390x520',
+        'fitBounds:5@390x520',
+      ]);
+      controller.dispose();
+    }
+
+    // 12D: synchronous rAF fallback + re-entrant size change -> fits bounds ONCE at final size
+    {
+      let size: ContainerSize = { width: 0, height: 0 };
+      const events: string[] = [];
+      let resizeOnce = true;
+      let controller!: MapSizingController;
+      controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize: () => {
+          events.push(`invalidateSize@${size.width}x${size.height}`);
+          if (resizeOnce) {
+            resizeOnce = false;
+            size = { width: 375, height: 520 };
+            controller.scheduleSync();
+          }
+        },
+        onFitBounds: (target) => {
+          events.push(`fitBounds:${target.radiusMiles}@${size.width}x${size.height}`);
+        },
+        requestFrame: (cb) => {
+          cb();
+          return 0;
+        },
+      });
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      controller.syncNow();
+      expect(events).toEqual([
+        'invalidateSize@390x520',
+        'invalidateSize@375x520',
+        'fitBounds:5@375x520',
+      ]);
+      expect(controller.getState().needsFitBounds).toBe(false);
+      controller.dispose();
+    }
+
+    // 12E: transient throw in onInvalidateSize preserves isHidden & needsFitBounds for retry
+    {
+      let size: ContainerSize = { width: 0, height: 0 };
+      let shouldThrow = true;
+      const onInvalidateSize = vi.fn(() => {
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error('transient invalidateSize failure');
+        }
+      });
+      const onFitBounds = vi.fn();
+      const controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize,
+        onFitBounds,
+      });
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      expect(() => controller.syncNow()).toThrow('transient invalidateSize failure');
+      expect(controller.getState()).toMatchObject({
+        isHidden: true,
+        needsFitBounds: true,
+        lastSize: { width: 0, height: 0 },
+      });
+      expect(onFitBounds).not.toHaveBeenCalled();
+
+      // Retry succeeds cleanly
+      controller.syncNow();
+      expect(onInvalidateSize).toHaveBeenCalledTimes(2);
+      expect(onFitBounds).toHaveBeenCalledTimes(1);
+      expect(onFitBounds).toHaveBeenCalledWith(SAN_JOSE_5MI);
+      expect(controller.getState().needsFitBounds).toBe(false);
+      controller.dispose();
+    }
+
+    // 12F: transient throw in onFitBounds restores needsFitBounds: true for retry
+    {
+      const size: ContainerSize = { width: 390, height: 520 };
+      let shouldThrow = true;
+      const onFitBounds = vi.fn(() => {
+        if (shouldThrow) {
+          shouldThrow = false;
+          throw new Error('transient fitBounds failure');
+        }
+      });
+      const controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize: vi.fn(),
+        onFitBounds,
+      });
+
+      expect(() => controller.setBoundsTarget(SAN_JOSE_5MI)).toThrow(
+        'transient fitBounds failure',
+      );
+      expect(controller.getState().needsFitBounds).toBe(true);
+
+      controller.syncNow();
+      expect(onFitBounds).toHaveBeenCalledTimes(2);
+      expect(controller.getState().needsFitBounds).toBe(false);
+      controller.dispose();
+    }
+
+    // 12G: isVisible() returns false after dispose() without calling getContainerSize()
+    {
+      let sizeCalls = 0;
+      const controller = createMapSizingController({
+        getContainerSize: () => {
+          sizeCalls += 1;
+          return { width: 390, height: 520 };
+        },
+        onInvalidateSize: vi.fn(),
+        onFitBounds: vi.fn(),
+      });
+      expect(sizeCalls).toBe(1);
+      expect(controller.isVisible()).toBe(true);
+      expect(sizeCalls).toBe(2);
+
+      controller.dispose();
+      expect(controller.isVisible()).toBe(false);
+      expect(sizeCalls).toBe(2);
+    }
+  });
+
+  it('13. falls back cleanly when ResizeObserver throws and suppresses post-cleanup callbacks', () => {
+    // 13A: Throwing ResizeObserver constructor still binds window listeners
+    {
+      const raf = createFakeRaf();
+      const win = createMockWindowTarget();
+      let size: ContainerSize = { width: 0, height: 0 };
+      const onInvalidateSize = vi.fn();
+      const onFitBounds = vi.fn();
+
+      const ThrowingCtor = class {
+        constructor() {
+          throw new Error('ResizeObserver blocked in sandbox');
+        }
+        observe(): void {}
+        disconnect(): void {}
+      } as unknown as ResizeObserverConstructorLike<{ id: string }>;
+
+      const controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize,
+        onFitBounds,
+        requestFrame: raf.requestFrame,
+        cancelFrame: raf.cancelFrame,
+      });
+
+      const cleanup = bindMapResizeLifecycle(controller, {
+        container: { id: 'map' },
+        ResizeObserverCtor: ThrowingCtor,
+        windowTarget: win,
+      });
+
+      expect(win.listenerCount('resize')).toBe(1);
+      expect(win.listenerCount('orientationchange')).toBe(1);
+
+      controller.setBoundsTarget(SAN_JOSE_5MI);
+      size = { width: 390, height: 520 };
+      win.emit('resize');
+      raf.flushAll();
+
+      expect(onInvalidateSize).toHaveBeenCalledTimes(1);
+      expect(onFitBounds).toHaveBeenCalledTimes(1);
+
+      cleanup();
+      expect(win.listenerCount('resize')).toBe(0);
+      expect(win.listenerCount('orientationchange')).toBe(0);
+    }
+
+    // 13B: Throwing ResizeObserver.observe() disconnects observer and falls back to window listeners
+    {
+      const raf = createFakeRaf();
+      const win = createMockWindowTarget();
+      let size: ContainerSize = { width: 0, height: 0 };
+      const disconnectSpy = vi.fn();
+      const onInvalidateSize = vi.fn();
+      const onFitBounds = vi.fn();
+
+      class ThrowingObserveRO implements ResizeObserverLike<{ id: string }> {
+        observe(): void {
+          throw new TypeError('observe failed');
+        }
+        disconnect(): void {
+          disconnectSpy();
+        }
+      }
+
+      const controller = createMapSizingController({
+        getContainerSize: () => size,
+        onInvalidateSize,
+        onFitBounds,
+        requestFrame: raf.requestFrame,
+        cancelFrame: raf.cancelFrame,
+      });
+
+      const cleanup = bindMapResizeLifecycle(controller, {
+        container: { id: 'map' },
+        ResizeObserverCtor: ThrowingObserveRO,
+        windowTarget: win,
+      });
+
+      expect(disconnectSpy).toHaveBeenCalledTimes(1);
+      expect(win.listenerCount('resize')).toBe(1);
+      expect(win.listenerCount('orientationchange')).toBe(1);
+
+      controller.setBoundsTarget(SAN_FRANCISCO_10MI);
+      size = { width: 844, height: 390 };
+      win.emit('orientationchange');
+      raf.flushAll();
+
+      expect(onInvalidateSize).toHaveBeenCalledTimes(1);
+      expect(onFitBounds).toHaveBeenCalledWith(SAN_FRANCISCO_10MI);
+
+      cleanup();
+    }
+
+    // 13C: Late ResizeObserver callback after cleanup() does NOT call controller.scheduleSync()
+    {
+      let capturedCallback: (() => void) | null = null;
+      class CapturingRO implements ResizeObserverLike<{ id: string }> {
+        constructor(cb: () => void) {
+          capturedCallback = cb;
+        }
+        observe(): void {}
+        disconnect(): void {
+          throw new Error('disconnect error ignored');
+        }
+      }
+
+      const scheduleSync = vi.fn();
+      const dispose = vi.fn();
+      const spyController: MapSizingController = {
+        setBoundsTarget: vi.fn(),
+        scheduleSync,
+        syncNow: vi.fn(),
+        getState: vi.fn(),
+        isVisible: vi.fn(),
+        dispose,
+      };
+      const win = createMockWindowTarget();
+
+      const cleanup = bindMapResizeLifecycle(spyController, {
+        container: { id: 'map' },
+        ResizeObserverCtor: CapturingRO,
+        windowTarget: win,
+      });
+
+      expect(capturedCallback).not.toBeNull();
+      capturedCallback!();
+      expect(scheduleSync).toHaveBeenCalledTimes(1);
+
+      // Cleanup swallows disconnect error and removes window listeners + disposes controller
+      expect(() => cleanup()).not.toThrow();
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(win.listenerCount('resize')).toBe(0);
+
+      // Late ResizeObserver callback post-cleanup is suppressed before reaching controller
+      capturedCallback!();
+      expect(scheduleSync).toHaveBeenCalledTimes(1);
+    }
   });
 });

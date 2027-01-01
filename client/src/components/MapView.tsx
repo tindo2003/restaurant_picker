@@ -7,6 +7,8 @@ import {
   getOriginIconMetrics,
   getPinIconMetrics,
   isNonZeroSize,
+  isValidBoundsTarget,
+  MAX_MERCATOR_LATITUDE,
   type MapSizingController,
   type MobileView,
 } from '../utils/mapSizing';
@@ -103,8 +105,17 @@ export function MapView({
     const container = containerRef.current;
     if (!container || mapRef.current) return;
 
+    const initialCenter: [number, number] =
+      Number.isFinite(centerLat) &&
+      Math.abs(centerLat) <= MAX_MERCATOR_LATITUDE &&
+      Number.isFinite(centerLng) &&
+      centerLng >= -180 &&
+      centerLng <= 180
+        ? [centerLat, centerLng]
+        : [37.3382, -121.8863];
+
     const map = L.map(container, {
-      center: [centerLat, centerLng],
+      center: initialCenter,
       zoom: 12,
       zoomControl: true,
     });
@@ -126,17 +137,27 @@ export function MapView({
         map.invalidateSize({ animate: false });
       },
       onFitBounds: (target) => {
+        if (!isValidBoundsTarget(target)) return;
         const radiusMeters = target.radiusMiles * 1609.344;
         const bounds = L.latLng(target.centerLat, target.centerLng).toBounds(
           radiusMeters * 2,
         );
-        if (bounds.isValid()) {
-          map.fitBounds(bounds, {
-            padding: [24, 24],
-            maxZoom: 14,
-            animate: false,
-          });
+        if (!bounds.isValid()) return;
+        const sw = bounds.getSouthWest();
+        const ne = bounds.getNorthEast();
+        if (
+          !Number.isFinite(sw.lat) ||
+          !Number.isFinite(sw.lng) ||
+          !Number.isFinite(ne.lat) ||
+          !Number.isFinite(ne.lng)
+        ) {
+          return;
         }
+        map.fitBounds(bounds, {
+          padding: [24, 24],
+          maxZoom: 14,
+          animate: false,
+        });
       },
     });
 
@@ -161,6 +182,9 @@ export function MapView({
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
+
+    const target = { centerLat, centerLng, radiusMiles };
+    if (!isValidBoundsTarget(target)) return;
 
     const radiusMeters = radiusMiles * 1609.344;
 
@@ -189,11 +213,7 @@ export function MapView({
         .addTo(map);
     }
 
-    sizingControllerRef.current?.setBoundsTarget({
-      centerLat,
-      centerLng,
-      radiusMiles,
-    });
+    sizingControllerRef.current?.setBoundsTarget(target);
   }, [centerLat, centerLng, radiusMiles]);
 
   useEffect(() => {
@@ -211,6 +231,14 @@ export function MapView({
 
     const currentSelected = selectedPlaceIdRef.current;
     for (const r of restaurants) {
+      if (
+        markersRef.current.has(r.placeId) ||
+        !Number.isFinite(r.lat) ||
+        !Number.isFinite(r.lng)
+      ) {
+        continue;
+      }
+
       const isSelected = r.placeId === currentSelected;
       const marker = L.marker([r.lat, r.lng], {
         icon: createPinIcon(r.evidence.tier, isSelected),
@@ -266,7 +294,10 @@ export function MapView({
         height: container.clientHeight,
       });
 
-    if (!containerVisible) return;
+    if (!containerVisible) {
+      map.closePopup();
+      return;
+    }
 
     if (!selectedPlaceId) {
       map.closePopup();
@@ -277,6 +308,8 @@ export function MapView({
     if (record) {
       map.panTo(record.marker.getLatLng(), { animate: true });
       record.marker.openPopup();
+    } else {
+      map.closePopup();
     }
   }, [selectedPlaceId]);
 

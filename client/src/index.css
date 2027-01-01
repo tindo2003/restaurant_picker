@@ -367,6 +367,8 @@ a:focus-visible {
   font-family: var(--font-sans);
 }
 
+.leaflet-marker-icon.dishmap-pin-wrapper,
+.leaflet-marker-icon.dishmap-origin-wrapper,
 .dishmap-pin-wrapper,
 .dishmap-origin-wrapper {
   background: transparent;
@@ -376,6 +378,7 @@ a:focus-visible {
   justify-content: center;
 }
 
+.leaflet-marker-icon.dishmap-pin-wrapper,
 .dishmap-pin-wrapper {
   cursor: pointer;
 }

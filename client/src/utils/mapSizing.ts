@@ -1,6 +1,8 @@
 export const MOBILE_BREAKPOINT_PX = 1024;
 export const PIN_TOUCH_TARGET_PX = 44;
 export const ORIGIN_TOUCH_TARGET_PX = 36;
+export const MAX_MERCATOR_LATITUDE = 85.051129;
+export const MAX_BOUNDS_RADIUS_MILES = 12500;
 
 export type MobileView = 'list' | 'map';
 
@@ -101,7 +103,29 @@ export function isNonZeroSize(size: ContainerSize): boolean {
 }
 
 export function isSameSize(a: ContainerSize, b: ContainerSize): boolean {
-  return a.width === b.width && a.height === b.height;
+  const aValid = isNonZeroSize(a);
+  const bValid = isNonZeroSize(b);
+  if (!aValid && !bValid) return true;
+  if (aValid !== bValid) return false;
+  return (
+    Math.abs(a.width - b.width) < 1 && Math.abs(a.height - b.height) < 1
+  );
+}
+
+export function isValidBoundsTarget(
+  target: BoundsTarget | null | undefined,
+): target is BoundsTarget {
+  if (!target) return false;
+  return (
+    Number.isFinite(target.centerLat) &&
+    Math.abs(target.centerLat) <= MAX_MERCATOR_LATITUDE &&
+    Number.isFinite(target.centerLng) &&
+    target.centerLng >= -180 &&
+    target.centerLng <= 180 &&
+    Number.isFinite(target.radiusMiles) &&
+    target.radiusMiles > 0 &&
+    target.radiusMiles <= MAX_BOUNDS_RADIUS_MILES
+  );
 }
 
 export function isSameBoundsTarget(
@@ -195,12 +219,23 @@ export function reduceBoundsTarget(
   target: BoundsTarget,
   currentSize: ContainerSize,
 ): { state: MapSizingState; action: MapSizingAction } {
+  if (!isValidBoundsTarget(target)) {
+    return {
+      state,
+      action: {
+        shouldInvalidateSize: false,
+        fitBoundsTarget: null,
+      },
+    };
+  }
+
   const normalized = normalizeSize(currentSize);
   const nextTarget: BoundsTarget = {
     centerLat: target.centerLat,
     centerLng: target.centerLng,
     radiusMiles: target.radiusMiles,
   };
+  const sameTarget = isSameBoundsTarget(state.boundsTarget, nextTarget);
 
   if (!isNonZeroSize(normalized)) {
     return {
@@ -208,7 +243,7 @@ export function reduceBoundsTarget(
         lastSize: { width: 0, height: 0 },
         isHidden: true,
         boundsTarget: nextTarget,
-        needsFitBounds: true,
+        needsFitBounds: sameTarget ? state.needsFitBounds : true,
       },
       action: {
         shouldInvalidateSize: false,
@@ -219,17 +254,18 @@ export function reduceBoundsTarget(
 
   const shouldInvalidateSize =
     state.isHidden || !isSameSize(state.lastSize, normalized);
+  const shouldFitBounds = !sameTarget || state.needsFitBounds;
 
   return {
     state: {
-      lastSize: normalized,
+      lastSize: shouldInvalidateSize ? normalized : state.lastSize,
       isHidden: false,
       boundsTarget: nextTarget,
       needsFitBounds: false,
     },
     action: {
       shouldInvalidateSize,
-      fitBoundsTarget: nextTarget,
+      fitBoundsTarget: shouldFitBounds ? nextTarget : null,
     },
   };
 }
@@ -237,6 +273,10 @@ export function reduceBoundsTarget(
 /**
  * Pure state transition when container size or visibility is re-checked
  * (ResizeObserver, window resize, orientationchange, or mobile tab toggle).
+ *
+ * Only fits bounds when a bounds target is still pending (needsFitBounds === true),
+ * so visible resizes (including mobile 62dvh address-bar jitter) and Map -> Dishes -> Map
+ * toggles without target changes call invalidateSize alone and preserve user pan/zoom.
  */
 export function reduceContainerSize(
   state: MapSizingState,
@@ -262,13 +302,12 @@ export function reduceContainerSize(
   const sizeChanged = !state.isHidden && !isSameSize(state.lastSize, normalized);
   const shouldInvalidateSize = becameVisible || sizeChanged;
   const shouldFitBounds =
-    state.boundsTarget !== null &&
-    (state.needsFitBounds || becameVisible || sizeChanged);
+    isValidBoundsTarget(state.boundsTarget) && state.needsFitBounds;
 
   return {
     state: {
       ...state,
-      lastSize: normalized,
+      lastSize: shouldInvalidateSize ? normalized : state.lastSize,
       isHidden: false,
       needsFitBounds: shouldFitBounds ? false : state.needsFitBounds,
     },
@@ -310,34 +349,103 @@ export function createMapSizingController(
   let state = createMapSizingState(getContainerSize());
   let pendingFrameId: number | null = null;
   let disposed = false;
+  let revision = 0;
 
-  function executeAction(action: MapSizingAction): void {
+  function runTransition(
+    prevState: MapSizingState,
+    nextState: MapSizingState,
+    action: MapSizingAction,
+  ): MapSizingAction {
+    revision += 1;
+    const actionRevision = revision;
+
+    // Keep needsFitBounds true until onInvalidateSize() completes so a re-entrant
+    // syncNow() inside onInvalidateSize() still knows bounds have not been fitted yet.
+    state =
+      action.shouldInvalidateSize && action.fitBoundsTarget !== null
+        ? { ...nextState, needsFitBounds: true }
+        : nextState;
+
     if (action.shouldInvalidateSize) {
-      onInvalidateSize();
+      try {
+        onInvalidateSize();
+      } catch (err) {
+        if (!disposed && revision === actionRevision) {
+          state = {
+            lastSize: { ...prevState.lastSize },
+            isHidden: prevState.isHidden,
+            boundsTarget: nextState.boundsTarget
+              ? { ...nextState.boundsTarget }
+              : null,
+            needsFitBounds:
+              prevState.needsFitBounds || action.fitBoundsTarget !== null,
+          };
+        }
+        throw err;
+      }
     }
+
     if (action.fitBoundsTarget) {
-      onFitBounds(action.fitBoundsTarget);
+      if (disposed || revision !== actionRevision) {
+        return {
+          shouldInvalidateSize: action.shouldInvalidateSize,
+          fitBoundsTarget: null,
+        };
+      }
+
+      if (action.shouldInvalidateSize) {
+        const liveSize = getContainerSize();
+        if (!isNonZeroSize(liveSize)) {
+          revision += 1;
+          state = {
+            ...state,
+            lastSize: { width: 0, height: 0 },
+            isHidden: true,
+            needsFitBounds: true,
+          };
+          return {
+            shouldInvalidateSize: action.shouldInvalidateSize,
+            fitBoundsTarget: null,
+          };
+        }
+        state = {
+          ...state,
+          needsFitBounds: false,
+        };
+      }
+
+      try {
+        onFitBounds(action.fitBoundsTarget);
+      } catch (err) {
+        if (!disposed && revision === actionRevision) {
+          state = {
+            ...state,
+            needsFitBounds: true,
+          };
+        }
+        throw err;
+      }
     }
+
+    return action;
   }
 
   function syncNow(): MapSizingAction {
     if (disposed) {
       return { shouldInvalidateSize: false, fitBoundsTarget: null };
     }
-    const result = reduceContainerSize(state, getContainerSize());
-    state = result.state;
-    executeAction(result.action);
-    return result.action;
+    const prevState = state;
+    const result = reduceContainerSize(prevState, getContainerSize());
+    return runTransition(prevState, result.state, result.action);
   }
 
   function setBoundsTarget(target: BoundsTarget): MapSizingAction {
-    if (disposed) {
+    if (disposed || !isValidBoundsTarget(target)) {
       return { shouldInvalidateSize: false, fitBoundsTarget: null };
     }
-    const result = reduceBoundsTarget(state, target, getContainerSize());
-    state = result.state;
-    executeAction(result.action);
-    return result.action;
+    const prevState = state;
+    const result = reduceBoundsTarget(prevState, target, getContainerSize());
+    return runTransition(prevState, result.state, result.action);
   }
 
   function scheduleSync(): void {
@@ -357,6 +465,7 @@ export function createMapSizingController(
   function dispose(): void {
     if (disposed) return;
     disposed = true;
+    revision += 1;
     if (pendingFrameId !== null) {
       const id = pendingFrameId;
       pendingFrameId = null;
@@ -374,7 +483,7 @@ export function createMapSizingController(
       boundsTarget: state.boundsTarget ? { ...state.boundsTarget } : null,
       needsFitBounds: state.needsFitBounds,
     }),
-    isVisible: () => isNonZeroSize(getContainerSize()),
+    isVisible: () => !disposed && isNonZeroSize(getContainerSize()),
     dispose,
   };
 }
@@ -419,24 +528,39 @@ export function bindMapResizeLifecycle<TContainer = unknown>(
       ? options.windowTarget
       : getDefaultWindowTarget();
 
+  let cleanedUp = false;
+
   const handleResize = () => {
+    if (cleanedUp) return;
     controller.scheduleSync();
   };
 
   let observer: ResizeObserverLike<TContainer> | null = null;
   if (ObserverCtor && container !== null) {
-    observer = new ObserverCtor(handleResize);
-    observer.observe(container);
+    try {
+      observer = new ObserverCtor(handleResize);
+      observer.observe(container);
+    } catch {
+      try {
+        observer?.disconnect();
+      } catch {
+        // Ignore cleanup errors from a partially initialized ResizeObserver
+      }
+      observer = null;
+    }
   }
 
   windowTarget?.addEventListener('resize', handleResize);
   windowTarget?.addEventListener('orientationchange', handleResize);
 
-  let cleanedUp = false;
   return () => {
     if (cleanedUp) return;
     cleanedUp = true;
-    observer?.disconnect();
+    try {
+      observer?.disconnect();
+    } catch {
+      // Ignore ResizeObserver disconnect errors during teardown
+    }
     windowTarget?.removeEventListener('resize', handleResize);
     windowTarget?.removeEventListener('orientationchange', handleResize);
     controller.dispose();
