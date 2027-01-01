@@ -154,11 +154,11 @@ async function crawlSingleRestaurant(
     text: string;
     cachePath?: string;
     pageCount?: number;
-  }) => {
+  }): boolean => {
     const cleaned = params.text.trim();
-    if (cleaned.length < 80) return;
+    if (cleaned.length < 80) return false;
     // Never persist pure Linktree hub text as a menu snapshot (we follow its child links instead)
-    if (params.sourceType === 'link_hub') return;
+    if (params.sourceType === 'link_hub') return false;
     store.upsertSnapshot({
       restaurant_id: restaurant.id,
       source_url: params.sourceUrl,
@@ -171,6 +171,7 @@ async function crawlSingleRestaurant(
     });
     snapshotsSaved++;
     tiersUsed.add(params.tier);
+    return true;
   };
 
   const visitedUrls = new Set<string>();
@@ -241,7 +242,7 @@ async function crawlSingleRestaurant(
 
       const applyCloudOutcome = (
         cloudRes: PlaywrightFetchOutcome,
-        isLinkHubPage: boolean,
+        targetUrl: string,
       ) => {
         if (!cloudBrowserProvider) return;
         finalUrl = cloudRes.finalUrl;
@@ -249,28 +250,39 @@ async function crawlSingleRestaurant(
         htmlForDiscovery = cloudRes.html || htmlForDiscovery;
         pwDiscoveredLinks.push(...cloudRes.discoveredMenuUrls);
 
-        if (cloudRes.interceptedMenuJsonText.length >= 250) {
-          saveSnapshot({
-            sourceUrl: finalUrl,
-            sourceType: classifyHostSourceType(finalUrl),
-            tier: cloudBrowserProvider.jsonTier,
-            text: cloudRes.interceptedMenuJsonText,
-          });
-          capturedCleanText = true;
-          usedCloudRecovery = true;
+        const isLinkHubPage = isLinkHubUrl(targetUrl) || isLinkHubUrl(finalUrl);
+        const finalSourceType: HostSourceType = isLinkHubPage
+          ? 'link_hub'
+          : classifyHostSourceType(finalUrl);
+
+        if (!isLinkHubPage && cloudRes.interceptedMenuJsonText.length >= 250) {
+          if (
+            saveSnapshot({
+              sourceUrl: finalUrl,
+              sourceType: finalSourceType,
+              tier: cloudBrowserProvider.jsonTier,
+              text: cloudRes.interceptedMenuJsonText,
+            })
+          ) {
+            capturedCleanText = true;
+            usedCloudRecovery = true;
+          }
         } else if (
           !isLinkHubPage &&
           (textLooksLikeMenu(cloudRes.renderedText) ||
             cloudRes.renderedText.length >= 250)
         ) {
-          saveSnapshot({
-            sourceUrl: finalUrl,
-            sourceType: classifyHostSourceType(finalUrl),
-            tier: cloudBrowserProvider.browserTier,
-            text: cloudRes.renderedText,
-          });
-          capturedCleanText = true;
-          usedCloudRecovery = true;
+          if (
+            saveSnapshot({
+              sourceUrl: finalUrl,
+              sourceType: finalSourceType,
+              tier: cloudBrowserProvider.browserTier,
+              text: cloudRes.renderedText,
+            })
+          ) {
+            capturedCleanText = true;
+            usedCloudRecovery = true;
+          }
         }
 
         for (const pdfUrl of cloudRes.discoveredPdfUrls) {
@@ -325,7 +337,7 @@ async function crawlSingleRestaurant(
           robots,
         );
         cloudSessionRan = true;
-        applyCloudOutcome(cloudRes, isLinkHubUrl(targetUrl));
+        applyCloudOutcome(cloudRes, targetUrl);
         return true;
       };
 
@@ -424,18 +436,23 @@ async function crawlSingleRestaurant(
             }
 
             htmlForDiscovery = staticRes.html ?? '';
+            const staticFinalIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
             if (
               !staticRes.needsPlaywright &&
+              !staticFinalIsLinkHub &&
               (textLooksLikeMenu(staticRes.text) ||
                 (item.isMenuTarget && staticRes.text.length >= 300))
             ) {
-              saveSnapshot({
-                sourceUrl: finalUrl,
-                sourceType: currentSourceType,
-                tier: 'static_html',
-                text: staticRes.text,
-              });
-              capturedCleanText = true;
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'static_html',
+                  text: staticRes.text,
+                })
+              ) {
+                capturedCleanText = true;
+              }
             }
 
             // Escalate to Tier 2 Playwright if SPA shell, sparse menu page, or depth-0 homepage with no prices
@@ -450,27 +467,34 @@ async function crawlSingleRestaurant(
               finalUrl = pwRes.finalUrl;
               htmlForDiscovery = pwRes.html || htmlForDiscovery;
               pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
+              const pwIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
 
-              if (pwRes.interceptedMenuJsonText.length >= 250) {
-                saveSnapshot({
-                  sourceUrl: finalUrl,
-                  sourceType: classifyHostSourceType(finalUrl),
-                  tier: 'playwright_json',
-                  text: pwRes.interceptedMenuJsonText,
-                });
-                capturedCleanText = true;
+              if (!pwIsLinkHub && pwRes.interceptedMenuJsonText.length >= 250) {
+                if (
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: classifyHostSourceType(finalUrl),
+                    tier: 'playwright_json',
+                    text: pwRes.interceptedMenuJsonText,
+                  })
+                ) {
+                  capturedCleanText = true;
+                }
               } else if (
-                !onLinkHub &&
+                !pwIsLinkHub &&
                 (textLooksLikeMenu(pwRes.renderedText) ||
                   (item.isMenuTarget && pwRes.renderedText.length >= 250))
               ) {
-                saveSnapshot({
-                  sourceUrl: finalUrl,
-                  sourceType: classifyHostSourceType(finalUrl),
-                  tier: 'playwright',
-                  text: pwRes.renderedText,
-                });
-                capturedCleanText = true;
+                if (
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: classifyHostSourceType(finalUrl),
+                    tier: 'playwright',
+                    text: pwRes.renderedText,
+                  })
+                ) {
+                  capturedCleanText = true;
+                }
               }
 
               for (const pdfUrl of pwRes.discoveredPdfUrls) {
@@ -494,23 +518,30 @@ async function crawlSingleRestaurant(
             visitedUrls.add(finalUrl);
             htmlForDiscovery = pwRes.html;
             pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
+            const pwIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
 
-            if (pwRes.interceptedMenuJsonText.length >= 250) {
-              saveSnapshot({
-                sourceUrl: finalUrl,
-                sourceType: classifyHostSourceType(finalUrl),
-                tier: 'playwright_json',
-                text: pwRes.interceptedMenuJsonText,
-              });
-              capturedCleanText = true;
-            } else if (!onLinkHub && pwRes.renderedText.length >= 250) {
-              saveSnapshot({
-                sourceUrl: finalUrl,
-                sourceType: classifyHostSourceType(finalUrl),
-                tier: 'playwright',
-                text: pwRes.renderedText,
-              });
-              capturedCleanText = true;
+            if (!pwIsLinkHub && pwRes.interceptedMenuJsonText.length >= 250) {
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'playwright_json',
+                  text: pwRes.interceptedMenuJsonText,
+                })
+              ) {
+                capturedCleanText = true;
+              }
+            } else if (!pwIsLinkHub && pwRes.renderedText.length >= 250) {
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'playwright',
+                  text: pwRes.renderedText,
+                })
+              ) {
+                capturedCleanText = true;
+              }
             }
 
             for (const pdfUrl of pwRes.discoveredPdfUrls) {

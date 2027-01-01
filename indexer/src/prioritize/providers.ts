@@ -51,10 +51,18 @@ export interface StreamSubredditStats {
   hitScanCap: boolean;
 }
 
+export class MentionProviderAbortedError extends Error {
+  constructor(message = 'Mention provider request aborted') {
+    super(message);
+    this.name = 'MentionProviderAbortedError';
+  }
+}
+
 export interface MentionProviderDeps {
   minDelayMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
+  requestTimeoutMs?: number;
   fetchImpl?: typeof fetch;
   sleepFn?: (ms: number) => Promise<void>;
   nowFn?: () => number;
@@ -101,6 +109,7 @@ export abstract class BaseMentionProvider {
   protected readonly minDelayMs: number;
   protected readonly maxRetries: number;
   protected readonly retryBaseDelayMs: number;
+  protected readonly requestTimeoutMs: number;
   protected readonly fetchImpl: typeof fetch;
   protected readonly sleepFn: (ms: number) => Promise<void>;
   protected readonly nowFn: () => number;
@@ -115,6 +124,10 @@ export abstract class BaseMentionProvider {
     );
     this.maxRetries = Math.max(0, deps.maxRetries ?? 3);
     this.retryBaseDelayMs = Math.max(100, deps.retryBaseDelayMs ?? 1_000);
+    this.requestTimeoutMs = Math.max(
+      1,
+      Math.floor(deps.requestTimeoutMs ?? 20_000),
+    );
     this.fetchImpl = deps.fetchImpl ?? fetch;
     this.sleepFn = deps.sleepFn ?? defaultSleep;
     this.nowFn = deps.nowFn ?? (() => Date.now());
@@ -126,12 +139,14 @@ export abstract class BaseMentionProvider {
     cursor: string | null,
     limit: number,
     cutoffUtc: number,
+    shouldStop?: () => boolean,
   ): Promise<{ posts: MentionThread[]; nextCursor: string | null }>;
 
   protected abstract fetchThreadComments(
     subreddit: string,
     postId: string,
     maxComments?: number,
+    shouldStop?: () => boolean,
   ): Promise<MentionComment[]>;
 
   protected pushNextRequestWindow(delayMs: number): void {
@@ -142,27 +157,70 @@ export abstract class BaseMentionProvider {
     }
   }
 
-  protected async paceRequest(): Promise<void> {
+  protected async sleepWithStop(
+    ms: number,
+    shouldStop?: () => boolean,
+  ): Promise<boolean> {
+    if (shouldStop?.()) return true;
+    if (ms <= 0) return false;
+    if (!shouldStop || this.sleepFn !== defaultSleep) {
+      await this.sleepFn(ms);
+      return Boolean(shouldStop?.());
+    }
+    const deadline = Date.now() + ms;
+    while (Date.now() < deadline) {
+      if (shouldStop()) return true;
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await defaultSleep(Math.min(50, remaining));
+    }
+    return shouldStop();
+  }
+
+  protected async paceRequest(shouldStop?: () => boolean): Promise<void> {
+    if (shouldStop?.()) {
+      throw new MentionProviderAbortedError(`${this.name} request aborted`);
+    }
     const now = this.nowFn();
     const waitMs = this.nextAllowedAtMs - now;
     if (waitMs > 0) {
-      await this.sleepFn(waitMs);
+      const aborted = await this.sleepWithStop(waitMs, shouldStop);
+      if (aborted) {
+        throw new MentionProviderAbortedError(`${this.name} request aborted`);
+      }
     }
-    this.nextAllowedAtMs = Math.max(this.nowFn(), this.nextAllowedAtMs) + this.minDelayMs;
+    this.nextAllowedAtMs =
+      Math.max(this.nowFn(), this.nextAllowedAtMs) + this.minDelayMs;
   }
 
   protected async requestWithRetry(
     url: string,
     init?: RequestInit,
+    shouldStop?: () => boolean,
   ): Promise<Response> {
     let lastError: Error | null = null;
 
     for (let attempt = 0; attempt <= this.maxRetries; attempt++) {
-      await this.paceRequest();
+      if (shouldStop?.()) {
+        throw new MentionProviderAbortedError(`${this.name} request aborted`);
+      }
+      await this.paceRequest(shouldStop);
+      if (shouldStop?.()) {
+        throw new MentionProviderAbortedError(`${this.name} request aborted`);
+      }
       try {
-        const res = await this.fetchImpl(url, init);
+        const timeoutSignal = AbortSignal.timeout(this.requestTimeoutMs);
+        const signal = init?.signal
+          ? AbortSignal.any([init.signal, timeoutSignal])
+          : timeoutSignal;
+        const res = await this.fetchImpl(url, { ...init, signal });
         if (res.status === 429 || (res.status >= 500 && res.status <= 599)) {
           if (attempt < this.maxRetries) {
+            if (shouldStop?.()) {
+              throw new MentionProviderAbortedError(
+                `${this.name} request aborted`,
+              );
+            }
             const retryAfterRaw = res.headers?.get?.('retry-after');
             const retryAfterSec = retryAfterRaw ? Number(retryAfterRaw) : NaN;
             const backoffMs =
@@ -172,7 +230,12 @@ export abstract class BaseMentionProvider {
             this.onProgress?.(
               `[${this.name}] HTTP ${res.status} on ${url}; retrying in ${backoffMs}ms (attempt ${attempt + 1}/${this.maxRetries})`,
             );
-            await this.sleepFn(backoffMs);
+            const aborted = await this.sleepWithStop(backoffMs, shouldStop);
+            if (aborted) {
+              throw new MentionProviderAbortedError(
+                `${this.name} request aborted`,
+              );
+            }
             continue;
           }
           const snippet = await res.text().catch(() => '');
@@ -182,6 +245,12 @@ export abstract class BaseMentionProvider {
         }
         return res;
       } catch (err) {
+        if (err instanceof MentionProviderAbortedError) {
+          throw err;
+        }
+        if (shouldStop?.()) {
+          throw new MentionProviderAbortedError(`${this.name} request aborted`);
+        }
         const message = err instanceof Error ? err.message : String(err);
         // Do not retry explicit non-429/5xx HTTP errors thrown above
         if (message.startsWith(`${this.name} HTTP `)) {
@@ -193,7 +262,12 @@ export abstract class BaseMentionProvider {
           this.onProgress?.(
             `[${this.name}] request error on ${url} (${lastError.message}); retrying in ${backoffMs}ms`,
           );
-          await this.sleepFn(backoffMs);
+          const aborted = await this.sleepWithStop(backoffMs, shouldStop);
+          if (aborted) {
+            throw new MentionProviderAbortedError(
+              `${this.name} request aborted`,
+            );
+          }
           continue;
         }
       }
@@ -229,106 +303,120 @@ export abstract class BaseMentionProvider {
 
     let cursor: string | null = null;
 
-    while (
-      !options.shouldStop?.() &&
-      stats.threadsYielded < maxPostsPerSub &&
-      stats.postsScanned < scanCap
-    ) {
-      const remainingScanBudget = scanCap - stats.postsScanned;
-      const requestLimit = Math.min(pageLimit, remainingScanBudget);
-      const page = await this.fetchPostsPage(
-        options.subreddit,
-        cursor,
-        requestLimit,
-        cutoffUtc,
-      );
-      stats.pagesScanned++;
+    try {
+      while (
+        !options.shouldStop?.() &&
+        stats.threadsYielded < maxPostsPerSub &&
+        stats.postsScanned < scanCap
+      ) {
+        const remainingScanBudget = scanCap - stats.postsScanned;
+        const requestLimit = Math.min(pageLimit, remainingScanBudget);
+        const page = await this.fetchPostsPage(
+          options.subreddit,
+          cursor,
+          requestLimit,
+          cutoffUtc,
+          options.shouldStop,
+        );
+        stats.pagesScanned++;
 
-      if (page.posts.length === 0) {
-        break;
-      }
-
-      let hitCutoffStop = false;
-
-      for (const post of page.posts) {
-        if (options.shouldStop?.()) break;
-        if (stats.postsScanned >= scanCap) {
-          stats.hitScanCap = true;
+        if (page.posts.length === 0) {
           break;
         }
-        stats.postsScanned++;
 
-        if (post.createdUtc < cutoffUtc) {
-          if (!post.stickied) {
-            hitCutoffStop = true;
-            stats.stoppedAtCutoff = true;
+        let hitCutoffStop = false;
+
+        for (const post of page.posts) {
+          if (options.shouldStop?.()) break;
+          if (stats.postsScanned >= scanCap) {
+            if (stats.threadsYielded < maxPostsPerSub) {
+              stats.hitScanCap = true;
+            }
             break;
           }
-          // Old stickied/pinned posts sit at the top of listings; skip without stopping pagination.
-          continue;
+          stats.postsScanned++;
+
+          if (post.createdUtc < cutoffUtc) {
+            if (!post.stickied) {
+              hitCutoffStop = true;
+              stats.stoppedAtCutoff = true;
+              break;
+            }
+            // Old stickied/pinned posts sit at the top of listings; skip without stopping pagination.
+            continue;
+          }
+
+          if (
+            options.isGeneralSub &&
+            !isFoodRelevantThread(
+              post.title,
+              post.linkFlairText,
+              options.foodFlairs,
+            )
+          ) {
+            continue;
+          }
+
+          let comments: MentionComment[] = [];
+          if (options.skipComments) {
+            stats.commentFetchesSkippedOption++;
+          } else if (post.numComments <= 0) {
+            stats.commentFetchesSkippedZero++;
+          } else if (
+            options.maxCommentsPerSub !== undefined &&
+            stats.commentsFetched >= options.maxCommentsPerSub
+          ) {
+            stats.commentFetchesSkippedCap++;
+          } else {
+            const remainingCommentBudget =
+              options.maxCommentsPerSub !== undefined
+                ? Math.max(0, options.maxCommentsPerSub - stats.commentsFetched)
+                : undefined;
+            const fetched = await this.fetchThreadComments(
+              options.subreddit,
+              post.id,
+              remainingCommentBudget,
+              options.shouldStop,
+            );
+            comments =
+              remainingCommentBudget !== undefined
+                ? fetched.slice(0, remainingCommentBudget)
+                : fetched;
+            stats.commentsFetched += comments.length;
+          }
+
+          stats.threadsYielded++;
+          await onThread({ ...post, comments });
+
+          if (stats.threadsYielded >= maxPostsPerSub) {
+            break;
+          }
         }
 
         if (
-          options.isGeneralSub &&
-          !isFoodRelevantThread(
-            post.title,
-            post.linkFlairText,
-            options.foodFlairs,
-          )
+          stats.postsScanned >= scanCap &&
+          !hitCutoffStop &&
+          stats.threadsYielded < maxPostsPerSub
         ) {
-          continue;
+          stats.hitScanCap = true;
         }
 
-        let comments: MentionComment[] = [];
-        if (options.skipComments) {
-          stats.commentFetchesSkippedOption++;
-        } else if (post.numComments <= 0) {
-          stats.commentFetchesSkippedZero++;
-        } else if (
-          options.maxCommentsPerSub !== undefined &&
-          stats.commentsFetched >= options.maxCommentsPerSub
+        if (
+          hitCutoffStop ||
+          !page.nextCursor ||
+          page.nextCursor === cursor ||
+          stats.postsScanned >= scanCap ||
+          stats.threadsYielded >= maxPostsPerSub
         ) {
-          stats.commentFetchesSkippedCap++;
-        } else {
-          const remainingCommentBudget =
-            options.maxCommentsPerSub !== undefined
-              ? Math.max(0, options.maxCommentsPerSub - stats.commentsFetched)
-              : undefined;
-          const fetched = await this.fetchThreadComments(
-            options.subreddit,
-            post.id,
-            remainingCommentBudget,
-          );
-          comments =
-            remainingCommentBudget !== undefined
-              ? fetched.slice(0, remainingCommentBudget)
-              : fetched;
-          stats.commentsFetched += comments.length;
-        }
-
-        stats.threadsYielded++;
-        await onThread({ ...post, comments });
-
-        if (stats.threadsYielded >= maxPostsPerSub) {
           break;
         }
-      }
 
-      if (stats.postsScanned >= scanCap && !hitCutoffStop) {
-        stats.hitScanCap = true;
+        cursor = page.nextCursor;
       }
-
-      if (
-        hitCutoffStop ||
-        !page.nextCursor ||
-        page.nextCursor === cursor ||
-        stats.postsScanned >= scanCap ||
-        stats.threadsYielded >= maxPostsPerSub
-      ) {
-        break;
+    } catch (err) {
+      if (!(err instanceof MentionProviderAbortedError)) {
+        throw err;
       }
-
-      cursor = page.nextCursor;
     }
 
     return stats;
@@ -352,6 +440,7 @@ export class ArcticShiftProvider extends BaseMentionProvider {
     cursor: string | null,
     limit: number,
     cutoffUtc: number,
+    shouldStop?: () => boolean,
   ): Promise<{ posts: MentionThread[]; nextCursor: string | null }> {
     const clampedLimit = Math.max(1, Math.min(100, limit));
     const params = new URLSearchParams({
@@ -365,9 +454,13 @@ export class ArcticShiftProvider extends BaseMentionProvider {
     }
 
     const url = `${this.baseUrl}/api/posts/search?${params.toString()}`;
-    const res = await this.requestWithRetry(url, {
-      headers: { Accept: 'application/json' },
-    });
+    const res = await this.requestWithRetry(
+      url,
+      {
+        headers: { Accept: 'application/json' },
+      },
+      shouldStop,
+    );
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(`arctic_shift HTTP ${res.status}: ${body.slice(0, 200)}`);
@@ -432,20 +525,25 @@ export class ArcticShiftProvider extends BaseMentionProvider {
     _subreddit: string,
     postId: string,
     maxComments?: number,
+    shouldStop?: () => boolean,
   ): Promise<MentionComment[]> {
     const cleanId = postId.replace(/^t3_/, '');
-    const limit = Math.max(
-      1,
-      Math.min(500, maxComments !== undefined ? maxComments : 500),
-    );
+    const limitParam =
+      maxComments !== undefined && maxComments <= 100
+        ? String(Math.max(1, Math.floor(maxComments)))
+        : 'auto';
     const params = new URLSearchParams({
       link_id: cleanId,
-      limit: String(limit),
+      limit: limitParam,
     });
     const url = `${this.baseUrl}/api/comments/search?${params.toString()}`;
-    const res = await this.requestWithRetry(url, {
-      headers: { Accept: 'application/json' },
-    });
+    const res = await this.requestWithRetry(
+      url,
+      {
+        headers: { Accept: 'application/json' },
+      },
+      shouldStop,
+    );
     if (!res.ok) {
       const body = await res.text().catch(() => '');
       throw new Error(`arctic_shift HTTP ${res.status}: ${body.slice(0, 200)}`);
@@ -519,7 +617,10 @@ export class RedditOAuthProvider extends BaseMentionProvider {
     }
   }
 
-  private async ensureAccessToken(forceRefresh = false): Promise<string> {
+  private async ensureAccessToken(
+    forceRefresh = false,
+    shouldStop?: () => boolean,
+  ): Promise<string> {
     if (
       !forceRefresh &&
       this.cachedToken &&
@@ -533,15 +634,19 @@ export class RedditOAuthProvider extends BaseMentionProvider {
       'utf8',
     ).toString('base64');
 
-    const res = await this.requestWithRetry(this.tokenUrl, {
-      method: 'POST',
-      headers: {
-        Authorization: `Basic ${basic}`,
-        'Content-Type': 'application/x-www-form-urlencoded',
-        'User-Agent': this.userAgent,
+    const res = await this.requestWithRetry(
+      this.tokenUrl,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Basic ${basic}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'User-Agent': this.userAgent,
+        },
+        body: 'grant_type=client_credentials',
       },
-      body: 'grant_type=client_credentials',
-    });
+      shouldStop,
+    );
 
     if (!res.ok) {
       const snippet = await res.text().catch(() => '');
@@ -584,26 +689,37 @@ export class RedditOAuthProvider extends BaseMentionProvider {
     }
   }
 
-  private async fetchAuthorizedJson(url: string): Promise<unknown> {
-    let token = await this.ensureAccessToken(false);
-    let res = await this.requestWithRetry(url, {
-      headers: {
-        Authorization: `Bearer ${token}`,
-        'User-Agent': this.userAgent,
-        Accept: 'application/json',
-      },
-    });
-    this.applyRateLimitHeaders(res.headers);
-
-    if (res.status === 401) {
-      token = await this.ensureAccessToken(true);
-      res = await this.requestWithRetry(url, {
+  private async fetchAuthorizedJson(
+    url: string,
+    shouldStop?: () => boolean,
+  ): Promise<unknown> {
+    let token = await this.ensureAccessToken(false, shouldStop);
+    let res = await this.requestWithRetry(
+      url,
+      {
         headers: {
           Authorization: `Bearer ${token}`,
           'User-Agent': this.userAgent,
           Accept: 'application/json',
         },
-      });
+      },
+      shouldStop,
+    );
+    this.applyRateLimitHeaders(res.headers);
+
+    if (res.status === 401) {
+      token = await this.ensureAccessToken(true, shouldStop);
+      res = await this.requestWithRetry(
+        url,
+        {
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'User-Agent': this.userAgent,
+            Accept: 'application/json',
+          },
+        },
+        shouldStop,
+      );
       this.applyRateLimitHeaders(res.headers);
     }
 
@@ -620,6 +736,7 @@ export class RedditOAuthProvider extends BaseMentionProvider {
     cursor: string | null,
     limit: number,
     _cutoffUtc: number,
+    shouldStop?: () => boolean,
   ): Promise<{ posts: MentionThread[]; nextCursor: string | null }> {
     const clampedLimit = Math.max(1, Math.min(100, limit));
     const params = new URLSearchParams({
@@ -631,7 +748,7 @@ export class RedditOAuthProvider extends BaseMentionProvider {
     }
 
     const url = `${this.apiBaseUrl}/r/${encodeURIComponent(subreddit)}/new.json?${params.toString()}`;
-    const payload = (await this.fetchAuthorizedJson(url)) as {
+    const payload = (await this.fetchAuthorizedJson(url, shouldStop)) as {
       data?: {
         after?: string | null;
         children?: Array<{ data?: Record<string, unknown> }>;
@@ -674,6 +791,7 @@ export class RedditOAuthProvider extends BaseMentionProvider {
     subreddit: string,
     postId: string,
     maxComments?: number,
+    shouldStop?: () => boolean,
   ): Promise<MentionComment[]> {
     const cleanId = postId.replace(/^t3_/, '');
     const limit = Math.max(
@@ -686,7 +804,7 @@ export class RedditOAuthProvider extends BaseMentionProvider {
       depth: '6',
     });
     const url = `${this.apiBaseUrl}/r/${encodeURIComponent(subreddit)}/comments/${encodeURIComponent(cleanId)}.json?${params.toString()}`;
-    const payload = (await this.fetchAuthorizedJson(url)) as unknown;
+    const payload = (await this.fetchAuthorizedJson(url, shouldStop)) as unknown;
 
     const listings = Array.isArray(payload) ? payload : [];
     const commentListing = listings[1] as

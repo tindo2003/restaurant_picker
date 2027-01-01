@@ -615,6 +615,42 @@ export class MenuStore {
     });
   }
 
+  /**
+   * Atomically resets all existing priority scores and writes the new sweep's
+   * priority scores in a single SQLite transaction.
+   */
+  public replaceRestaurantPriorities(
+    updates: Array<{
+      restaurantId: number;
+      priorityScore: number;
+      redditThreadCount: number;
+    }>,
+  ): { clearedRows: number; updatedRows: number } {
+    return this.runInTransaction(() => {
+      const clearedRows = this.resetPriorityScores();
+      let updatedRows = 0;
+      if (updates.length > 0) {
+        const stmt = this.db.prepare(`
+          UPDATE restaurants
+          SET priority_score = ?,
+              reddit_thread_count = ?,
+              priority_updated_at = datetime('now'),
+              updated_at = datetime('now')
+          WHERE id = ?
+        `);
+        for (const u of updates) {
+          const res = stmt.run(
+            u.priorityScore,
+            u.redditThreadCount,
+            u.restaurantId,
+          );
+          updatedRows += Number(res.changes ?? 0);
+        }
+      }
+      return { clearedRows, updatedRows };
+    });
+  }
+
   public getRestaurantCoverageStats(
     restaurantIds: number[],
   ): Map<

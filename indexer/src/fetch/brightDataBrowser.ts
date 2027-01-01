@@ -97,14 +97,40 @@ async function fetchJsonChecked(
   fetchImpl: typeof fetch,
   label: string,
 ): Promise<unknown> {
-  const res = await fetchImpl(url, {
-    method: 'GET',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      Accept: 'application/json',
-    },
-    signal: AbortSignal.timeout(15_000),
-  });
+  let res: Response;
+  try {
+    res = await fetchImpl(url, {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        Accept: 'application/json',
+      },
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (err) {
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cause =
+      err && typeof err === 'object' && 'cause' in err
+        ? (err as { cause?: { code?: unknown; message?: unknown } }).cause
+        : undefined;
+    const causePart = [
+      typeof cause?.code === 'string' ? cause.code : '',
+      typeof cause?.message === 'string' ? cause.message : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+    const sanitized = redactSecrets(
+      causePart ? `${rawMsg} (${causePart})` : rawMsg,
+      [apiKey],
+    );
+    const wrapped = new Error(
+      `Bright Data ${label} request failed: ${sanitized}`,
+    );
+    if (err instanceof Error && err.name) {
+      wrapped.name = err.name;
+    }
+    throw wrapped;
+  }
 
   if (!res.ok) {
     const bodyText = await res.text().catch(() => '');
@@ -301,6 +327,11 @@ export async function resolveBrightDataCdpEndpoint(
   };
 }
 
+const ERROR_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi;
+
+const BRIGHTDATA_AUTH_QUOTA_RE =
+  /wrong_password|zone_not_found|insufficient_balance|account_suspended|ERR_PROXY_AUTH_REQUESTED|proxy\s+auth(?:entication)?(?:\s+required)?|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s*code)?\s*[:=]?\s*|unexpected\s+server\s+response\s*[:=]?\s*|proxy\s+)(?:401|403|407)\b|\b(?:401\s+unauthorized|403\s+forbidden|407\s+proxy)\b|\b(?:unauthorized|forbidden)\b/i;
+
 export function classifyBrightDataError(err: unknown): CloudBrowserErrorKind {
   const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : String(err);
@@ -308,13 +339,10 @@ export function classifyBrightDataError(err: unknown): CloudBrowserErrorKind {
     err && typeof err === 'object' && 'cause' in err
       ? (err as { cause?: { code?: unknown; message?: unknown } }).cause
       : undefined;
-  const combined = `${name} ${msg} ${typeof cause?.code === 'string' ? cause.code : ''} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+  const rawCombined = `${name} ${msg} ${typeof cause?.code === 'string' ? cause.code : ''} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+  const combined = rawCombined.replace(ERROR_URL_RE, ' ');
 
-  if (
-    /\b(401|403|407)\b|wrong_password|zone_not_found|insufficient_balance|account_suspended|unauthorized|forbidden/i.test(
-      combined,
-    )
-  ) {
+  if (BRIGHTDATA_AUTH_QUOTA_RE.test(combined)) {
     return 'auth_quota';
   }
   if (

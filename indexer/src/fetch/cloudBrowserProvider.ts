@@ -127,6 +127,59 @@ function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const STRIP_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi;
+
+const PLAYWRIGHT_NAV_ERROR_RE =
+  /TimeoutError|AbortError|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT|ERR_NAME_NOT_RESOLVED|ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_HTTP2_PROTOCOL_ERROR|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_CERT_|ERR_SOCKET_|ENOTFOUND|EAI_NONAME|NXDOMAIN|ECONNRESET|ECONNREFUSED/i;
+
+const EXPLICIT_PROVIDER_AUTH_QUOTA_RE =
+  /wrong_password|zone_not_found|insufficient_balance|account_suspended|ERR_PROXY_AUTH_REQUESTED|proxy\s+auth(?:entication)?(?:\s+required)?|\b(?:http(?:\/\d(?:\.\d)?)?\s+|status(?:\s*code)?\s*[:=]?\s*|unexpected\s+server\s+response\s*[:=]?\s*|proxy\s+)407\b|\b407\s+proxy\b/i;
+
+function stripTargetAndUrls(text: string, targetUrl?: string): string {
+  let out = text;
+  if (targetUrl) {
+    out = out.split(targetUrl).join(' ');
+    try {
+      const parsed = new URL(targetUrl);
+      if (parsed.hostname && parsed.hostname.includes('.')) {
+        out = out.split(parsed.hostname).join(' ');
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  }
+  return out.replace(STRIP_URL_RE, ' ');
+}
+
+function sanitizeErrorForClassification(
+  err: unknown,
+  targetUrl?: string,
+): { sanitizedError: Error; combinedText: string } {
+  const name = err instanceof Error ? err.name : 'Error';
+  const rawMsg = err instanceof Error ? err.message : String(err);
+  const cause =
+    err && typeof err === 'object' && 'cause' in err
+      ? (err as { cause?: { code?: unknown; message?: unknown } }).cause
+      : undefined;
+  const causeCode = typeof cause?.code === 'string' ? cause.code : '';
+  const causeMsg =
+    typeof cause?.message === 'string'
+      ? stripTargetAndUrls(cause.message, targetUrl)
+      : '';
+  const sanitizedMsg = stripTargetAndUrls(rawMsg, targetUrl);
+  const sanitizedError = new Error(sanitizedMsg);
+  sanitizedError.name = name;
+  if (causeCode || causeMsg) {
+    (sanitizedError as { cause?: { code?: string; message?: string } }).cause =
+      {
+        code: causeCode || undefined,
+        message: causeMsg || undefined,
+      };
+  }
+  const combinedText = `${name} ${sanitizedMsg} ${causeCode} ${causeMsg}`;
+  return { sanitizedError, combinedText };
+}
+
 function extractWsPasswordSecrets(wsEndpoint: string): string[] {
   try {
     const u = new URL(wsEndpoint);
@@ -409,6 +462,15 @@ export abstract class BaseCloudBrowserProvider {
 
       let browser: Browser | null = null;
       for (let attempt = 0; attempt < 2; attempt++) {
+        if (this.budget.authHalted) {
+          throw new CloudBrowserAuthError(
+            this.redact(
+              this.budget.haltReason ??
+                `${this.name} auth/quota circuit breaker tripped`,
+              secrets,
+            ),
+          );
+        }
         try {
           browser = await this.connectOverCDP(resolved.wsEndpoint, {
             timeout: this.connectTimeoutMs,
@@ -425,11 +487,29 @@ export abstract class BaseCloudBrowserProvider {
           }
 
           if (kind === 'transient' && attempt === 0) {
+            if (this.budget.authHalted) {
+              throw new CloudBrowserAuthError(
+                this.redact(
+                  this.budget.haltReason ??
+                    `${this.name} auth/quota circuit breaker tripped`,
+                  secrets,
+                ),
+              );
+            }
             this.logProgress(
               `  [${this.name}:retry] transient CDP connect failure (${msg}); retrying in ${this.retryBackoffMs}ms`,
               secrets,
             );
             await this.sleepFn(this.retryBackoffMs);
+            if (this.budget.authHalted) {
+              throw new CloudBrowserAuthError(
+                this.redact(
+                  this.budget.haltReason ??
+                    `${this.name} auth/quota circuit breaker tripped`,
+                  secrets,
+                ),
+              );
+            }
             continue;
           }
 
@@ -465,11 +545,25 @@ export abstract class BaseCloudBrowserProvider {
           page = await createdContext.newPage();
         }
 
+        const isPageAuthQuotaError = (
+          err: unknown,
+          targetUrl: string,
+        ): boolean => {
+          const { sanitizedError, combinedText } =
+            sanitizeErrorForClassification(err, targetUrl);
+          if (EXPLICIT_PROVIDER_AUTH_QUOTA_RE.test(combinedText)) {
+            return true;
+          }
+          if (PLAYWRIGHT_NAV_ERROR_RE.test(combinedText)) {
+            return false;
+          }
+          return this.classifyProviderError(sanitizedError) === 'auth_quota';
+        };
+
         const mapNavigationError = (err: unknown, targetUrl: string): Error => {
           const rawMsg = err instanceof Error ? err.message : String(err);
           const redactedMsg = this.redact(rawMsg, secrets);
-          const kind = this.classifyProviderError(err);
-          if (kind === 'auth_quota') {
+          if (isPageAuthQuotaError(err, targetUrl)) {
             this.budget.tripAuthHalt(redactedMsg);
             return new CloudBrowserAuthError(redactedMsg);
           }
@@ -515,10 +609,25 @@ export abstract class BaseCloudBrowserProvider {
             }
             const rawMsg = err instanceof Error ? err.message : String(err);
             const msg = this.redact(rawMsg, secrets);
-            const kind = this.classifyProviderError(err);
-            if (kind === 'auth_quota') {
+            if (isPageAuthQuotaError(err, targetUrl)) {
               this.budget.tripAuthHalt(msg);
               throw new CloudBrowserAuthError(msg);
+            }
+            const { sanitizedError } = sanitizeErrorForClassification(
+              err,
+              targetUrl,
+            );
+            const kind = this.classifyProviderError(sanitizedError);
+            const classified = classifyPlaywrightNavigationError(
+              err,
+              targetUrl,
+            );
+            if (classified.taxonomy !== 'unknown_error') {
+              throw new CloudBrowserFetchError(
+                classified.taxonomy,
+                this.redact(classified.message, secrets),
+                true,
+              );
             }
             throw new CloudBrowserFetchError(
               kind === 'transient' ? 'timeout' : 'unknown_error',

@@ -985,6 +985,7 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
     );
     assert.equal(dedStats.postsScanned, 2);
     assert.equal(dedStats.threadsYielded, 2);
+    assert.equal(dedStats.hitScanCap, false);
     assert.equal(dedStats.commentFetchesSkippedOption, 2);
     assert.equal(pagedMock.commentCalls, 0);
 
@@ -1272,6 +1273,361 @@ describe('R3 — Mention Prioritization & Seed-Gap Reporting', () => {
         ]);
         assert.equal(acc.getCandidates(3).length, 0);
         assert.equal(acc.getCandidates(2).length, 1);
+      } finally {
+        store.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R1-B2: ArcticShiftProvider sends limit=auto for omitted or >100 maxComments and numeric limit <= 100 otherwise', async () => {
+    const nowSec = 1_760_000_000;
+    const commentQueryLimits: Array<string | null> = [];
+
+    const mockFetch: typeof fetch = async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname.includes('/api/posts/search')) {
+        return new Response(
+          JSON.stringify({
+            data: [
+              {
+                id: 'post_1',
+                title: 'Best pho in San Jose?',
+                selftext: '',
+                created_utc: nowSec - 100,
+                score: 12,
+                num_comments: 250,
+              },
+            ],
+          }),
+          { status: 200 },
+        );
+      }
+      if (url.pathname.includes('/api/comments/search')) {
+        commentQueryLimits.push(url.searchParams.get('limit'));
+        return new Response(
+          JSON.stringify({
+            data: Array.from({ length: 120 }, (_, i) => ({
+              id: `c_${i}`,
+              body: `Comment #${i}`,
+              score: 2,
+              created_utc: nowSec - 50,
+            })),
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response('[]', { status: 200 });
+    };
+
+    const provider = new ArcticShiftProvider({
+      baseUrl: 'https://arctic.example.invalid',
+      minDelayMs: 0,
+      sleepFn: async () => {},
+      fetchImpl: mockFetch,
+      nowFn: () => nowSec * 1000,
+    });
+
+    // Case 1: maxCommentsPerSub omitted -> limit=auto
+    const resOmitted: MentionThread[] = [];
+    await provider.streamSubredditThreads(
+      {
+        subreddit: 'BayAreaFood',
+        isGeneralSub: false,
+        lookbackMonths: 6,
+        maxPostsPerSub: 1,
+        nowSec,
+      },
+      (t) => {
+        resOmitted.push(t);
+      },
+    );
+    assert.equal(commentQueryLimits[0], 'auto');
+    assert.equal(resOmitted[0].comments.length, 120);
+
+    // Case 2: maxCommentsPerSub > 100 (e.g. 110) -> limit=auto, sliced to 110
+    const resOver100: MentionThread[] = [];
+    await provider.streamSubredditThreads(
+      {
+        subreddit: 'BayAreaFood',
+        isGeneralSub: false,
+        lookbackMonths: 6,
+        maxPostsPerSub: 1,
+        maxCommentsPerSub: 110,
+        nowSec,
+      },
+      (t) => {
+        resOver100.push(t);
+      },
+    );
+    assert.equal(commentQueryLimits[1], 'auto');
+    assert.equal(resOver100[0].comments.length, 110);
+
+    // Case 3: maxCommentsPerSub === 100 -> numeric limit=100
+    const resEq100: MentionThread[] = [];
+    await provider.streamSubredditThreads(
+      {
+        subreddit: 'BayAreaFood',
+        isGeneralSub: false,
+        lookbackMonths: 6,
+        maxPostsPerSub: 1,
+        maxCommentsPerSub: 100,
+        nowSec,
+      },
+      (t) => {
+        resEq100.push(t);
+      },
+    );
+    assert.equal(commentQueryLimits[2], '100');
+    assert.equal(resEq100[0].comments.length, 100);
+
+    // Case 4: maxCommentsPerSub <= 100 (e.g. 25) -> numeric limit=25
+    const resUnder100: MentionThread[] = [];
+    await provider.streamSubredditThreads(
+      {
+        subreddit: 'BayAreaFood',
+        isGeneralSub: false,
+        lookbackMonths: 6,
+        maxPostsPerSub: 1,
+        maxCommentsPerSub: 25,
+        nowSec,
+      },
+      (t) => {
+        resUnder100.push(t);
+      },
+    );
+    assert.equal(commentQueryLimits[3], '25');
+    assert.equal(resUnder100[0].comments.length, 25);
+  });
+
+  it('R1-B3: BaseMentionProvider enforces per-request timeout with bounded retries and aborts retry backoff on shouldStop', async () => {
+    const nowSec = 1_760_000_000;
+
+    // 1. Per-request AbortSignal timeout + bounded retry count (maxRetries + 1 attempts)
+    let timeoutAttempts = 0;
+    const timeoutSleepCalls: number[] = [];
+    const hangingFetch: typeof fetch = (_input, init) =>
+      new Promise((_resolve, reject) => {
+        timeoutAttempts++;
+        const sig = init?.signal;
+        assert.ok(sig, 'fetchImpl must receive an AbortSignal');
+        // Keep the event loop ref'd like a real hanging socket until the AbortSignal fires
+        const keepAlive = setTimeout(() => {}, 10_000);
+        const onAbort = () => {
+          clearTimeout(keepAlive);
+          reject(
+            sig.reason ??
+              Object.assign(new Error('Aborted'), { name: 'TimeoutError' }),
+          );
+        };
+        if (sig.aborted) {
+          onAbort();
+        } else {
+          sig.addEventListener('abort', onAbort, { once: true });
+        }
+      });
+
+    const timeoutProvider = new ArcticShiftProvider({
+      baseUrl: 'https://arctic.example.invalid',
+      minDelayMs: 0,
+      maxRetries: 2,
+      retryBaseDelayMs: 100,
+      requestTimeoutMs: 25,
+      fetchImpl: hangingFetch,
+      sleepFn: async (ms) => {
+        timeoutSleepCalls.push(ms);
+      },
+      nowFn: () => nowSec * 1000,
+    });
+
+    await assert.rejects(
+      () =>
+        timeoutProvider.streamSubredditThreads(
+          {
+            subreddit: 'BayAreaFood',
+            isGeneralSub: false,
+            lookbackMonths: 6,
+            maxPostsPerSub: 5,
+            nowSec,
+          },
+          () => {},
+        ),
+      (err: unknown) => err instanceof Error,
+    );
+    assert.equal(timeoutAttempts, 3); // initial + 2 retries
+    assert.deepEqual(timeoutSleepCalls, [100, 200]);
+
+    // 2. shouldStop interrupts retry backoff promptly and avoids extra attempts
+    let stop = false;
+    let backoffAttempts = 0;
+    const retry429Fetch: typeof fetch = async () => {
+      backoffAttempts++;
+      return new Response('rate limited', {
+        status: 429,
+        headers: { 'retry-after': '30' }, // would sleep 30s if not interrupted!
+      });
+    };
+
+    const stopProvider = new ArcticShiftProvider({
+      baseUrl: 'https://arctic.example.invalid',
+      minDelayMs: 0,
+      maxRetries: 3,
+      requestTimeoutMs: 5_000,
+      fetchImpl: retry429Fetch,
+      nowFn: () => nowSec * 1000,
+    });
+
+    const startMs = Date.now();
+    const timer = setTimeout(() => {
+      stop = true;
+    }, 60);
+    try {
+      const stats = await stopProvider.streamSubredditThreads(
+        {
+          subreddit: 'BayAreaFood',
+          isGeneralSub: false,
+          lookbackMonths: 6,
+          maxPostsPerSub: 5,
+          nowSec,
+          shouldStop: () => stop,
+        },
+        () => {},
+      );
+      const elapsedMs = Date.now() - startMs;
+      assert.equal(backoffAttempts, 1);
+      assert.equal(stats.pagesScanned, 0);
+      assert.ok(elapsedMs < 2_000, `expected prompt abort during 30s backoff, took ${elapsedMs}ms`);
+    } finally {
+      clearTimeout(timer);
+    }
+  });
+
+  it('R1-I1: interrupted resetScores preserves existing DB priority scores and completed resetScores atomically clears & replaces scores', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'prioritize-r1-i1-'));
+    const reportsDir = path.join(tmpDir, 'reports');
+    const nowSec = 1_760_000_000;
+
+    try {
+      const store = new MenuStore(path.join(tmpDir, 'menus.db'));
+      try {
+        const idA = store.upsertRestaurant({
+          external_id: 'r-a',
+          name: 'Pho Ha Noi',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.332,
+          lng: -121.856,
+        });
+        const idB = store.upsertRestaurant({
+          external_id: 'r-b',
+          name: 'Com Tam Thien Huong',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.333,
+          lng: -121.855,
+        });
+
+        // Pre-populate existing priority scores
+        store.updateRestaurantPriorities([
+          { restaurantId: idA, priorityScore: 42.5, redditThreadCount: 10 },
+          { restaurantId: idB, priorityScore: 18.25, redditThreadCount: 4 },
+        ]);
+
+        let stop = false;
+        class MultiSubProvider extends BaseMentionProvider {
+          public readonly name = 'arctic_shift' as const;
+          constructor(private readonly stopOnFirstSub: boolean) {
+            super({ minDelayMs: 0, sleepFn: async () => {} });
+          }
+          protected override async fetchPostsPage(
+            subreddit: string,
+            cursor: string | null,
+          ): Promise<{ posts: MentionThread[]; nextCursor: string | null }> {
+            if (cursor) return { posts: [], nextCursor: null };
+            if (this.stopOnFirstSub && subreddit === 'BayAreaFood') {
+              // Simulate SIGINT mid-sweep before completing all subreddits
+              stop = true;
+              return { posts: [], nextCursor: null };
+            }
+            if (subreddit === 'BayAreaFood') {
+              return {
+                posts: [
+                  {
+                    id: 'th-a-1',
+                    subreddit,
+                    title: 'Best pho?',
+                    selftext: 'Go to Pho Ha Noi!',
+                    createdUtc: nowSec - 100,
+                    score: 15,
+                    numComments: 0,
+                    linkFlairText: null,
+                    permalink: `/r/${subreddit}/comments/th-a-1/`,
+                    comments: [],
+                  },
+                ],
+                nextCursor: null,
+              };
+            }
+            return { posts: [], nextCursor: null };
+          }
+          protected override async fetchThreadComments(): Promise<MentionComment[]> {
+            return [];
+          }
+        }
+
+        // 1. Interrupted sweep with resetScores: true MUST NOT wipe existing DB scores and emits warning
+        const progressLogs: string[] = [];
+        const interruptedRes = await runPrioritizeReddit(store, {
+          region: 'scc',
+          subreddits: ['BayAreaFood', 'SanJose'],
+          provider: new MultiSubProvider(true),
+          resetScores: true,
+          outDir: reportsDir,
+          nowSec,
+          shouldStop: () => stop,
+          onProgress: (m) => progressLogs.push(m),
+        });
+
+        assert.equal(interruptedRes.summary.resetClearedRows, 0);
+        assert.ok(
+          progressLogs.some((m) => /skipping --reset-scores/i.test(m)),
+          'expected warning explaining --reset-scores was skipped due to early interruption',
+        );
+        // Existing DB priority scores remain completely intact
+        assert.equal(store.getRestaurantById(idA)!.priority_score, 42.5);
+        assert.equal(store.getRestaurantById(idB)!.priority_score, 18.25);
+
+        // 2. Verify replaceRestaurantPriorities rolls back atomically on failure (neither reset nor update persists)
+        assert.throws(() => {
+          store.replaceRestaurantPriorities([
+            {
+              restaurantId: idA,
+              // Invalid null violates NOT NULL constraint on priority_score -> triggers ROLLBACK
+              priorityScore: null as unknown as number,
+              redditThreadCount: 1,
+            },
+          ]);
+        });
+        assert.equal(store.getRestaurantById(idA)!.priority_score, 42.5);
+        assert.equal(store.getRestaurantById(idB)!.priority_score, 18.25);
+
+        // 3. Completed sweep with resetScores: true atomically clears idB and replaces idA
+        const completedRes = await runPrioritizeReddit(store, {
+          region: 'scc',
+          subreddits: ['BayAreaFood', 'SanJose'],
+          provider: new MultiSubProvider(false),
+          resetScores: true,
+          outDir: reportsDir,
+          nowSec,
+        });
+        assert.equal(completedRes.summary.resetClearedRows, 2);
+        assert.equal(completedRes.summary.updatedRows, 1);
+        assert.ok(store.getRestaurantById(idA)!.priority_score > 0);
+        assert.equal(store.getRestaurantById(idA)!.reddit_thread_count, 1);
+        assert.equal(store.getRestaurantById(idB)!.priority_score, 0);
+        assert.equal(store.getRestaurantById(idB)!.reddit_thread_count, 0);
+        assert.equal(store.getRestaurantById(idB)!.priority_updated_at, null);
       } finally {
         store.close();
       }

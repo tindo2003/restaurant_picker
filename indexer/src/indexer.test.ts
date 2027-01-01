@@ -109,6 +109,11 @@ import {
   quantizeToInt8,
 } from './db/vector.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
+import {
+  parseStrictNonNegFloatOpt,
+  parseStrictNonNegIntOpt,
+  parseStrictPositiveIntOpt,
+} from './cliOptions.js';
 import { normalizeBrandKey, normalizeText, sha256 } from './utils/text.js';
 
 describe('Stage 1 — SCC DEH hygiene filter & stratified sampler', () => {
@@ -4706,6 +4711,432 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
       const logged = fs.readFileSync(logPath, 'utf8');
       assert.match(logged, /Alpha\+HighSpot|Alpha%20HighSpot/);
       assert.equal(/Beta|LowSpot/.test(logged), false);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R1-B1 & R1-N2: does not trip authHalted on third-party URLs containing forbidden/403 and redacts credentials.json apiKey on network errors', async () => {
+    // 1. classifyBrightDataError ignores forbidden/403 inside URLs and non-HTTP paths
+    assert.equal(
+      classifyBrightDataError(
+        new Error(
+          'page.goto: Timeout 45000ms exceeded navigating to https://forbiddenislandalameda.com/403-menu',
+        ),
+      ),
+      'transient',
+    );
+    assert.equal(
+      classifyBrightDataError(
+        new Error('Navigation error at https://www.forbiddenislandalameda.com/menu'),
+      ),
+      'other',
+    );
+    assert.equal(
+      classifyBrightDataError(new Error('Navigation error at /403-castro-st')),
+      'other',
+    );
+    // Real Bright Data auth/quota errors still classify accurately
+    assert.equal(classifyBrightDataError(new Error('HTTP 401')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('HTTP 403 Forbidden')), 'auth_quota');
+    assert.equal(
+      classifyBrightDataError(new Error('Unexpected server response: 407')),
+      'auth_quota',
+    );
+    assert.equal(classifyBrightDataError(new Error('ERR_PROXY_AUTH_REQUESTED')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('wrong_password')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('insufficient_balance')), 'auth_quota');
+    assert.equal(classifyBrightDataError(new Error('account_suspended')), 'auth_quota');
+
+    const rl = new DomainRateLimiter(0);
+    const robots = new RobotsCache();
+
+    // 2. Navigation timeout on https://forbiddenislandalameda.com/403-menu throws CloudBrowserFetchError('timeout', ..., true) & leaves authHalted === false
+    const navTimeoutProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 5,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      connectOverCDP: async () =>
+        ({
+          contexts: () => [],
+          newContext: async () => ({
+            newPage: async () => ({}) as Page,
+            close: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as Browser,
+      collectPageFn: async (_page, targetUrl, opts) => {
+        const timeoutErr = new Error(
+          `page.goto: Timeout 45000ms exceeded.\nCall log:\n  - navigating to "${targetUrl}", waiting until "domcontentloaded"`,
+        );
+        timeoutErr.name = 'TimeoutError';
+        throw opts?.mapNavigationError
+          ? opts.mapNavigationError(timeoutErr, targetUrl)
+          : timeoutErr;
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        navTimeoutProvider.fetch(
+          'https://forbiddenislandalameda.com/403-menu',
+          rl,
+          robots,
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof CloudBrowserFetchError);
+        assert.equal(err.taxonomy, 'timeout');
+        assert.equal(err.cdpSessionRan, true);
+        return true;
+      },
+    );
+    assert.equal(navTimeoutProvider.authHalted, false);
+    assert.equal(navTimeoutProvider.canAttempt(), true);
+
+    // 3. Explicit proxy auth error during navigation DOES trip authHalted
+    const proxyAuthProvider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      maxSessions: 5,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      connectOverCDP: async () =>
+        ({
+          contexts: () => [],
+          newContext: async () => ({
+            newPage: async () => ({}) as Page,
+            close: async () => {},
+          }),
+          close: async () => {},
+        }) as unknown as Browser,
+      collectPageFn: async (_page, targetUrl, opts) => {
+        const proxyErr = new Error(
+          `page.goto: net::ERR_PROXY_AUTH_REQUESTED at ${targetUrl}`,
+        );
+        throw opts?.mapNavigationError
+          ? opts.mapNavigationError(proxyErr, targetUrl)
+          : proxyErr;
+      },
+    });
+
+    await assert.rejects(
+      () => proxyAuthProvider.fetch('https://example.com/menu', rl, robots),
+      (err: unknown) => err instanceof CloudBrowserAuthError,
+    );
+    assert.equal(proxyAuthProvider.authHalted, true);
+
+    // 4. R1-N2: fetchJsonChecked redacts credentials.json-loaded apiKey when fetchImpl throws before Response
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r1-n2-'));
+    const credsPath = path.join(tmpDir, 'credentials.json');
+    const prevEnvKey = process.env.BRIGHTDATA_API_KEY;
+    const prevEnvWss = process.env.BRIGHTDATA_BROWSER_WSS;
+    try {
+      clearBrightDataEndpointCache();
+      delete process.env.BRIGHTDATA_API_KEY;
+      delete process.env.BRIGHTDATA_BROWSER_WSS;
+      const secretKey = 'bd_cred_super_secret_987654';
+      fs.writeFileSync(credsPath, JSON.stringify({ api_key: secretKey }), 'utf8');
+
+      await assert.rejects(
+        () =>
+          resolveBrightDataCdpEndpoint({
+            credentialsPath: credsPath,
+            bypassCache: true,
+            fetchImpl: async () => {
+              const netErr = new Error(`ECONNRESET with Bearer ${secretKey}`);
+              (netErr as { cause?: { message: string } }).cause = {
+                message: `socket hangup key=${secretKey}`,
+              };
+              throw netErr;
+            },
+          }),
+        (err: unknown) => {
+          assert.ok(err instanceof Error);
+          assert.equal(err.message.includes(secretKey), false);
+          assert.match(err.message, /ECONNRESET/);
+          return true;
+        },
+      );
+    } finally {
+      clearBrightDataEndpointCache();
+      if (prevEnvKey !== undefined) process.env.BRIGHTDATA_API_KEY = prevEnvKey;
+      if (prevEnvWss !== undefined) process.env.BRIGHTDATA_BROWSER_WSS = prevEnvWss;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R1-I2: skips CDP retry attempt 2 when authHalted flips during retry backoff', async () => {
+    const budget = new CloudBrowserSessionBudget(5);
+    let connectCalls = 0;
+    let sleepCalls = 0;
+
+    const provider = new BrightDataBrowserProvider({
+      wss: 'wss://u:p@brd.superproxy.io:9222',
+      budget,
+      skipSsrfCheck: true,
+      skipRobots: true,
+      retryBackoffMs: 25,
+      connectOverCDP: async () => {
+        connectCalls++;
+        throw new Error('no_free_workers');
+      },
+      sleepFn: async () => {
+        sleepCalls++;
+        // Simulate a concurrent worker tripping authHalted while this worker is sleeping in backoff
+        budget.tripAuthHalt('HTTP 407 Proxy Authentication Required');
+      },
+    });
+
+    await assert.rejects(
+      () =>
+        provider.fetch(
+          'https://concurrent-retry.example.com/',
+          new DomainRateLimiter(0),
+          new RobotsCache(),
+        ),
+      (err: unknown) => err instanceof CloudBrowserAuthError,
+    );
+    assert.equal(connectCalls, 1);
+    assert.equal(sleepCalls, 1);
+    assert.equal(provider.authHalted, true);
+  });
+
+  it('R1-I3: redirect to link_hub in cloud browser outcome does not falsely set capturedCleanText or usedCloudRecovery and keeps fallback behavior intact', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r1-i3-'));
+    const dnsMock = mock.method(dns, 'lookup', async () => [
+      { address: '93.184.216.34', family: 4 },
+    ]);
+    const localFetched: string[] = [];
+    const fetchMock = mock.method(
+      globalThis,
+      'fetch',
+      async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        if (url.endsWith('/robots.txt')) {
+          return new Response('', { status: 404 });
+        }
+        localFetched.push(url);
+        return new Response('Not Found', { status: 404 });
+      },
+    );
+
+    try {
+      const store = new MenuStore(path.join(tmpDir, 'menus.db'));
+      try {
+        const restId = store.upsertRestaurant({
+          external_id: 'r1-i3-linkhub',
+          name: 'LinkHub Redirect Bistro',
+          city: 'SAN JOSE',
+          website_url: 'https://redirect-bistro.test/',
+          source_type: 'official_site',
+        });
+        store.updateRestaurantCrawlStatus(restId, 'failed', 'blocked_waf: Cloudflare 403');
+        store.updateJob(restId, 'crawl', 'failed', 'blocked_waf: Cloudflare 403');
+
+        const cloudProvider = new BrightDataBrowserProvider({
+          wss: 'wss://u:p@brd.superproxy.io:9222',
+          maxSessions: 2,
+          skipSsrfCheck: true,
+          skipRobots: true,
+          connectOverCDP: async () =>
+            ({
+              contexts: () => [],
+              newContext: async () => ({
+                newPage: async () => ({}) as Page,
+                close: async () => {},
+              }),
+              close: async () => {},
+            }) as unknown as Browser,
+          collectPageFn: async () => ({
+            // Primary restaurant URL redirects to a Linktree link_hub with >= 250 chars and a menu image fallback
+            finalUrl: 'https://linktr.ee/redirectbistro',
+            renderedText:
+              'LinkHub Redirect Bistro\nOrder Online $12.00\nView Menu $15.00\nCatering $20.00\n' +
+              'Follow us on Instagram and TikTok for daily specials and hours. '.repeat(6),
+            interceptedMenuJsonText:
+              '{"links":["Menu","Order","Instagram"]}' + ' '.repeat(260),
+            html: '<html><body><a href="https://redirect-bistro.test/menu-child">Menu</a></body></html>',
+            discoveredPdfUrls: [],
+            discoveredImageUrls: ['https://cdn.redirect-bistro.test/menu-board.jpg'],
+            discoveredMenuUrls: [],
+          }),
+        });
+
+        const summary = await runCrawlStage(store, new BudgetTracker(50, 0), {
+          onlyWaf: true,
+          cloudBrowserProvider: cloudProvider,
+          concurrency: 1,
+        });
+
+        // No link_hub snapshot persisted, and brightDataRecovered is NOT falsely incremented
+        assert.equal(store.getSnapshotsForRestaurant(restId).length, 0);
+        assert.equal(summary.snapshotsSaved, 0);
+        assert.equal(summary.brightDataRecovered, 0);
+        assert.equal(summary.succeeded, 0);
+        assert.equal(summary.failed, 1);
+
+        // Because capturedCleanText stayed false, fallback discoveredImageUrls was still enqueued & attempted
+        assert.ok(
+          localFetched.includes('https://cdn.redirect-bistro.test/menu-board.jpg'),
+        );
+      } finally {
+        store.close();
+      }
+    } finally {
+      fetchMock.mock.restore();
+      dnsMock.mock.restore();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('R1-B4: strictly rejects invalid numeric CLI flags while respecting valid 0 values and omitted defaults', async () => {
+    // 1. Direct unit tests for strict CLI numeric parsers
+    assert.equal(parseStrictPositiveIntOpt(undefined, '--lookback-months'), undefined);
+    assert.equal(parseStrictPositiveIntOpt('12', '--lookback-months'), 12);
+    for (const bad of ['0', '-1', '1.5', 'NaN', 'abc', '', '  ', '10px', 'Infinity']) {
+      assert.throws(
+        () => parseStrictPositiveIntOpt(bad, '--lookback-months'),
+        /--lookback-months/,
+      );
+    }
+
+    assert.equal(parseStrictNonNegIntOpt(undefined, '--max-brightdata-sessions'), undefined);
+    assert.equal(parseStrictNonNegIntOpt('0', '--max-brightdata-sessions'), 0);
+    assert.equal(parseStrictNonNegIntOpt('25', '--max-brightdata-sessions'), 25);
+    for (const bad of ['-1', '1.5', 'NaN', 'abc', '', '  ', '5x']) {
+      assert.throws(
+        () => parseStrictNonNegIntOpt(bad, '--max-brightdata-sessions'),
+        /--max-brightdata-sessions/,
+      );
+    }
+
+    assert.equal(parseStrictNonNegFloatOpt(undefined, '--min-priority'), undefined);
+    assert.equal(parseStrictNonNegFloatOpt('0', '--min-priority'), 0);
+    assert.equal(parseStrictNonNegFloatOpt('0.75', '--min-priority'), 0.75);
+    assert.equal(parseStrictNonNegFloatOpt('12', '--min-priority'), 12);
+    for (const bad of ['-0.1', '-5', 'NaN', 'Infinity', 'abc', '', '  ', '1.2.3']) {
+      assert.throws(
+        () => parseStrictNonNegFloatOpt(bad, '--min-priority'),
+        /--min-priority/,
+      );
+    }
+
+    // 2. End-to-end CLI subprocess validation for invalid flags AND valid 0 flags
+    const execFileAsync = promisify(execFile);
+    const cliPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      'cli.js',
+    );
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-r1-b4-'));
+    const dbPath = path.join(tmpDir, 'menus.db');
+
+    try {
+      const store = new MenuStore(dbPath);
+      store.close();
+
+      const invalidCases: Array<{ args: string[]; expectedFlag: RegExp }> = [
+        {
+          args: ['--db', dbPath, 'crawl', '--max-brightdata-sessions=-5'],
+          expectedFlag: /--max-brightdata-sessions/,
+        },
+        {
+          args: ['--db', dbPath, 'crawl', '--max-brightdata-sessions', 'abc'],
+          expectedFlag: /--max-brightdata-sessions/,
+        },
+        {
+          args: ['--db', dbPath, 'crawl', '--max-brightdata-sessions', '2.5'],
+          expectedFlag: /--max-brightdata-sessions/,
+        },
+        {
+          args: ['--db', dbPath, 'crawl', '--min-priority', 'NaN'],
+          expectedFlag: /--min-priority/,
+        },
+        {
+          args: ['--db', dbPath, 'crawl', '--min-priority=-1'],
+          expectedFlag: /--min-priority/,
+        },
+        {
+          args: [
+            '--db',
+            dbPath,
+            'prioritize-reddit',
+            '--region',
+            'scc',
+            '--max-comments-per-sub=-3',
+          ],
+          expectedFlag: /--max-comments-per-sub/,
+        },
+        {
+          args: [
+            '--db',
+            dbPath,
+            'prioritize-reddit',
+            '--region',
+            'scc',
+            '--lookback-months',
+            '0',
+          ],
+          expectedFlag: /--lookback-months/,
+        },
+        {
+          args: [
+            '--db',
+            dbPath,
+            'prioritize-reddit',
+            '--region',
+            'scc',
+            '--max-posts-per-sub',
+            '1.5',
+          ],
+          expectedFlag: /--max-posts-per-sub/,
+        },
+        {
+          args: [
+            '--db',
+            dbPath,
+            'prioritize-reddit',
+            '--region',
+            'scc',
+            '--min-gap-threads',
+            'foo',
+          ],
+          expectedFlag: /--min-gap-threads/,
+        },
+      ];
+
+      await Promise.all(
+        invalidCases.map((tc) =>
+          assert.rejects(
+            () => execFileAsync(process.execPath, [cliPath, ...tc.args]),
+            (err: unknown) => {
+              const e = err as { code?: number; stderr?: string };
+              assert.notEqual(e.code, 0);
+              assert.match(e.stderr ?? '', tc.expectedFlag);
+              return true;
+            },
+          ),
+        ),
+      );
+
+      // Valid 0 values are accepted cleanly on crawl (--max-brightdata-sessions 0 --min-priority 0)
+      const { stdout } = await execFileAsync(process.execPath, [
+        cliPath,
+        '--db',
+        dbPath,
+        'crawl',
+        '--only-waf',
+        '--use-brightdata',
+        '--max-brightdata-sessions',
+        '0',
+        '--min-priority',
+        '0',
+      ]);
+      assert.match(stdout, /Crawl summary:/);
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

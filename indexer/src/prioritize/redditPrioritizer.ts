@@ -246,9 +246,13 @@ export async function runPrioritizeReddit(
   const scoreAccumulator = new MentionScoreAccumulator();
   const candidateAccumulator = new UnmatchedCandidateAccumulator();
   const subredditStats: StreamSubredditStats[] = [];
+  let abortedEarly = false;
 
   for (const target of scope.targets) {
-    if (options.shouldStop?.()) break;
+    if (options.shouldStop?.()) {
+      abortedEarly = true;
+      break;
+    }
     options.onProgress?.(
       `Scanning r/${target.name} (${target.isGeneralSub ? 'general, 4x scan cap' : 'food, 1x scan cap'})...`,
     );
@@ -277,6 +281,10 @@ export async function runPrioritizeReddit(
       },
     );
     subredditStats.push(stats);
+    if (options.shouldStop?.()) {
+      abortedEarly = true;
+      break;
+    }
   }
 
   const matchedScores = scoreAccumulator.computeScores(nowSec);
@@ -286,17 +294,25 @@ export async function runPrioritizeReddit(
   let updatedRows = 0;
 
   if (!dryRun) {
-    if (resetScores) {
-      resetClearedRows = store.resetPriorityScores();
-    }
-    if (matchedScores.length > 0) {
-      updatedRows = store.updateRestaurantPriorities(
-        matchedScores.map((s) => ({
-          restaurantId: s.restaurantId,
-          priorityScore: s.priorityScore,
-          redditThreadCount: s.redditThreadCount,
-        })),
+    const priorityUpdates = matchedScores.map((s) => ({
+      restaurantId: s.restaurantId,
+      priorityScore: s.priorityScore,
+      redditThreadCount: s.redditThreadCount,
+    }));
+
+    if (resetScores && abortedEarly) {
+      options.onProgress?.(
+        '[prioritize-reddit] Sweep interrupted early; skipping --reset-scores to preserve existing DB priority scores.',
       );
+      if (priorityUpdates.length > 0) {
+        updatedRows = store.updateRestaurantPriorities(priorityUpdates);
+      }
+    } else if (resetScores) {
+      const replaced = store.replaceRestaurantPriorities(priorityUpdates);
+      resetClearedRows = replaced.clearedRows;
+      updatedRows = replaced.updatedRows;
+    } else if (priorityUpdates.length > 0) {
+      updatedRows = store.updateRestaurantPriorities(priorityUpdates);
     }
   }
 

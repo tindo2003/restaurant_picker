@@ -43,6 +43,11 @@ import {
   parseIndexGateRegion,
   runIndexGate,
 } from './eval/indexGate.js';
+import {
+  parseStrictNonNegFloatOpt,
+  parseStrictNonNegIntOpt,
+  parseStrictPositiveIntOpt,
+} from './cliOptions.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -65,12 +70,6 @@ function parseFloatOpt(val?: string): number | undefined {
   if (!val) return undefined;
   const n = Number(val);
   return Number.isFinite(n) && n > 0 ? n : undefined;
-}
-
-function parseNonNegFloatOpt(val?: string): number | undefined {
-  if (val === undefined || val.trim() === '') return undefined;
-  const n = Number(val);
-  return Number.isFinite(n) && n >= 0 ? n : undefined;
 }
 
 function createInterruptController(): {
@@ -209,6 +208,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const minPriority = parseStrictNonNegFloatOpt(
+      opts.minPriority,
+      '--min-priority',
+    );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
@@ -226,7 +229,7 @@ program
         concurrency: parseIntOpt(opts.concurrency),
         skipOverture: Boolean(opts.skipOverture),
         skipGrounding: Boolean(opts.skipGrounding),
-        minPriority: parseNonNegFloatOpt(opts.minPriority),
+        minPriority,
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -277,6 +280,15 @@ program
   .option('--max-serpapi-calls <n>', 'Hard cap on SerpApi API calls when --use-serpapi is enabled')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const minPriority = parseStrictNonNegFloatOpt(
+      opts.minPriority,
+      '--min-priority',
+    );
+    const maxBdSessions =
+      parseStrictNonNegIntOpt(
+        opts.maxBrightdataSessions,
+        '--max-brightdata-sessions',
+      ) ?? config.brightDataMaxSessions;
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
@@ -287,10 +299,7 @@ program
     let cloudBrowserProvider: BrightDataBrowserProvider | undefined;
 
     try {
-      const minPriority = parseNonNegFloatOpt(opts.minPriority);
       if (opts.useBrightdata || config.brightDataBrowserEnabled) {
-        const maxBdSessions =
-          parseNonNegIntOpt(opts.maxBrightdataSessions) ?? config.brightDataMaxSessions;
         cloudBrowserProvider = new BrightDataBrowserProvider({
           maxSessions: maxBdSessions,
           onProgress: (m) => console.log(m),
@@ -398,6 +407,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD (for Google menu photo OCR)')
   .action(async (opts) => {
+    const minPriority = parseStrictNonNegFloatOpt(
+      opts.minPriority,
+      '--min-priority',
+    );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
@@ -416,7 +429,7 @@ program
         force: Boolean(opts.force),
         maxCalls: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
         keepMedia: opts.keepMedia ? true : undefined,
-        minPriority: parseNonNegFloatOpt(opts.minPriority),
+        minPriority,
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -463,6 +476,10 @@ program
   .option('--min-priority <n>', 'Only process restaurants with priority_score >= <n>')
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const minPriority = parseStrictNonNegFloatOpt(
+      opts.minPriority,
+      '--min-priority',
+    );
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const start = Date.now();
@@ -478,7 +495,7 @@ program
         onlyFailed: Boolean(opts.onlyFailed),
         force: Boolean(opts.force),
         concurrency: parseIntOpt(opts.concurrency),
-        minPriority: parseNonNegFloatOpt(opts.minPriority),
+        minPriority,
         shouldStop: interrupt.shouldStop,
         onProgress: (m) => console.log(m),
       });
@@ -1509,6 +1526,23 @@ program
           .filter(Boolean)
       : undefined;
 
+    const lookbackMonths = parseStrictPositiveIntOpt(
+      opts.lookbackMonths,
+      '--lookback-months',
+    );
+    const maxPostsPerSub = parseStrictPositiveIntOpt(
+      opts.maxPostsPerSub,
+      '--max-posts-per-sub',
+    );
+    const maxCommentsPerSub = parseStrictNonNegIntOpt(
+      opts.maxCommentsPerSub,
+      '--max-comments-per-sub',
+    );
+    const minGapThreads = parseStrictPositiveIntOpt(
+      opts.minGapThreads,
+      '--min-gap-threads',
+    );
+
     const store = openStore(program.opts().db);
     const interrupt = createInterruptController();
     try {
@@ -1516,11 +1550,11 @@ program
         region: opts.region,
         subreddits,
         provider: providerRaw as MentionProviderMode,
-        lookbackMonths: parseIntOpt(opts.lookbackMonths),
-        maxPostsPerSub: parseIntOpt(opts.maxPostsPerSub),
+        lookbackMonths,
+        maxPostsPerSub,
         skipComments: Boolean(opts.skipComments),
-        maxCommentsPerSub: parseNonNegIntOpt(opts.maxCommentsPerSub),
-        minGapThreads: parseIntOpt(opts.minGapThreads),
+        maxCommentsPerSub,
+        minGapThreads,
         dryRun: Boolean(opts.dryRun),
         resetScores: Boolean(opts.resetScores),
         shouldStop: interrupt.shouldStop,
