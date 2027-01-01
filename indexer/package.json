@@ -9,8 +9,9 @@
   },
   "scripts": {
     "build": "tsc",
+    "cli": "node dist/cli.js",
     "indexer": "node dist/cli.js",
-    "test": "npm run build && node --test dist/indexer.test.js dist/geoAudit.test.js dist/indexGate.test.js",
+    "test": "npm run build && node --test dist/indexer.test.js dist/geoAudit.test.js dist/indexGate.test.js dist/prioritize.test.js",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

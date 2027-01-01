@@ -41,6 +41,8 @@ export type FetchTier =
   | 'static_pdf'
   | 'playwright'
   | 'playwright_json'
+  | 'brightdata_browser'
+  | 'brightdata_json'
   | 'vision_ocr'
   | 'serpapi_google'
   | 'chain_clone';
@@ -70,6 +72,9 @@ export interface RestaurantRecord {
   crawl_status: CrawlStatus;
   last_crawled_at: string | null;
   error_reason: string | null;
+  priority_score: number;
+  reddit_thread_count: number;
+  priority_updated_at: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -179,6 +184,7 @@ export interface RunMetricsInput {
   output_tokens: number;
   grounding_calls?: number;
   serpapi_calls?: number;
+  brightdata_sessions?: number;
   estimated_cost_usd: number;
   duration_ms: number;
 }

@@ -34,6 +34,9 @@ export function initSchema(db: DatabaseSync): void {
       crawl_status TEXT NOT NULL DEFAULT 'pending',
       last_crawled_at TEXT,
       error_reason TEXT,
+      priority_score REAL NOT NULL DEFAULT 0,
+      reddit_thread_count INTEGER NOT NULL DEFAULT 0,
+      priority_updated_at TEXT,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
       updated_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
@@ -135,21 +138,58 @@ export function initSchema(db: DatabaseSync): void {
       output_tokens INTEGER NOT NULL DEFAULT 0,
       grounding_calls INTEGER NOT NULL DEFAULT 0,
       serpapi_calls INTEGER NOT NULL DEFAULT 0,
+      brightdata_sessions INTEGER NOT NULL DEFAULT 0,
       estimated_cost_usd REAL NOT NULL DEFAULT 0,
       duration_ms INTEGER NOT NULL DEFAULT 0,
       created_at TEXT NOT NULL DEFAULT (datetime('now'))
     );
   `);
 
-  // Non-destructive migration for existing menus.db files created before serpapi_calls
-  const metricCols = db
-    .prepare(`PRAGMA table_info(run_metrics)`)
-    .all() as Array<{ name: string }>;
-  if (!metricCols.some((c) => c.name === 'serpapi_calls')) {
+  // Non-destructive migration for existing menus.db files created before serpapi_calls / brightdata_sessions
+  const metricCols = new Set(
+    (
+      db.prepare(`PRAGMA table_info(run_metrics)`).all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  if (!metricCols.has('serpapi_calls')) {
     db.exec(
       `ALTER TABLE run_metrics ADD COLUMN serpapi_calls INTEGER NOT NULL DEFAULT 0;`,
     );
   }
+  if (!metricCols.has('brightdata_sessions')) {
+    db.exec(
+      `ALTER TABLE run_metrics ADD COLUMN brightdata_sessions INTEGER NOT NULL DEFAULT 0;`,
+    );
+  }
+
+  // Non-destructive migration for existing menus.db files created before mention-priority columns
+  const restaurantCols = new Set(
+    (
+      db.prepare(`PRAGMA table_info(restaurants)`).all() as Array<{ name: string }>
+    ).map((c) => c.name),
+  );
+  const restaurantColumnMigrations: Array<{ name: string; ddl: string }> = [
+    {
+      name: 'priority_score',
+      ddl: 'ALTER TABLE restaurants ADD COLUMN priority_score REAL NOT NULL DEFAULT 0;',
+    },
+    {
+      name: 'reddit_thread_count',
+      ddl: 'ALTER TABLE restaurants ADD COLUMN reddit_thread_count INTEGER NOT NULL DEFAULT 0;',
+    },
+    {
+      name: 'priority_updated_at',
+      ddl: 'ALTER TABLE restaurants ADD COLUMN priority_updated_at TEXT;',
+    },
+  ];
+  for (const mig of restaurantColumnMigrations) {
+    if (!restaurantCols.has(mig.name)) {
+      db.exec(mig.ddl);
+    }
+  }
+  db.exec(`
+    CREATE INDEX IF NOT EXISTS idx_restaurants_priority ON restaurants(is_golden DESC, priority_score DESC, id ASC);
+  `);
 
   // Non-destructive migration for existing menus.db files created before Phase 2 dish enrichment columns
   const dishCols = new Set(

@@ -160,6 +160,41 @@ export const config = {
   serpApiTimeoutMs: envNumber('SERPAPI_TIMEOUT_MS', 15_000, 3_000),
   maxSerpApiCalls: envNumber('MAX_SERPAPI_CALLS', 50, 0),
 
+  // Optional Tier 2.5 Cloud Browser / Bright Data (opt-in, quota-capped)
+  brightDataBrowserEnabled: envBool('BRIGHTDATA_BROWSER_ENABLED', false),
+  brightDataApiKey: (process.env.BRIGHTDATA_API_KEY || '').trim(),
+  brightDataBrowserWss: (process.env.BRIGHTDATA_BROWSER_WSS || '').trim(),
+  brightDataBrowserZone: (process.env.BRIGHTDATA_BROWSER_ZONE || '').trim(),
+  brightDataCountry:
+    (process.env.BRIGHTDATA_COUNTRY || 'us').trim().toLowerCase() || 'us',
+  brightDataMaxSessions: envNumber('BRIGHTDATA_MAX_SESSIONS', 100, 0),
+  brightDataConcurrency: envNumber('BRIGHTDATA_CONCURRENCY', 2, 1),
+  brightDataConnectTimeoutMs: envNumber(
+    'BRIGHTDATA_CONNECT_TIMEOUT_MS',
+    60_000,
+    5_000,
+  ),
+  brightDataNavTimeoutMs: envNumber('BRIGHTDATA_NAV_TIMEOUT_MS', 45_000, 5_000),
+  crawlBrightDataDeadlineMs: envNumber(
+    'CRAWL_BRIGHTDATA_DEADLINE_MS',
+    150_000,
+    15_000,
+  ),
+
+  // Mention Prioritization (Arctic Shift / Reddit OAuth)
+  arcticShiftBaseUrl: (
+    process.env.ARCTIC_SHIFT_BASE_URL || 'https://arctic-shift.photon-reddit.com'
+  ).trim(),
+  redditClientId: (process.env.REDDIT_CLIENT_ID || '').trim(),
+  redditClientSecret: (process.env.REDDIT_CLIENT_SECRET || '').trim(),
+  redditUserAgent: (
+    process.env.REDDIT_USER_AGENT ||
+    'BayAreaMenuIndexer/0.2 (mention-prioritizer)'
+  ).trim(),
+  redditLookbackMonths: envNumber('REDDIT_LOOKBACK_MONTHS', 24, 1),
+  redditMaxPostsPerSub: envNumber('REDDIT_MAX_POSTS_PER_SUB', 500, 1),
+  redditMinDelayMs: envNumber('REDDIT_MIN_DELAY_MS', 650, 0),
+
   // Seed & Overture Maps
   sccSocrataUrl: 'https://data.sccgov.org/resource/vuw7-jmjk.json',
   overtureRelease: process.env.OVERTURE_RELEASE || '2026-12-16.0',

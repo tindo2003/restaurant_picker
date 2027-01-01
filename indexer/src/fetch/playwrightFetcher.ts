@@ -1,4 +1,4 @@
-import { chromium, type Browser } from 'playwright-core';
+import { chromium, type Browser, type Page, type Route } from 'playwright-core';
 import { config } from '../config.js';
 import {
   assertSafeUrl,
@@ -133,7 +133,7 @@ export async function closePlaywrightBrowser(): Promise<void> {
  * Heuristically extracts dish-like items from intercepted XHR/fetch JSON
  * payloads returned by Menufy, Toast, Square, Clover, BentoBox, Popmenu, ChowNow, etc.
  */
-function extractDishesFromJsonPayload(payload: unknown): string[] {
+export function extractDishesFromJsonPayload(payload: unknown): string[] {
   const lines: string[] = [];
   const visited = new Set<object>();
 
@@ -235,113 +235,146 @@ function extractDishesFromJsonPayload(payload: unknown): string[] {
   return lines;
 }
 
-export async function fetchWithPlaywright(
-  url: string,
-  rateLimiter: DomainRateLimiter,
-  robots: RobotsCache,
-): Promise<PlaywrightFetchOutcome> {
-  const parsed = await assertSafeUrl(url);
-  const allowed = await robots.isAllowed(url);
-  if (!allowed) {
-    throw new CrawlBlockedError(
-      'blocked_robots',
-      `Disallowed by robots.txt: ${url}`,
-    );
-  }
-  await rateLimiter.wait(parsed.hostname);
+export interface CollectPageMenuOutcomeOptions {
+  navTimeoutMs?: number;
+  networkIdleTimeoutMs?: number;
+  settleMs?: number;
+  blockMediaAndFonts?: boolean;
+  skipSsrfCheck?: boolean;
+  maxClicks?: number;
+  mapNavigationError?: (err: unknown, url: string) => Error;
+}
 
-  await playwrightSemaphore.acquire();
-  let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
+export async function collectPageMenuOutcome(
+  page: Page,
+  url: string,
+  opts: CollectPageMenuOutcomeOptions = {},
+): Promise<PlaywrightFetchOutcome> {
+  const navTimeoutMs = opts.navTimeoutMs ?? config.playwrightTimeoutMs;
+  const networkIdleTimeoutMs = opts.networkIdleTimeoutMs ?? 6500;
+  const settleMs = opts.settleMs ?? 1200;
+  const blockMediaAndFonts = opts.blockMediaAndFonts !== false;
+  const skipSsrfCheck = opts.skipSsrfCheck === true;
+  const maxClicks = opts.maxClicks ?? 6;
+  const mapNavigationError =
+    opts.mapNavigationError ?? classifyPlaywrightNavigationError;
+
+  const jsonSnippets: string[] = [];
+  const discoveredMenuUrls = new Set<string>();
+
+  const recordDiscoveredUrl = (candidate: string) => {
+    if (!candidate || candidate === url) return;
+    try {
+      const u = new URL(candidate);
+      if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
+      if (isRejectedDomain(u.toString())) return;
+      const st = classifyHostSourceType(u.toString());
+      if (isCrawlableSourceType(st)) {
+        discoveredMenuUrls.add(u.toString());
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const context =
+    typeof page.context === 'function' ? page.context() : null;
+
+  // Capture popup tabs opened by JS "Order Online" / "Ordering" buttons (e.g. Toast/Square)
+  const popupHandler = async (popup: Page) => {
+    try {
+      await popup
+        .waitForLoadState('domcontentloaded', { timeout: 5000 })
+        .catch(() => {});
+      const popupUrl = popup.url();
+      if (popupUrl && popupUrl !== 'about:blank') {
+        recordDiscoveredUrl(popupUrl);
+      }
+    } finally {
+      await popup.close().catch(() => {});
+    }
+  };
+
+  const routeHandler = (route: Route) => {
+    const rt = route.request().resourceType();
+    if (rt === 'media' || rt === 'font') {
+      return route.abort();
+    }
+    return route.continue();
+  };
+
+  const responseHandler = async (response: {
+    headers: () => Record<string, string>;
+    url: () => string;
+    text: () => Promise<string>;
+  }) => {
+    try {
+      const ct = (response.headers()['content-type'] ?? '').toLowerCase();
+      if (!ct.includes('application/json') && !ct.includes('+json')) return;
+      const reqUrl = response.url();
+      if (
+        /(google-analytics|sentry|segment|facebook|doubleclick|gtag)/i.test(
+          reqUrl,
+        )
+      ) {
+        return;
+      }
+      const len = Number(response.headers()['content-length'] ?? '0');
+      if (len > 4_000_000) return;
+      const body = await response.text();
+      if (body.length < 200 || body.length > 4_000_000) return;
+      if (!/(menu|item|dish|product|category|price|entree)/i.test(body)) return;
+      const parsedJson = JSON.parse(body);
+      const extracted = extractDishesFromJsonPayload(parsedJson);
+      if (extracted.length >= 5) {
+        jsonSnippets.push(extracted.join('\n'));
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  let routeAttached = false;
+  let popupAttached = false;
+  let responseAttached = false;
 
   try {
-    const browser = await getBrowser();
-    browserPagesServed++;
-    context = await browser.newContext({
-      userAgent: config.browserUserAgent,
-      viewport: { width: 1366, height: 900 },
-      locale: 'en-US',
-    });
+    if (context && typeof context.on === 'function') {
+      context.on('page', popupHandler);
+      popupAttached = true;
+    }
 
-    const page = await context.newPage();
-    const jsonSnippets: string[] = [];
-    const discoveredMenuUrls = new Set<string>();
+    if (blockMediaAndFonts && typeof page.route === 'function') {
+      await page.route('**/*', routeHandler);
+      routeAttached = true;
+    }
 
-    const recordDiscoveredUrl = (candidate: string) => {
-      if (!candidate || candidate === url) return;
-      try {
-        const u = new URL(candidate);
-        if (u.protocol !== 'http:' && u.protocol !== 'https:') return;
-        if (isRejectedDomain(u.toString())) return;
-        const st = classifyHostSourceType(u.toString());
-        if (isCrawlableSourceType(st)) {
-          discoveredMenuUrls.add(u.toString());
-        }
-      } catch {
-        // ignore
-      }
-    };
-
-    // Capture popup tabs opened by JS "Order Online" / "Ordering" buttons (e.g. Toast/Square)
-    context.on('page', async (popup) => {
-      try {
-        await popup.waitForLoadState('domcontentloaded', { timeout: 5000 }).catch(() => {});
-        const popupUrl = popup.url();
-        if (popupUrl && popupUrl !== 'about:blank') {
-          recordDiscoveredUrl(popupUrl);
-        }
-      } finally {
-        await popup.close().catch(() => {});
-      }
-    });
-
-    await page.route('**/*', (route) => {
-      const rt = route.request().resourceType();
-      if (rt === 'media' || rt === 'font') {
-        return route.abort();
-      }
-      return route.continue();
-    });
-
-    page.on('response', async (response) => {
-      try {
-        const ct = (response.headers()['content-type'] ?? '').toLowerCase();
-        if (!ct.includes('application/json') && !ct.includes('+json')) return;
-        const reqUrl = response.url();
-        if (/(google-analytics|sentry|segment|facebook|doubleclick|gtag)/i.test(reqUrl)) {
-          return;
-        }
-        const len = Number(response.headers()['content-length'] ?? '0');
-        if (len > 4_000_000) return;
-        const body = await response.text();
-        if (body.length < 200 || body.length > 4_000_000) return;
-        if (!/(menu|item|dish|product|category|price|entree)/i.test(body)) return;
-        const parsedJson = JSON.parse(body);
-        const extracted = extractDishesFromJsonPayload(parsedJson);
-        if (extracted.length >= 5) {
-          jsonSnippets.push(extracted.join('\n'));
-        }
-      } catch {
-        // ignore
-      }
-    });
+    if (typeof page.on === 'function') {
+      page.on('response', responseHandler);
+      responseAttached = true;
+    }
 
     let navRes: Awaited<ReturnType<typeof page.goto>>;
     try {
       navRes = await page.goto(url, {
         waitUntil: 'domcontentloaded',
-        timeout: config.playwrightTimeoutMs,
+        timeout: navTimeoutMs,
       });
     } catch (err) {
-      throw classifyPlaywrightNavigationError(err, url);
+      throw mapNavigationError(err, url);
     }
 
     const finalUrl = page.url();
-    await assertSafeUrl(finalUrl);
+    if (!skipSsrfCheck) {
+      await assertSafeUrl(finalUrl);
+    }
 
     await page
-      .waitForLoadState('networkidle', { timeout: 6500 })
+      .waitForLoadState('networkidle', { timeout: networkIdleTimeoutMs })
       .catch(() => {});
-    await page.waitForTimeout(1200);
+    if (settleMs > 0) {
+      await page.waitForTimeout(settleMs);
+    }
 
     const status = navRes?.status() ?? 200;
     const navHeaders = navRes?.headers();
@@ -366,7 +399,11 @@ export async function fetchWithPlaywright(
     tabTexts.push(mainText);
 
     // Harvest any live rendered links pointing to first-party ordering hosts or menu pages
-    for (const link of selectMenuSubLinks(finalUrl, html, config.maxMenuPagesPerRestaurant)) {
+    for (const link of selectMenuSubLinks(
+      finalUrl,
+      html,
+      config.maxMenuPagesPerRestaurant,
+    )) {
       recordDiscoveredUrl(link.url);
     }
 
@@ -389,7 +426,10 @@ export async function fetchWithPlaywright(
       ].join(', '),
     );
 
-    const clickCount = Math.min(await interactiveLocators.count().catch(() => 0), 6);
+    const clickCount = Math.min(
+      await interactiveLocators.count().catch(() => 0),
+      maxClicks,
+    );
     for (let i = 0; i < clickCount; i++) {
       try {
         const el = interactiveLocators.nth(i);
@@ -408,7 +448,11 @@ export async function fetchWithPlaywright(
 
         // If it's an anchor with an href, record it directly without even losing the current page
         const hrefAttr = await el.getAttribute('href').catch(() => null);
-        if (hrefAttr && !hrefAttr.startsWith('#') && !hrefAttr.startsWith('javascript:')) {
+        if (
+          hrefAttr &&
+          !hrefAttr.startsWith('#') &&
+          !hrefAttr.startsWith('javascript:')
+        ) {
           const resolvedHref = new URL(hrefAttr, page.url()).toString();
           recordDiscoveredUrl(resolvedHref);
           if (isFirstPartyOrderingUrl(resolvedHref)) {
@@ -470,6 +514,50 @@ export async function fetchWithPlaywright(
       discoveredImageUrls,
       discoveredMenuUrls: Array.from(discoveredMenuUrls),
     };
+  } finally {
+    if (responseAttached && typeof page.off === 'function') {
+      page.off('response', responseHandler);
+    }
+    if (popupAttached && context && typeof context.off === 'function') {
+      context.off('page', popupHandler);
+    }
+    if (routeAttached && typeof page.unroute === 'function') {
+      await page.unroute('**/*', routeHandler).catch(() => {});
+    }
+  }
+}
+
+export async function fetchWithPlaywright(
+  url: string,
+  rateLimiter: DomainRateLimiter,
+  robots: RobotsCache,
+): Promise<PlaywrightFetchOutcome> {
+  const parsed = await assertSafeUrl(url);
+  const allowed = await robots.isAllowed(url);
+  if (!allowed) {
+    throw new CrawlBlockedError(
+      'blocked_robots',
+      `Disallowed by robots.txt: ${url}`,
+    );
+  }
+  await rateLimiter.wait(parsed.hostname);
+
+  await playwrightSemaphore.acquire();
+  let context: Awaited<ReturnType<Browser['newContext']>> | null = null;
+
+  try {
+    const browser = await getBrowser();
+    browserPagesServed++;
+    context = await browser.newContext({
+      userAgent: config.browserUserAgent,
+      viewport: { width: 1366, height: 900 },
+      locale: 'en-US',
+    });
+
+    const page = await context.newPage();
+    return await collectPageMenuOutcome(page, url, {
+      blockMediaAndFonts: true,
+    });
   } finally {
     if (context) {
       await context.close().catch(() => {});

@@ -20,7 +20,14 @@ import {
   RobotsCache,
 } from './robots.js';
 import { fetchStatic } from './staticFetcher.js';
-import { closePlaywrightBrowser, fetchWithPlaywright } from './playwrightFetcher.js';
+import { closePlaywrightBrowser, fetchWithPlaywright, type PlaywrightFetchOutcome } from './playwrightFetcher.js';
+import {
+  BaseCloudBrowserProvider,
+  CloudBrowserAuthError,
+  CloudBrowserCapError,
+  CloudBrowserFetchError,
+} from './cloudBrowserProvider.js';
+import { BrightDataBrowserProvider } from './brightDataBrowser.js';
 import { closeVisionOcrClient, ocrImageFile, ocrPdfFile } from './visionOcr.js';
 import type {
   FailureTaxonomy,
@@ -36,6 +43,9 @@ export interface CrawlStageSummary {
   failed: number;
   snapshotsSaved: number;
   ocrPagesProcessed: number;
+  brightDataSessionsUsed: number;
+  brightDataRecovered: number;
+  stoppedAtBrightDataCap: boolean;
   byTier: Record<string, number>;
   byFailure: Record<string, number>;
 }
@@ -65,6 +75,9 @@ interface SingleRestaurantCrawlResult {
   snapshotsSaved: number;
   ocrPagesProcessed: number;
   tiersUsed: FetchTier[];
+  cloudSessionRan: boolean;
+  usedCloudRecovery: boolean;
+  haltedByCapOrAuth: boolean;
   failureTaxonomy?: FailureTaxonomy;
   failureMessage?: string;
 }
@@ -98,6 +111,8 @@ async function crawlSingleRestaurant(
   keepMedia: boolean,
   deadlineMs: number,
   onProgress?: (msg: string) => void,
+  cloudBrowserProvider?: BaseCloudBrowserProvider,
+  onlyWaf = false,
 ): Promise<SingleRestaurantCrawlResult> {
   const deadlineAt = Date.now() + deadlineMs;
   // Never crawl third-party marketplaces (DoorDash/UberEats/Grubhub/Yelp/Facebook)
@@ -111,6 +126,9 @@ async function crawlSingleRestaurant(
       snapshotsSaved: 0,
       ocrPagesProcessed: 0,
       tiersUsed: [],
+      cloudSessionRan: false,
+      usedCloudRecovery: false,
+      haltedByCapOrAuth: false,
       failureTaxonomy: restaurant.fallback_url ? 'marketplace_only' : 'no_website',
       failureMessage: restaurant.fallback_url
         ? `Only third-party marketplace fallback available (${restaurant.fallback_url})`
@@ -124,6 +142,10 @@ async function crawlSingleRestaurant(
   const tiersUsed = new Set<FetchTier>();
   let primaryTaxonomy: FailureTaxonomy | undefined;
   let primaryErrorMsg: string | undefined;
+  let cloudSessionsForRestaurant = 0;
+  let cloudSessionRan = false;
+  let usedCloudRecovery = false;
+  let haltedByCapOrAuth = false;
 
   const saveSnapshot = (params: {
     sourceUrl: string;
@@ -132,11 +154,11 @@ async function crawlSingleRestaurant(
     text: string;
     cachePath?: string;
     pageCount?: number;
-  }) => {
+  }): boolean => {
     const cleaned = params.text.trim();
-    if (cleaned.length < 80) return;
+    if (cleaned.length < 80) return false;
     // Never persist pure Linktree hub text as a menu snapshot (we follow its child links instead)
-    if (params.sourceType === 'link_hub') return;
+    if (params.sourceType === 'link_hub') return false;
     store.upsertSnapshot({
       restaurant_id: restaurant.id,
       source_url: params.sourceUrl,
@@ -149,6 +171,7 @@ async function crawlSingleRestaurant(
     });
     snapshotsSaved++;
     tiersUsed.add(params.tier);
+    return true;
   };
 
   const visitedUrls = new Set<string>();
@@ -204,6 +227,12 @@ async function crawlSingleRestaurant(
 
     const preferPlaywrightFirst = isSpaLikelyUrl(item.url);
     const onLinkHub = isLinkHubUrl(item.url);
+    const skipLocalForWafPrimary =
+      onlyWaf &&
+      Boolean(cloudBrowserProvider) &&
+      item.depth === 0 &&
+      !item.isProbe &&
+      item.url === primaryUrl;
 
     try {
       let htmlForDiscovery = '';
@@ -211,193 +240,339 @@ async function crawlSingleRestaurant(
       let capturedCleanText = false;
       const pwDiscoveredLinks: string[] = [];
 
-      // Tier 1: Static HTTP + Cheerio + pdf-parse
-      if (!preferPlaywrightFirst) {
-        const staticRes = await fetchStatic(
-          restaurant.id,
-          item.url,
-          rateLimiter,
-          robots,
-        );
-        finalUrl = staticRes.finalUrl;
+      const applyCloudOutcome = (
+        cloudRes: PlaywrightFetchOutcome,
+        targetUrl: string,
+      ) => {
+        if (!cloudBrowserProvider) return;
+        finalUrl = cloudRes.finalUrl;
         visitedUrls.add(finalUrl);
+        htmlForDiscovery = cloudRes.html || htmlForDiscovery;
+        pwDiscoveredLinks.push(...cloudRes.discoveredMenuUrls);
 
-        if (staticRes.kind === 'pdf') {
-          if (!staticRes.needsVisionOcr && staticRes.text.length >= 200) {
+        const isLinkHubPage = isLinkHubUrl(targetUrl) || isLinkHubUrl(finalUrl);
+        const finalSourceType: HostSourceType = isLinkHubPage
+          ? 'link_hub'
+          : classifyHostSourceType(finalUrl);
+
+        if (!isLinkHubPage && cloudRes.interceptedMenuJsonText.length >= 250) {
+          if (
             saveSnapshot({
               sourceUrl: finalUrl,
-              sourceType: currentSourceType,
-              tier: 'static_pdf',
-              text: staticRes.text,
-              cachePath: keepMedia ? staticRes.cachePath : undefined,
-              pageCount: staticRes.pageCount,
-            });
-            if (!keepMedia && staticRes.cachePath) {
-              fs.rmSync(staticRes.cachePath, { force: true });
-            }
-            capturedCleanText = true;
-          } else if (staticRes.cachePath && ocrBudgetRemaining > 0) {
-            onProgress?.(
-              `  [tier3:ocr-pdf] ${restaurant.name} -> ${finalUrl} (budget=${ocrBudgetRemaining}p)`,
-            );
-            const ocrRes = await ocrPdfFile(
-              restaurant.id,
-              staticRes.cachePath,
-              ocrBudgetRemaining,
-              budget,
-              { keepMedia },
-            );
-            ocrBudgetRemaining -= ocrRes.pagesProcessed;
-            ocrPagesProcessed += ocrRes.pagesProcessed;
-            if (ocrRes.transcript.length >= 80) {
-              saveSnapshot({
-                sourceUrl: finalUrl,
-                sourceType: currentSourceType,
-                tier: 'vision_ocr',
-                text: ocrRes.transcript,
-                cachePath: keepMedia ? staticRes.cachePath : undefined,
-                pageCount: ocrRes.pagesProcessed,
-              });
-              capturedCleanText = true;
-            }
-          } else if (!keepMedia && staticRes.cachePath) {
-            fs.rmSync(staticRes.cachePath, { force: true });
-          }
-          continue;
-        }
-
-        if (
-          staticRes.kind === 'jpeg' ||
-          staticRes.kind === 'png' ||
-          staticRes.kind === 'webp'
-        ) {
-          if (staticRes.cachePath && ocrBudgetRemaining > 0) {
-            onProgress?.(`  [tier3:ocr-img] ${restaurant.name} -> ${finalUrl}`);
-            const ocrRes = await ocrImageFile(
-              restaurant.id,
-              staticRes.cachePath,
-              staticRes.kind,
-              budget,
-              { keepMedia },
-            );
-            ocrBudgetRemaining -= ocrRes.pagesProcessed;
-            ocrPagesProcessed += ocrRes.pagesProcessed;
-            if (ocrRes.transcript.length >= 80) {
-              saveSnapshot({
-                sourceUrl: finalUrl,
-                sourceType: currentSourceType,
-                tier: 'vision_ocr',
-                text: ocrRes.transcript,
-                cachePath: keepMedia ? staticRes.cachePath : undefined,
-                pageCount: 1,
-              });
-            }
-          } else if (!keepMedia && staticRes.cachePath) {
-            fs.rmSync(staticRes.cachePath, { force: true });
-          }
-          continue;
-        }
-
-        htmlForDiscovery = staticRes.html ?? '';
-        if (
-          !staticRes.needsPlaywright &&
-          (textLooksLikeMenu(staticRes.text) ||
-            (item.isMenuTarget && staticRes.text.length >= 300))
-        ) {
-          saveSnapshot({
-            sourceUrl: finalUrl,
-            sourceType: currentSourceType,
-            tier: 'static_html',
-            text: staticRes.text,
-          });
-          capturedCleanText = true;
-        }
-
-        // Escalate to Tier 2 Playwright if SPA shell, sparse menu page, or depth-0 homepage with no prices
-        const shouldEscalatePlaywright =
-          staticRes.needsPlaywright ||
-          (!capturedCleanText && item.isMenuTarget) ||
-          (item.depth === 0 && !capturedCleanText && !item.isProbe);
-
-        if (shouldEscalatePlaywright) {
-          onProgress?.(`  [tier2:playwright] ${restaurant.name} -> ${finalUrl}`);
-          const pwRes = await fetchWithPlaywright(finalUrl, rateLimiter, robots);
-          finalUrl = pwRes.finalUrl;
-          htmlForDiscovery = pwRes.html || htmlForDiscovery;
-          pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
-
-          if (pwRes.interceptedMenuJsonText.length >= 250) {
-            saveSnapshot({
-              sourceUrl: finalUrl,
-              sourceType: classifyHostSourceType(finalUrl),
-              tier: 'playwright_json',
-              text: pwRes.interceptedMenuJsonText,
-            });
-            capturedCleanText = true;
-          } else if (
-            !onLinkHub &&
-            (textLooksLikeMenu(pwRes.renderedText) ||
-              (item.isMenuTarget && pwRes.renderedText.length >= 250))
+              sourceType: finalSourceType,
+              tier: cloudBrowserProvider.jsonTier,
+              text: cloudRes.interceptedMenuJsonText,
+            })
           ) {
+            capturedCleanText = true;
+            usedCloudRecovery = true;
+          }
+        } else if (
+          !isLinkHubPage &&
+          (textLooksLikeMenu(cloudRes.renderedText) ||
+            cloudRes.renderedText.length >= 250)
+        ) {
+          if (
             saveSnapshot({
               sourceUrl: finalUrl,
-              sourceType: classifyHostSourceType(finalUrl),
-              tier: 'playwright',
-              text: pwRes.renderedText,
-            });
+              sourceType: finalSourceType,
+              tier: cloudBrowserProvider.browserTier,
+              text: cloudRes.renderedText,
+            })
+          ) {
             capturedCleanText = true;
-          }
-
-          for (const pdfUrl of pwRes.discoveredPdfUrls) {
-            if (!visitedUrls.has(pdfUrl)) {
-              queue.unshift({ url: pdfUrl, depth: item.depth + 1, isMenuTarget: true });
-            }
-          }
-          if (!capturedCleanText && ocrBudgetRemaining > 0) {
-            for (const imgUrl of pwRes.discoveredImageUrls.slice(0, ocrBudgetRemaining)) {
-              if (!visitedUrls.has(imgUrl)) {
-                queue.push({ url: imgUrl, depth: item.depth + 1, isMenuTarget: true });
-              }
-            }
+            usedCloudRecovery = true;
           }
         }
-      } else {
-        // Direct Tier 2 Playwright for known SPA ordering hosts & Linktree link hubs
-        onProgress?.(`  [tier2:spa] ${restaurant.name} -> ${item.url}`);
-        const pwRes = await fetchWithPlaywright(item.url, rateLimiter, robots);
-        finalUrl = pwRes.finalUrl;
-        visitedUrls.add(finalUrl);
-        htmlForDiscovery = pwRes.html;
-        pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
 
-        if (pwRes.interceptedMenuJsonText.length >= 250) {
-          saveSnapshot({
-            sourceUrl: finalUrl,
-            sourceType: classifyHostSourceType(finalUrl),
-            tier: 'playwright_json',
-            text: pwRes.interceptedMenuJsonText,
-          });
-          capturedCleanText = true;
-        } else if (!onLinkHub && pwRes.renderedText.length >= 250) {
-          saveSnapshot({
-            sourceUrl: finalUrl,
-            sourceType: classifyHostSourceType(finalUrl),
-            tier: 'playwright',
-            text: pwRes.renderedText,
-          });
-          capturedCleanText = true;
-        }
-
-        for (const pdfUrl of pwRes.discoveredPdfUrls) {
+        for (const pdfUrl of cloudRes.discoveredPdfUrls) {
           if (!visitedUrls.has(pdfUrl)) {
-            queue.unshift({ url: pdfUrl, depth: item.depth + 1, isMenuTarget: true });
+            queue.unshift({
+              url: pdfUrl,
+              depth: item.depth + 1,
+              isMenuTarget: true,
+            });
           }
         }
         if (!capturedCleanText && ocrBudgetRemaining > 0) {
-          for (const imgUrl of pwRes.discoveredImageUrls.slice(0, ocrBudgetRemaining)) {
+          for (const imgUrl of cloudRes.discoveredImageUrls.slice(
+            0,
+            ocrBudgetRemaining,
+          )) {
             if (!visitedUrls.has(imgUrl)) {
-              queue.push({ url: imgUrl, depth: item.depth + 1, isMenuTarget: true });
+              queue.push({
+                url: imgUrl,
+                depth: item.depth + 1,
+                isMenuTarget: true,
+              });
             }
+          }
+        }
+      };
+
+      const attemptCloudFetch = async (
+        targetUrl: string,
+        wafError?: CrawlBlockedError,
+      ): Promise<boolean> => {
+        if (!cloudBrowserProvider) return false;
+        if (cloudSessionsForRestaurant >= 2) return false;
+        if (!cloudBrowserProvider.canAttempt()) {
+          haltedByCapOrAuth = true;
+          if (!item.isProbe && !primaryTaxonomy) {
+            primaryTaxonomy = wafError?.taxonomy ?? 'blocked_waf';
+            primaryErrorMsg =
+              wafError?.message ??
+              cloudBrowserProvider.haltReason ??
+              'Cloud browser session cap or auth halt reached';
+          }
+          return false;
+        }
+        cloudSessionsForRestaurant++;
+        onProgress?.(
+          `  [tier2.5:${cloudBrowserProvider.name}] ${restaurant.name} -> ${targetUrl}`,
+        );
+        const cloudRes = await cloudBrowserProvider.fetch(
+          targetUrl,
+          rateLimiter,
+          robots,
+        );
+        cloudSessionRan = true;
+        applyCloudOutcome(cloudRes, targetUrl);
+        return true;
+      };
+
+      if (skipLocalForWafPrimary) {
+        const ran = await attemptCloudFetch(item.url);
+        if (!ran && haltedByCapOrAuth) {
+          break;
+        }
+      } else {
+        try {
+          // Tier 1: Static HTTP + Cheerio + pdf-parse
+          if (!preferPlaywrightFirst) {
+            const staticRes = await fetchStatic(
+              restaurant.id,
+              item.url,
+              rateLimiter,
+              robots,
+            );
+            finalUrl = staticRes.finalUrl;
+            visitedUrls.add(finalUrl);
+
+            if (staticRes.kind === 'pdf') {
+              if (!staticRes.needsVisionOcr && staticRes.text.length >= 200) {
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: currentSourceType,
+                  tier: 'static_pdf',
+                  text: staticRes.text,
+                  cachePath: keepMedia ? staticRes.cachePath : undefined,
+                  pageCount: staticRes.pageCount,
+                });
+                if (!keepMedia && staticRes.cachePath) {
+                  fs.rmSync(staticRes.cachePath, { force: true });
+                }
+                capturedCleanText = true;
+              } else if (staticRes.cachePath && ocrBudgetRemaining > 0) {
+                onProgress?.(
+                  `  [tier3:ocr-pdf] ${restaurant.name} -> ${finalUrl} (budget=${ocrBudgetRemaining}p)`,
+                );
+                const ocrRes = await ocrPdfFile(
+                  restaurant.id,
+                  staticRes.cachePath,
+                  ocrBudgetRemaining,
+                  budget,
+                  { keepMedia },
+                );
+                ocrBudgetRemaining -= ocrRes.pagesProcessed;
+                ocrPagesProcessed += ocrRes.pagesProcessed;
+                if (ocrRes.transcript.length >= 80) {
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: currentSourceType,
+                    tier: 'vision_ocr',
+                    text: ocrRes.transcript,
+                    cachePath: keepMedia ? staticRes.cachePath : undefined,
+                    pageCount: ocrRes.pagesProcessed,
+                  });
+                  capturedCleanText = true;
+                }
+              } else if (!keepMedia && staticRes.cachePath) {
+                fs.rmSync(staticRes.cachePath, { force: true });
+              }
+              continue;
+            }
+
+            if (
+              staticRes.kind === 'jpeg' ||
+              staticRes.kind === 'png' ||
+              staticRes.kind === 'webp'
+            ) {
+              if (staticRes.cachePath && ocrBudgetRemaining > 0) {
+                onProgress?.(`  [tier3:ocr-img] ${restaurant.name} -> ${finalUrl}`);
+                const ocrRes = await ocrImageFile(
+                  restaurant.id,
+                  staticRes.cachePath,
+                  staticRes.kind,
+                  budget,
+                  { keepMedia },
+                );
+                ocrBudgetRemaining -= ocrRes.pagesProcessed;
+                ocrPagesProcessed += ocrRes.pagesProcessed;
+                if (ocrRes.transcript.length >= 80) {
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: currentSourceType,
+                    tier: 'vision_ocr',
+                    text: ocrRes.transcript,
+                    cachePath: keepMedia ? staticRes.cachePath : undefined,
+                    pageCount: 1,
+                  });
+                }
+              } else if (!keepMedia && staticRes.cachePath) {
+                fs.rmSync(staticRes.cachePath, { force: true });
+              }
+              continue;
+            }
+
+            htmlForDiscovery = staticRes.html ?? '';
+            const staticFinalIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
+            if (
+              !staticRes.needsPlaywright &&
+              !staticFinalIsLinkHub &&
+              (textLooksLikeMenu(staticRes.text) ||
+                (item.isMenuTarget && staticRes.text.length >= 300))
+            ) {
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'static_html',
+                  text: staticRes.text,
+                })
+              ) {
+                capturedCleanText = true;
+              }
+            }
+
+            // Escalate to Tier 2 Playwright if SPA shell, sparse menu page, or depth-0 homepage with no prices
+            const shouldEscalatePlaywright =
+              staticRes.needsPlaywright ||
+              (!capturedCleanText && item.isMenuTarget) ||
+              (item.depth === 0 && !capturedCleanText && !item.isProbe);
+
+            if (shouldEscalatePlaywright) {
+              onProgress?.(`  [tier2:playwright] ${restaurant.name} -> ${finalUrl}`);
+              const pwRes = await fetchWithPlaywright(finalUrl, rateLimiter, robots);
+              finalUrl = pwRes.finalUrl;
+              htmlForDiscovery = pwRes.html || htmlForDiscovery;
+              pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
+              const pwIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
+
+              if (!pwIsLinkHub && pwRes.interceptedMenuJsonText.length >= 250) {
+                if (
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: classifyHostSourceType(finalUrl),
+                    tier: 'playwright_json',
+                    text: pwRes.interceptedMenuJsonText,
+                  })
+                ) {
+                  capturedCleanText = true;
+                }
+              } else if (
+                !pwIsLinkHub &&
+                (textLooksLikeMenu(pwRes.renderedText) ||
+                  (item.isMenuTarget && pwRes.renderedText.length >= 250))
+              ) {
+                if (
+                  saveSnapshot({
+                    sourceUrl: finalUrl,
+                    sourceType: classifyHostSourceType(finalUrl),
+                    tier: 'playwright',
+                    text: pwRes.renderedText,
+                  })
+                ) {
+                  capturedCleanText = true;
+                }
+              }
+
+              for (const pdfUrl of pwRes.discoveredPdfUrls) {
+                if (!visitedUrls.has(pdfUrl)) {
+                  queue.unshift({ url: pdfUrl, depth: item.depth + 1, isMenuTarget: true });
+                }
+              }
+              if (!capturedCleanText && ocrBudgetRemaining > 0) {
+                for (const imgUrl of pwRes.discoveredImageUrls.slice(0, ocrBudgetRemaining)) {
+                  if (!visitedUrls.has(imgUrl)) {
+                    queue.push({ url: imgUrl, depth: item.depth + 1, isMenuTarget: true });
+                  }
+                }
+              }
+            }
+          } else {
+            // Direct Tier 2 Playwright for known SPA ordering hosts & Linktree link hubs
+            onProgress?.(`  [tier2:spa] ${restaurant.name} -> ${item.url}`);
+            const pwRes = await fetchWithPlaywright(item.url, rateLimiter, robots);
+            finalUrl = pwRes.finalUrl;
+            visitedUrls.add(finalUrl);
+            htmlForDiscovery = pwRes.html;
+            pwDiscoveredLinks.push(...pwRes.discoveredMenuUrls);
+            const pwIsLinkHub = onLinkHub || isLinkHubUrl(finalUrl);
+
+            if (!pwIsLinkHub && pwRes.interceptedMenuJsonText.length >= 250) {
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'playwright_json',
+                  text: pwRes.interceptedMenuJsonText,
+                })
+              ) {
+                capturedCleanText = true;
+              }
+            } else if (!pwIsLinkHub && pwRes.renderedText.length >= 250) {
+              if (
+                saveSnapshot({
+                  sourceUrl: finalUrl,
+                  sourceType: classifyHostSourceType(finalUrl),
+                  tier: 'playwright',
+                  text: pwRes.renderedText,
+                })
+              ) {
+                capturedCleanText = true;
+              }
+            }
+
+            for (const pdfUrl of pwRes.discoveredPdfUrls) {
+              if (!visitedUrls.has(pdfUrl)) {
+                queue.unshift({ url: pdfUrl, depth: item.depth + 1, isMenuTarget: true });
+              }
+            }
+            if (!capturedCleanText && ocrBudgetRemaining > 0) {
+              for (const imgUrl of pwRes.discoveredImageUrls.slice(0, ocrBudgetRemaining)) {
+                if (!visitedUrls.has(imgUrl)) {
+                  queue.push({ url: imgUrl, depth: item.depth + 1, isMenuTarget: true });
+                }
+              }
+            }
+          }
+        } catch (localErr) {
+          if (
+            localErr instanceof CrawlBlockedError &&
+            localErr.taxonomy === 'blocked_waf' &&
+            cloudBrowserProvider &&
+            !item.isProbe
+          ) {
+            const escalated = await attemptCloudFetch(item.url, localErr);
+            if (!escalated) {
+              if (haltedByCapOrAuth) {
+                break;
+              }
+              throw localErr;
+            }
+          } else {
+            throw localErr;
           }
         }
       }
@@ -468,6 +643,30 @@ async function crawlSingleRestaurant(
       if (err instanceof Error && err.name === 'BudgetCapError') {
         throw err;
       }
+      if (err instanceof CloudBrowserCapError || err instanceof CloudBrowserAuthError) {
+        haltedByCapOrAuth = true;
+        if (!item.isProbe && !primaryTaxonomy) {
+          primaryTaxonomy = 'blocked_waf';
+          primaryErrorMsg = err.message;
+        }
+        break;
+      }
+      if (err instanceof CloudBrowserFetchError) {
+        if (err.cdpSessionRan) {
+          cloudSessionRan = true;
+        }
+        if (!item.isProbe && !primaryTaxonomy) {
+          primaryTaxonomy = err.taxonomy;
+          primaryErrorMsg = err.message;
+        }
+        if (onlyWaf || !err.cdpSessionRan || err.taxonomy === 'blocked_waf') {
+          break;
+        }
+        if (item.depth === 0 && !item.isProbe) {
+          maybeEnqueueDirectProbes();
+        }
+        continue;
+      }
       // Preserve PRIMARY entry failure taxonomy; never let secondary probe errors mask it
       if (!item.isProbe && !primaryTaxonomy) {
         if (err instanceof CrawlBlockedError) {
@@ -490,6 +689,9 @@ async function crawlSingleRestaurant(
     snapshotsSaved,
     ocrPagesProcessed,
     tiersUsed: Array.from(tiersUsed),
+    cloudSessionRan,
+    usedCloudRecovery: usedCloudRecovery || (cloudSessionRan && snapshotsSaved > 0),
+    haltedByCapOrAuth,
     failureTaxonomy:
       snapshotsSaved === 0 ? (primaryTaxonomy ?? 'empty_menu') : undefined,
     failureMessage:
@@ -511,10 +713,25 @@ export async function runCrawlStage(
     keepMedia?: boolean;
     deadlineMs?: number;
     restaurantIds?: number[];
+    onlyWaf?: boolean;
+    minPriority?: number;
+    cloudBrowserProvider?: BaseCloudBrowserProvider;
+    useBrightData?: boolean;
+    maxBrightDataSessions?: number;
     shouldStop?: () => boolean;
     onProgress?: (msg: string) => void;
   } = {},
 ): Promise<CrawlStageSummary> {
+  const cloudBrowserProvider =
+    options.cloudBrowserProvider ??
+    (options.useBrightData
+      ? new BrightDataBrowserProvider({
+          maxSessions:
+            options.maxBrightDataSessions ?? config.brightDataMaxSessions,
+          onProgress: options.onProgress,
+        })
+      : undefined);
+
   const recovered = store.recoverStuckRunningJobs('crawl');
   if (recovered > 0) {
     options.onProgress?.(
@@ -528,6 +745,9 @@ export async function runCrawlStage(
     onlyFailed: options.onlyFailed,
     force: options.force,
     restaurantIds: options.restaurantIds,
+    onlyWaf: options.onlyWaf,
+    wafMissTag: cloudBrowserProvider?.missTag,
+    minPriority: options.minPriority,
   });
 
   const summary: CrawlStageSummary = {
@@ -537,6 +757,9 @@ export async function runCrawlStage(
     failed: 0,
     snapshotsSaved: 0,
     ocrPagesProcessed: 0,
+    brightDataSessionsUsed: 0,
+    brightDataRecovered: 0,
+    stoppedAtBrightDataCap: false,
     byTier: {},
     byFailure: {},
   };
@@ -546,7 +769,11 @@ export async function runCrawlStage(
   const rateLimiter = new DomainRateLimiter();
   const robots = new RobotsCache();
   const keepMedia = options.keepMedia ?? config.keepMediaCache;
-  const deadlineMs = options.deadlineMs ?? config.crawlRestaurantDeadlineMs;
+  const deadlineMs =
+    options.deadlineMs ??
+    (cloudBrowserProvider
+      ? config.crawlBrightDataDeadlineMs
+      : config.crawlRestaurantDeadlineMs);
   const concurrency = Math.max(
     1,
     Math.min(options.concurrency ?? config.crawlConcurrency, targets.length),
@@ -554,11 +781,23 @@ export async function runCrawlStage(
 
   let cursor = 0;
   let budgetTripped: Error | null = null;
+  let cloudHalted = false;
   const inFlightBrandDomains = new Map<string, Promise<void>>();
 
   const worker = async () => {
     while (true) {
-      if (budgetTripped || options.shouldStop?.()) return;
+      if (budgetTripped || cloudHalted || options.shouldStop?.()) return;
+      if (
+        options.onlyWaf &&
+        cloudBrowserProvider &&
+        !cloudBrowserProvider.canAttempt()
+      ) {
+        if (!cloudBrowserProvider.authHalted) {
+          summary.stoppedAtBrightDataCap = true;
+        }
+        cloudHalted = true;
+        return;
+      }
       const idx = cursor++;
       if (idx >= targets.length) return;
 
@@ -581,6 +820,9 @@ export async function runCrawlStage(
           summary.succeeded++;
           summary.clonedFromSibling++;
           summary.snapshotsSaved += reused.kind === 'dishes' ? 1 : reused.count;
+          if (reused.kind === 'snapshots') {
+            store.updateJob(r.id, 'extract', 'pending');
+          }
           summary.byTier['chain_clone'] =
             (summary.byTier['chain_clone'] ?? 0) + 1;
           options.onProgress?.(
@@ -612,6 +854,8 @@ export async function runCrawlStage(
           keepMedia,
           deadlineMs,
           options.onProgress,
+          cloudBrowserProvider,
+          Boolean(options.onlyWaf),
         );
         summary.snapshotsSaved += res.snapshotsSaved;
         summary.ocrPagesProcessed += res.ocrPagesProcessed;
@@ -622,8 +866,12 @@ export async function runCrawlStage(
 
         if (res.snapshotsSaved > 0) {
           summary.succeeded++;
+          if (res.usedCloudRecovery) {
+            summary.brightDataRecovered++;
+          }
           store.updateRestaurantCrawlStatus(r.id, 'crawled', null);
           store.updateJob(r.id, 'crawl', 'done');
+          store.updateJob(r.id, 'extract', 'pending');
           options.onProgress?.(
             `[crawl:ok] ${r.name} -> ${res.snapshotsSaved} snapshot(s) [${res.tiersUsed.join(',')}]`,
           );
@@ -631,21 +879,77 @@ export async function runCrawlStage(
           summary.failed++;
           const tax = res.failureTaxonomy ?? 'empty_menu';
           summary.byFailure[tax] = (summary.byFailure[tax] ?? 0) + 1;
-          const reason = `${tax}: ${(res.failureMessage ?? '').slice(0, 180)}`;
-          store.updateRestaurantCrawlStatus(
-            r.id,
-            tax === 'marketplace_only' || tax === 'no_website'
-              ? 'no_website'
-              : 'failed',
-            reason,
-          );
-          store.updateJob(
-            r.id,
-            'crawl',
-            tax === 'marketplace_only' || tax === 'no_website' ? 'done' : 'failed',
-            reason,
-          );
-          options.onProgress?.(`[crawl:fail] ${r.name} -> ${reason}`);
+          const hadPlainWaf =
+            r.crawl_status === 'failed' &&
+            (r.error_reason ?? '').startsWith('blocked_waf');
+
+          if (res.haltedByCapOrAuth) {
+            if (hadPlainWaf) {
+              store.updateJob(
+                r.id,
+                'crawl',
+                'failed',
+                r.error_reason ?? 'cloud_browser_halted',
+              );
+            } else {
+              const reason = `${tax}: ${(res.failureMessage ?? '').slice(0, 180)}`;
+              store.updateRestaurantCrawlStatus(r.id, 'failed', reason);
+              store.updateJob(r.id, 'crawl', 'failed', reason);
+            }
+            if (cloudBrowserProvider && !cloudBrowserProvider.authHalted) {
+              summary.stoppedAtBrightDataCap = true;
+            }
+            if (options.onlyWaf) {
+              cloudHalted = true;
+            }
+            options.onProgress?.(
+              `[crawl:halted] ${r.name} -> cloud browser halted (${res.failureMessage ?? 'cap/auth'})`,
+            );
+          } else if (res.cloudSessionRan && cloudBrowserProvider) {
+            const detail = `${tax}: ${res.failureMessage ?? 'no menu captured'}`.slice(
+              0,
+              150,
+            );
+            const reason = `blocked_waf: ${cloudBrowserProvider.missTag} (${detail})`;
+            store.updateRestaurantCrawlStatus(r.id, 'failed', reason);
+            store.updateJob(r.id, 'crawl', 'failed', reason);
+            options.onProgress?.(`[crawl:fail] ${r.name} -> ${reason}`);
+          } else if (
+            options.onlyWaf &&
+            hadPlainWaf &&
+            (tax === 'timeout' ||
+              tax === 'probe_blocked' ||
+              tax === 'unknown_error')
+          ) {
+            // Transient pre-session / CDP connect failure: preserve plain blocked_waf without missTag
+            store.updateJob(
+              r.id,
+              'crawl',
+              'failed',
+              r.error_reason ?? res.failureMessage ?? 'cloud_connect_failed',
+            );
+            options.onProgress?.(
+              `[crawl:fail] ${r.name} -> preserved blocked_waf (${tax}: ${(res.failureMessage ?? '').slice(0, 140)})`,
+            );
+          } else {
+            const reason = `${tax}: ${(res.failureMessage ?? '').slice(0, 180)}`;
+            store.updateRestaurantCrawlStatus(
+              r.id,
+              tax === 'marketplace_only' || tax === 'no_website'
+                ? 'no_website'
+                : 'failed',
+              reason,
+            );
+            store.updateJob(
+              r.id,
+              'crawl',
+              tax === 'marketplace_only' || tax === 'no_website'
+                ? 'done'
+                : 'failed',
+              reason,
+            );
+            options.onProgress?.(`[crawl:fail] ${r.name} -> ${reason}`);
+          }
         }
       } catch (err) {
         if (err instanceof Error && err.name === 'BudgetCapError') {
@@ -679,6 +983,7 @@ export async function runCrawlStage(
   try {
     await Promise.all(Array.from({ length: concurrency }, () => worker()));
   } finally {
+    summary.brightDataSessionsUsed = cloudBrowserProvider?.sessionsUsed ?? 0;
     await closePlaywrightBrowser();
     closeVisionOcrClient();
   }

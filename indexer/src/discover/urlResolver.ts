@@ -685,6 +685,7 @@ export async function runResolveStage(
     concurrency?: number;
     preloadedOvertureIndex?: OvertureSpatialIndex | null;
     restaurantIds?: number[];
+    minPriority?: number;
     fetchFn?: typeof fetch;
     skipSsrfCheck?: boolean;
     lookupGroundingFn?: GroundingLookupFn;
@@ -705,6 +706,7 @@ export async function runResolveStage(
     onlyFailed: options.onlyFailed,
     force: options.force,
     restaurantIds: options.restaurantIds,
+    minPriority: options.minPriority,
   });
 
   const summary: ResolveStageSummary = {
