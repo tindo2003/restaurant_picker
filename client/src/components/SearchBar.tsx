@@ -1,6 +1,9 @@
-import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
+import { Crosshair, Loader2, MapPin, Mic, MicOff, Search, Utensils } from 'lucide-react';
 import type { FormEvent } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
+import { isVoicePickerValue, LANGUAGE_PACKS } from '../voice/languagePacks';
+import { formatProgress } from '../voice/modelCache';
+import { useVoiceSearch } from '../voice/useVoiceSearch';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -57,6 +60,26 @@ export function SearchBar({
     onSubmit();
   };
 
+  const voice = useVoiceSearch({
+    query,
+    onQueryChange,
+    onFinal: (text) => {
+      onSubmit(text);
+    },
+  });
+
+  const voiceBusy = voice.status === 'loading' || voice.status === 'finishing';
+  const voiceListening = voice.status === 'listening';
+  const voiceMessage = voice.error
+    ? voice.error
+    : voice.progress
+      ? formatProgress(voice.progress)
+      : voiceListening
+        ? 'Listening… click the mic again to stop.'
+        : voice.status === 'finishing'
+          ? 'Finishing transcription…'
+          : null;
+
   const cityShort = locationText.split(',')[0]?.trim() || 'Bay Area';
   const heroHeading =
     hasSearched && expansion
@@ -93,8 +116,10 @@ export function SearchBar({
           <span className="zine-mark">DishMap</span>
 
           <form className="zine-form" onSubmit={handleFormSubmit}>
-            <label className="zine-field" htmlFor="dish-query-input">
-              <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
+            <div className="zine-field">
+              <label className="zine-field-icon-label" htmlFor="dish-query-input">
+                <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
+              </label>
               <input
                 id="dish-query-input"
                 type="text"
@@ -104,7 +129,44 @@ export function SearchBar({
                 placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
                 autoComplete="off"
               />
-            </label>
+              <select
+                id="voice-lang-select"
+                className="voice-lang"
+                value={voice.picker}
+                disabled={voiceListening || voiceBusy}
+                aria-label="Voice search language"
+                title="Voice search language"
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (isVoicePickerValue(value)) voice.setPicker(value);
+                }}
+              >
+                <option value="auto">Auto</option>
+                {LANGUAGE_PACKS.map((pack) => (
+                  <option key={pack.id} value={pack.id}>
+                    {pack.shortLabel}
+                  </option>
+                ))}
+              </select>
+              <button
+                id="voice-search-btn"
+                type="button"
+                className={`gps-btn voice-btn${voiceListening ? ' listening' : ''}`}
+                onClick={voice.toggle}
+                disabled={voiceBusy}
+                title={voiceListening ? 'Stop voice search' : 'Search by voice'}
+                aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
+                aria-pressed={voiceListening}
+              >
+                {voiceBusy ? (
+                  <Loader2 size={16} className="spin" />
+                ) : voiceListening ? (
+                  <MicOff size={16} />
+                ) : (
+                  <Mic size={16} />
+                )}
+              </button>
+            </div>
 
             <label className="zine-field" htmlFor="location-input">
               <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
@@ -169,6 +231,24 @@ export function SearchBar({
               )}
             </button>
           </form>
+          {voiceMessage && (
+            <p
+              className={`voice-inline${voice.error ? ' voice-inline-error' : ''}`}
+              role={voice.error ? 'alert' : 'status'}
+            >
+              {voiceMessage}
+              {voice.progress && voice.progress.total > 0 && (
+                <span className="voice-progress-track" aria-hidden="true">
+                  <span
+                    className="voice-progress-fill"
+                    style={{
+                      width: `${Math.min(100, Math.round((voice.progress.loaded / voice.progress.total) * 100))}%`,
+                    }}
+                  />
+                </span>
+              )}
+            </p>
+          )}
         </div>
       </header>
 

@@ -123,6 +123,64 @@ a:focus-visible {
   margin-right: 8px;
 }
 
+.zine-field-icon-label {
+  display: inline-flex;
+  align-items: center;
+}
+
+.voice-lang {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  padding: 4px 2px;
+  margin-left: 4px;
+  cursor: pointer;
+  max-width: 3.4rem;
+}
+
+.voice-lang:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.voice-btn.listening {
+  color: var(--awning);
+}
+
+.voice-inline {
+  flex: 1 1 100%;
+  margin: 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.voice-inline-error {
+  color: #7d1a00;
+}
+
+.voice-progress-track {
+  display: block;
+  height: 6px;
+  background: var(--paper-tint);
+  border: 1px solid var(--ink);
+  overflow: hidden;
+  max-width: 280px;
+}
+
+.voice-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--awning);
+}
+
 .zine-input {
   width: 100%;
   min-width: 0;
