@@ -53,7 +53,7 @@ export function FilterBar({
             className="refresh-live-btn"
             onClick={onRefreshLive}
             disabled={loading}
-            title="Bypass the 7-day cache and re-check menus live"
+            title="Search live web & Google Maps for additional spots and fresh menu checks"
           >
             <RefreshCw size={13} className={loading ? 'spin' : ''} />
             Check again live
