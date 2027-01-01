@@ -9,6 +9,7 @@ export interface OpeningPeriodPoint {
   hour: number; // 0..23
   minute: number; // 0..59
   date?: OpeningPeriodDate;
+  truncated?: boolean;
 }
 
 export interface OpeningPeriod {
@@ -401,12 +402,14 @@ function parseHoursDayScheduleInternal(
   }
 
   const segments = cleaned
-    .split(/\s*[,;]\s*/)
+    .split(/\s*(?:[,;&/]|\band\b)\s*/i)
     .map((s) => s.trim())
     .filter(Boolean);
 
   const intervals: ParsedHoursInterval[] = [];
   let parsedSegmentCount = 0;
+  const EXTRA_TIME_TOKEN_RE =
+    /\d{1,2}(?::\d{2})?\s*(?:a\.?m\.?|p\.?m\.?)|\d{1,2}:\d{2}/i;
 
   for (const segment of segments) {
     // Handle formatted overnight-tail segments like "Until 2:00 AM" / "Open until 2:00 AM"
@@ -423,7 +426,10 @@ function parseHoursDayScheduleInternal(
             endMin: endMinutes === 0 ? MINUTES_PER_DAY : endMinutes,
             overnight: false,
           });
-          parsedSegmentCount++;
+          const remainder = segment.slice(untilMatch[0].length);
+          if (!EXTRA_TIME_TOKEN_RE.test(remainder)) {
+            parsedSegmentCount++;
+          }
           continue;
         }
       }
@@ -501,7 +507,12 @@ function parseHoursDayScheduleInternal(
           overnight: false,
         });
       }
-      parsedSegmentCount++;
+      const matchIdx = rangeMatch.index ?? 0;
+      const remainder =
+        segment.slice(0, matchIdx) + segment.slice(matchIdx + rangeMatch[0].length);
+      if (!EXTRA_TIME_TOKEN_RE.test(remainder)) {
+        parsedSegmentCount++;
+      }
       continue;
     }
 
@@ -596,11 +607,32 @@ interface PeriodEvaluation {
   synthesizedTodayHours: string;
 }
 
+function isMidnightTruncatedCarryover(
+  period: OpeningPeriod,
+  dayOfWeek: number,
+): boolean {
+  const { open, close } = period;
+  return Boolean(
+    open.truncated === true &&
+      open.day === dayOfWeek &&
+      open.hour === 0 &&
+      open.minute === 0 &&
+      close &&
+      close.day === dayOfWeek &&
+      close.hour * 60 + close.minute > 0 &&
+      !(close.hour === 23 && close.minute === 59),
+  );
+}
+
 function evaluateStructuredPeriods(
   periods: OpeningPeriod[],
   local: VenueLocalClock,
 ): PeriodEvaluation | null {
-  const validPeriods = periods.filter((p) => isValidPeriodPoint(p?.open));
+  const validPeriods = periods.filter(
+    (p) =>
+      isValidPeriodPoint(p?.open) &&
+      (p.close == null || isValidPeriodPoint(p.close)),
+  );
   if (validPeriods.length === 0) return null;
 
   // Google Places API 24/7 convention: single period with day=0, hour=0, minute=0 and no close
@@ -640,8 +672,6 @@ function evaluateStructuredPeriods(
       continue;
     }
 
-    if (!isValidPeriodPoint(close)) continue;
-
     const openW = toWeekMinutes(open.day, open.hour, open.minute);
     const closeW = toWeekMinutes(close.day, close.hour, close.minute);
     const inclusiveEnd = close.hour === 23 && close.minute === 59;
@@ -662,7 +692,12 @@ function evaluateStructuredPeriods(
 
     if (inside) {
       isOpenNow = true;
-      if (open.day === local.dayOfWeek) {
+      if (isMidnightTruncatedCarryover(period, local.dayOfWeek)) {
+        const closeMin = close.hour * 60 + close.minute;
+        if (closeMin > 0 && (tailCloseMin === null || closeMin > tailCloseMin)) {
+          tailCloseMin = closeMin;
+        }
+      } else if (open.day === local.dayOfWeek) {
         isOpenFromToday = true;
       } else if (close.day === local.dayOfWeek) {
         const closeMin = close.hour * 60 + close.minute;
@@ -677,7 +712,11 @@ function evaluateStructuredPeriods(
 
   // Synthesize readable todayHours from today's periods as fallback when weekdayDescriptions absent
   const todaysPeriods = validPeriods
-    .filter((p) => p.open.day === local.dayOfWeek)
+    .filter(
+      (p) =>
+        p.open.day === local.dayOfWeek &&
+        !isMidnightTruncatedCarryover(p, local.dayOfWeek),
+    )
     .sort(
       (a, b) =>
         a.open.hour * 60 + a.open.minute - (b.open.hour * 60 + b.open.minute),
@@ -687,7 +726,7 @@ function evaluateStructuredPeriods(
   if (todaysPeriods.length > 0) {
     const parts = todaysPeriods.map((p) => {
       const openMin = p.open.hour * 60 + p.open.minute;
-      if (!p.close || !isValidPeriodPoint(p.close)) {
+      if (!p.close) {
         return openMin === 0
           ? 'Open 24 hours'
           : `${formatMinutes12h(openMin)} – 12:00 AM`;
@@ -850,6 +889,49 @@ export function evaluateOpeningHours(
         };
       }
 
+      const descParsed = rawTodayFromDescriptions
+        ? parseHoursDayScheduleInternal(rawTodayFromDescriptions)
+        : null;
+      const descTailCloseMin = rawYesterdayFromDescriptions
+        ? findYesterdayOvernightTailCloseMin(
+            parseHoursDaySchedule(rawYesterdayFromDescriptions),
+            local.minutesOfDay,
+          )
+        : null;
+
+      if (descParsed?.allSegmentsParsed && descParsed.schedule.kind === 'open_24h') {
+        return {
+          isOpenNow: true,
+          todayHours: 'Open 24 hours',
+          isOvernightTail: false,
+        };
+      }
+
+      const descOpenToday =
+        descParsed?.allSegmentsParsed && descParsed.schedule.kind === 'intervals'
+          ? isOpenInScheduleToday(descParsed.schedule, local.minutesOfDay, false)
+          : null;
+
+      // Handle midnight-split carryover periods that lack `truncated: true` (e.g. cached
+      // or synthetic `{ day: today, 00:00 } -> { day: today, 02:00 }`): if periods say OPEN
+      // and yesterday's description confirms an active overnight tail while today's own
+      // shift has not opened yet (including when today is "Closed"), preserve Open + tail.
+      if (
+        periodEval.isOpenNow &&
+        descOpenToday !== true &&
+        descTailCloseMin !== null
+      ) {
+        return {
+          isOpenNow: true,
+          todayHours: formatTodayHoursWithOvernightTail(
+            periodTodayHours,
+            descTailCloseMin,
+            local.minutesOfDay,
+          ),
+          isOvernightTail: true,
+        };
+      }
+
       // Zero-contradiction guard: if today's hours explicitly say "Closed"
       // and we are NOT in yesterday's overnight tail, status MUST be false.
       if (periodTodayHours && isClosedText(periodTodayHours)) {
@@ -863,36 +945,37 @@ export function evaluateOpeningHours(
       // Defense-in-depth zero-contradiction guard: if rawTodayFromDescriptions parses
       // completely to concrete intervals and disagrees with periodEval.isOpenNow
       // (e.g. mismatched holiday descriptions paired with regular periods directly),
-      // reconcile status to match the displayed hours string.
-      if (rawTodayFromDescriptions) {
-        const descParsed = parseHoursDayScheduleInternal(rawTodayFromDescriptions);
-        if (
-          descParsed.allSegmentsParsed &&
-          descParsed.schedule.kind === 'intervals'
-        ) {
-          const descOpen = isOpenInScheduleToday(
-            descParsed.schedule,
-            local.minutesOfDay,
-            false,
+      // reconcile status to match the displayed hours string (including yesterday's tail).
+      if (
+        rawTodayFromDescriptions &&
+        descParsed?.allSegmentsParsed &&
+        descParsed.schedule.kind === 'intervals'
+      ) {
+        const descOpen = descOpenToday === true || descTailCloseMin !== null;
+        const is2359InclusiveEdge =
+          periodEval.isOpenNow &&
+          local.hour === 23 &&
+          local.minute === 59 &&
+          descParsed.schedule.intervals.some(
+            (iv) => iv.endMin === MINUTES_PER_DAY - 1,
           );
-          const is2359InclusiveEdge =
-            periodEval.isOpenNow &&
-            local.hour === 23 &&
-            local.minute === 59 &&
-            descParsed.schedule.intervals.some(
-              (iv) => iv.endMin === MINUTES_PER_DAY - 1,
-            );
-          if (
-            descOpen !== null &&
-            !is2359InclusiveEdge &&
-            descOpen !== periodEval.isOpenNow
-          ) {
+        if (!is2359InclusiveEdge && descOpen !== periodEval.isOpenNow) {
+          if (descOpen && descOpenToday !== true && descTailCloseMin !== null) {
             return {
-              isOpenNow: descOpen,
-              todayHours: normalizeHoursWhitespace(rawTodayFromDescriptions),
-              isOvernightTail: false,
+              isOpenNow: true,
+              todayHours: formatTodayHoursWithOvernightTail(
+                rawTodayFromDescriptions,
+                descTailCloseMin,
+                local.minutesOfDay,
+              ),
+              isOvernightTail: true,
             };
           }
+          return {
+            isOpenNow: descOpen,
+            todayHours: normalizeHoursWhitespace(rawTodayFromDescriptions),
+            isOvernightTail: false,
+          };
         }
       }
 

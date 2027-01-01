@@ -1391,4 +1391,340 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
       }),
     ).toBe(true);
   });
+
+  it('handles Google currentOpeningHours midnight-truncated overnight carryover periods (with and without truncated: true)', () => {
+    const sat1amPdt = pdt(2, 1, 0); // Saturday May 2, 2026 1:00 AM PDT (dayOfWeek = 6)
+    const sat230amPdt = pdt(2, 2, 30);
+    const sat3pmPdt = pdt(2, 15, 0);
+    const sun1amPdt = pdt(3, 1, 0); // Sunday May 3, 2026 1:00 AM PDT (dayOfWeek = 0)
+    const sun230amPdt = pdt(3, 2, 30);
+
+    const friSatOvernightDesc = [
+      'Monday: 5:00 PM – 10:00 PM',
+      'Tuesday: 5:00 PM – 10:00 PM',
+      'Wednesday: 5:00 PM – 10:00 PM',
+      'Thursday: 5:00 PM – 10:00 PM',
+      'Friday: 5:00 PM – 2:00 AM',
+      'Saturday: 5:00 PM – 2:00 AM',
+      'Sunday: Closed',
+    ];
+
+    // 1. Fri/Sat "5:00 PM – 2:00 AM" at Saturday 1:00 AM PDT — both with AND without truncated: true
+    for (const truncated of [true, undefined] as const) {
+      const periods: OpeningPeriod[] = [
+        {
+          open: {
+            day: 6,
+            hour: 0,
+            minute: 0,
+            date: { year: 2026, month: 5, day: 2 },
+            ...(truncated ? { truncated: true } : {}),
+          },
+          close: {
+            day: 6,
+            hour: 2,
+            minute: 0,
+            date: { year: 2026, month: 5, day: 2 },
+          },
+        },
+        {
+          open: { day: 6, hour: 17, minute: 0, date: { year: 2026, month: 5, day: 2 } },
+          close: { day: 0, hour: 2, minute: 0, date: { year: 2026, month: 5, day: 3 } },
+        },
+      ];
+
+      const sat1am = evaluateOpeningHours({
+        periods,
+        weekdayDescriptions: friSatOvernightDesc,
+        utcOffsetMinutes: -420,
+        nowMs: sat1amPdt,
+      });
+      expect(sat1am).toEqual({
+        isOpenNow: true,
+        todayHours: '5:00 PM – 2:00 AM',
+        isOvernightTail: true,
+      });
+
+      const sat230am = evaluateOpeningHours({
+        periods,
+        weekdayDescriptions: friSatOvernightDesc,
+        utcOffsetMinutes: -420,
+        nowMs: sat230amPdt,
+      });
+      expect(sat230am).toEqual({
+        isOpenNow: false,
+        todayHours: '5:00 PM – 2:00 AM',
+        isOvernightTail: false,
+      });
+    }
+
+    // Periods-only (no weekdayDescriptions) with truncated: true excludes carryover from synthesized todayHours
+    const truncatedPeriodsOnly: OpeningPeriod[] = [
+      {
+        open: { day: 6, hour: 0, minute: 0, truncated: true },
+        close: { day: 6, hour: 2, minute: 0 },
+      },
+      {
+        open: { day: 6, hour: 17, minute: 0 },
+        close: { day: 0, hour: 2, minute: 0 },
+      },
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: truncatedPeriodsOnly,
+        utcOffsetMinutes: -420,
+        nowMs: sat1amPdt,
+      }),
+    ).toEqual({
+      isOpenNow: true,
+      todayHours: '5:00 PM – 2:00 AM',
+      isOvernightTail: true,
+    });
+    expect(
+      evaluateOpeningHours({
+        periods: truncatedPeriodsOnly,
+        utcOffsetMinutes: -420,
+        nowMs: sat3pmPdt,
+      }),
+    ).toEqual({
+      isOpenNow: false,
+      todayHours: '5:00 PM – 2:00 AM',
+      isOvernightTail: false,
+    });
+
+    // 2. Sat "5:00 PM – 2:00 AM" + Sun "Closed" at Sunday 1:00 AM PDT (with and without truncated: true)
+    for (const truncated of [true, undefined] as const) {
+      const sunCarryoverPeriods: OpeningPeriod[] = [
+        {
+          open: {
+            day: 0,
+            hour: 0,
+            minute: 0,
+            date: { year: 2026, month: 5, day: 3 },
+            ...(truncated ? { truncated: true } : {}),
+          },
+          close: {
+            day: 0,
+            hour: 2,
+            minute: 0,
+            date: { year: 2026, month: 5, day: 3 },
+          },
+        },
+      ];
+
+      const sun1am = evaluateOpeningHours({
+        periods: sunCarryoverPeriods,
+        weekdayDescriptions: friSatOvernightDesc,
+        utcOffsetMinutes: -420,
+        nowMs: sun1amPdt,
+      });
+      expect(sun1am).toEqual({
+        isOpenNow: true,
+        todayHours: 'Until 2:00 AM',
+        isOvernightTail: true,
+      });
+
+      const sun230am = evaluateOpeningHours({
+        periods: sunCarryoverPeriods,
+        weekdayDescriptions: friSatOvernightDesc,
+        utcOffsetMinutes: -420,
+        nowMs: sun230amPdt,
+      });
+      expect(sun230am).toEqual({
+        isOpenNow: false,
+        todayHours: 'Closed',
+        isOvernightTail: false,
+      });
+    }
+
+    // 3. Sat "5:00 PM – 2:00 AM" + Sun "11:00 AM – 9:00 PM" at Sunday 1:00 AM PDT (with and without truncated: true)
+    const sunDaytimeDesc = [
+      ...friSatOvernightDesc.slice(0, 6),
+      'Sunday: 11:00 AM – 9:00 PM',
+    ];
+    for (const truncated of [true, undefined] as const) {
+      const sunCombinedPeriods: OpeningPeriod[] = [
+        {
+          open: {
+            day: 0,
+            hour: 0,
+            minute: 0,
+            ...(truncated ? { truncated: true } : {}),
+          },
+          close: { day: 0, hour: 2, minute: 0 },
+        },
+        {
+          open: { day: 0, hour: 11, minute: 0 },
+          close: { day: 0, hour: 21, minute: 0 },
+        },
+      ];
+
+      const sun1am = evaluateOpeningHours({
+        periods: sunCombinedPeriods,
+        weekdayDescriptions: sunDaytimeDesc,
+        utcOffsetMinutes: -420,
+        nowMs: sun1amPdt,
+      });
+      expect(sun1am).toEqual({
+        isOpenNow: true,
+        todayHours: 'Until 2:00 AM, 11:00 AM – 9:00 PM',
+        isOvernightTail: true,
+      });
+    }
+
+    // 4. Full-day truncated 00:00 -> 23:59 still evaluates and synthesizes as Open 24 hours
+    const fullDayTruncated: OpeningPeriod[] = [
+      {
+        open: { day: 6, hour: 0, minute: 0, truncated: true },
+        close: { day: 6, hour: 23, minute: 59, truncated: true },
+      },
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: fullDayTruncated,
+        utcOffsetMinutes: -420,
+        nowMs: sat1amPdt,
+      }),
+    ).toEqual({
+      isOpenNow: true,
+      todayHours: 'Open 24 hours',
+      isOvernightTail: false,
+    });
+    expect(
+      evaluateOpeningHours({
+        periods: fullDayTruncated,
+        utcOffsetMinutes: -420,
+        nowMs: pdt(2, 23, 59),
+      }),
+    ).toEqual({
+      isOpenNow: true,
+      todayHours: 'Open 24 hours',
+      isOvernightTail: false,
+    });
+  });
+
+  it('rejects corrupted period close points consistently and reconciles 12:00 AM – 12:00 AM & multi-range separators', () => {
+    const fri2pmPdt = pdt(1, 14, 0);
+
+    // 1. Corrupted close.hour = 99 alone -> rejected cleanly without synthesizing contradictory hours
+    const corruptedOnly: OpeningPeriod[] = [
+      {
+        open: { day: 5, hour: 11, minute: 0 },
+        close: { day: 5, hour: 99, minute: 0 },
+      },
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: corruptedOnly,
+        utcOffsetMinutes: -420,
+        nowMs: fri2pmPdt,
+      }),
+    ).toEqual({
+      isOpenNow: null,
+      todayHours: null,
+      isOvernightTail: false,
+    });
+
+    // Corrupted close alongside valid evening period -> only valid period evaluated and synthesized
+    const mixedCorruptedAndValid: OpeningPeriod[] = [
+      {
+        open: { day: 5, hour: 11, minute: 0 },
+        close: { day: 5, hour: 99, minute: 0 },
+      },
+      {
+        open: { day: 5, hour: 17, minute: 0 },
+        close: { day: 5, hour: 21, minute: 0 },
+      },
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: mixedCorruptedAndValid,
+        utcOffsetMinutes: -420,
+        nowMs: fri2pmPdt,
+      }),
+    ).toEqual({
+      isOpenNow: false,
+      todayHours: '5:00 PM – 9:00 PM',
+      isOvernightTail: false,
+    });
+
+    // 2. Direct mismatched "12:00 AM – 12:00 AM" vs closed periods has zero contradiction
+    const mondayOnlyPeriods: OpeningPeriod[] = [
+      { open: { day: 1, hour: 11, minute: 0 }, close: { day: 1, hour: 21, minute: 0 } },
+    ];
+    const midnight24hDescriptions = [
+      'Monday: 11:00 AM – 9:00 PM',
+      'Tuesday: Closed',
+      'Wednesday: Closed',
+      'Thursday: Closed',
+      'Friday: 12:00 AM – 12:00 AM',
+      'Saturday: Closed',
+      'Sunday: Closed',
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: mondayOnlyPeriods,
+        weekdayDescriptions: midnight24hDescriptions,
+        utcOffsetMinutes: -420,
+        nowMs: fri2pmPdt,
+      }),
+    ).toEqual({
+      isOpenNow: true,
+      todayHours: 'Open 24 hours',
+      isOvernightTail: false,
+    });
+
+    // 3. Multi-range segments joined by "&", "/", or "and" parse all ranges cleanly
+    expect(
+      parseHoursDaySchedule('11:00 AM – 2:30 PM & 5:00 PM – 9:30 PM'),
+    ).toEqual({
+      kind: 'intervals',
+      intervals: [
+        { startMin: 660, endMin: 870, overnight: false },
+        { startMin: 1020, endMin: 1290, overnight: false },
+      ],
+    });
+    expect(
+      parseHoursDaySchedule('11:00 AM – 2:30 PM / 5:00 PM – 9:30 PM'),
+    ).toEqual({
+      kind: 'intervals',
+      intervals: [
+        { startMin: 660, endMin: 870, overnight: false },
+        { startMin: 1020, endMin: 1290, overnight: false },
+      ],
+    });
+    expect(
+      parseHoursDaySchedule('11:00 AM – 2:30 PM and 5:00 PM – 9:30 PM'),
+    ).toEqual({
+      kind: 'intervals',
+      intervals: [
+        { startMin: 660, endMin: 870, overnight: false },
+        { startMin: 1020, endMin: 1290, overnight: false },
+      ],
+    });
+
+    // Space-separated second unparsed range does not falsely mark allSegmentsParsed=true
+    // and therefore does not override accurate structured periods at dinner time
+    const dinnerPeriods: OpeningPeriod[] = [
+      { open: { day: 5, hour: 11, minute: 0 }, close: { day: 5, hour: 14, minute: 30 } },
+      { open: { day: 5, hour: 17, minute: 0 }, close: { day: 5, hour: 21, minute: 30 } },
+    ];
+    const spaceJoinedDesc = [
+      'Monday: Closed',
+      'Tuesday: Closed',
+      'Wednesday: Closed',
+      'Thursday: Closed',
+      'Friday: 11:00 AM – 2:30 PM 5:00 PM – 9:30 PM',
+      'Saturday: Closed',
+      'Sunday: Closed',
+    ];
+    expect(
+      evaluateOpeningHours({
+        periods: dinnerPeriods,
+        weekdayDescriptions: spaceJoinedDesc,
+        utcOffsetMinutes: -420,
+        nowMs: pdt(1, 19, 0),
+      }).isOpenNow,
+    ).toBe(true);
+  });
 });
