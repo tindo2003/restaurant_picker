@@ -93,7 +93,10 @@ export function SearchBar({
           <span className="zine-mark">DishMap</span>
 
           <form className="zine-form" onSubmit={handleFormSubmit}>
-            <label className="zine-field" htmlFor="dish-query-input">
+            <div className="zine-field">
+              <label className="sr-only" htmlFor="dish-query-input">
+                Dish, cuisine, or craving
+              </label>
               <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
               <input
                 id="dish-query-input"
@@ -104,9 +107,12 @@ export function SearchBar({
                 placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
                 autoComplete="off"
               />
-            </label>
+            </div>
 
-            <label className="zine-field" htmlFor="location-input">
+            <div className="zine-field">
+              <label className="sr-only" htmlFor="location-input">
+                Bay Area city, ZIP, or street address
+              </label>
               <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
               <input
                 id="location-input"
@@ -127,12 +133,12 @@ export function SearchBar({
                 aria-label="Use my current location"
               >
                 {locatingGps ? (
-                  <Loader2 size={16} className="spin" />
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
                 ) : (
-                  <Crosshair size={16} />
+                  <Crosshair size={16} aria-hidden="true" />
                 )}
               </button>
-            </label>
+            </div>
 
             <div className="zine-radius">
               <div className="zine-radius-top">
@@ -146,6 +152,7 @@ export function SearchBar({
                 max={25}
                 step={1}
                 value={radiusMiles}
+                aria-valuetext={`${radiusMiles} ${radiusMiles === 1 ? 'mile' : 'miles'}`}
                 onChange={(e) => onRadiusChange(Number(e.target.value))}
               />
             </div>
@@ -158,12 +165,12 @@ export function SearchBar({
             >
               {loading ? (
                 <>
-                  <Loader2 size={16} className="spin" />
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
                   Checking
                 </>
               ) : (
                 <>
-                  <Search size={16} />
+                  <Search size={16} aria-hidden="true" />
                   Find dish
                 </>
               )}
@@ -185,33 +192,41 @@ export function SearchBar({
           <div className="chip-strip">
             <div className="chip-set" role="group" aria-label="Example dishes and cravings">
               <span className="chip-caption">Try</span>
-              {EXAMPLE_DISHES.map((dish) => (
-                <button
-                  key={dish}
-                  type="button"
-                  className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
-                  onClick={() => {
-                    onQueryChange(dish);
-                    onSubmit(dish);
-                  }}
-                >
-                  {dish}
-                </button>
-              ))}
+              {EXAMPLE_DISHES.map((dish) => {
+                const isActive = query.trim().toLowerCase() === dish.toLowerCase();
+                return (
+                  <button
+                    key={dish}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`zine-chip ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      onQueryChange(dish);
+                      onSubmit(dish);
+                    }}
+                  >
+                    {dish}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="chip-set" role="group" aria-label="Bay Area cities">
               <span className="chip-caption">Bay Area</span>
-              {presets.slice(0, 9).map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`zine-chip ${activePresetId === preset.id ? 'active' : ''}`}
-                  onClick={() => onSelectPreset(preset)}
-                >
-                  {preset.shortLabel}
-                </button>
-              ))}
+              {presets.slice(0, 9).map((preset) => {
+                const isActive = activePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`zine-chip ${isActive ? 'active' : ''}`}
+                    onClick={() => onSelectPreset(preset)}
+                  >
+                    {preset.shortLabel}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

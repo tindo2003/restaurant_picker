@@ -11,6 +11,12 @@ export interface FilterState {
   sortBy: SortMode;
 }
 
+const PRICE_TIER_LABELS: Record<'$' | '$$' | '$$$', string> = {
+  $: 'Budget ($)',
+  $$: 'Moderate ($$)',
+  $$$: 'Upscale ($$$)',
+};
+
 interface FilterBarProps {
   filters: FilterState;
   onChange: (next: FilterState) => void;
@@ -41,7 +47,7 @@ export function FilterBar({
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
-        <h2 className="result-summary">
+        <h2 className="result-summary" aria-live="polite" aria-atomic="true">
           {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
           <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
         </h2>
@@ -55,7 +61,7 @@ export function FilterBar({
             disabled={loading}
             title="Search live web & Google Maps for additional spots and fresh menu checks"
           >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />
+            <RefreshCw size={13} className={loading ? 'spin' : ''} aria-hidden="true" />
             Check again live
           </button>
         )}
@@ -121,6 +127,7 @@ export function FilterBar({
           <button
             key={tier}
             type="button"
+            aria-label={PRICE_TIER_LABELS[tier]}
             aria-pressed={filters.price === tier}
             className={`zine-chip yellow ${filters.price === tier ? 'active' : ''}`}
             onClick={() =>

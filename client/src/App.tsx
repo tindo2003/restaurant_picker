@@ -347,6 +347,13 @@ export function App() {
 
   return (
     <div className="app-shell">
+      <a
+        href="#results-section"
+        className="skip-link"
+        onClick={() => setMobileView('list')}
+      >
+        Skip to results
+      </a>
       <SearchBar
         query={query}
         onQueryChange={setQuery}
@@ -372,9 +379,10 @@ export function App() {
         hasSearched={state.hasSearched}
       />
 
-      <div className="mobile-toggle-bar" role="tablist" aria-label="View mode">
+      <div className="mobile-toggle-bar" role="group" aria-label="View mode">
         <button
           type="button"
+          aria-pressed={mobileView === 'list'}
           className={`mobile-tab-btn ${mobileView === 'list' ? 'active' : ''}`}
           onClick={() => {
             setMobileView('list');
@@ -385,6 +393,7 @@ export function App() {
         </button>
         <button
           type="button"
+          aria-pressed={mobileView === 'map'}
           className={`mobile-tab-btn ${mobileView === 'map' ? 'active' : ''}`}
           onClick={() => {
             setMobileView('map');
@@ -396,7 +405,7 @@ export function App() {
       </div>
 
       <main className={`zine-ledger mobile-show-${mobileView}`}>
-        <aside className="map-side">
+        <aside className="map-side" aria-label="Restaurant map">
           <MapView
             centerLat={coords.lat}
             centerLng={coords.lng}
@@ -408,7 +417,12 @@ export function App() {
           />
         </aside>
 
-        <section className="clippings-side" aria-label="Verified dish matches">
+        <section
+          id="results-section"
+          tabIndex={-1}
+          className="clippings-side"
+          aria-label="Verified dish matches"
+        >
           <ProgressBanner
             expansion={state.expansion}
             vibePicker={state.vibePicker}

@@ -85,15 +85,25 @@ export function ResultList({
               id="toggle-unverified-btn"
               type="button"
               className="secondary-btn"
+              aria-expanded={showUnverified}
+              aria-controls="unverified-results-grid"
               onClick={onToggleUnverified}
             >
-              {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              {showUnverified ? (
+                <ChevronUp size={16} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={16} aria-hidden="true" />
+              )}
               {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
               {expansion?.inferredCuisine || ''} spots
             </button>
-            {showUnverified && (
-              <div className="clippings-grid">
-                {unverified.map((r, idx) => (
+            <div
+              id="unverified-results-grid"
+              className="clippings-grid"
+              hidden={!showUnverified}
+            >
+              {showUnverified &&
+                unverified.map((r, idx) => (
                   <RestaurantCard
                     key={r.placeId}
                     restaurant={r}
@@ -105,8 +115,7 @@ export function ResultList({
                     onSelect={onSelectPlace}
                   />
                 ))}
-              </div>
-            )}
+            </div>
           </>
         )}
       </div>
@@ -165,7 +174,7 @@ export function ResultList({
         >
           {loadingMore ? (
             <>
-              <Loader2 size={15} className="spin" />
+              <Loader2 size={15} className="spin" aria-hidden="true" />
               Checking more nearby spots
             </>
           ) : (
@@ -180,16 +189,26 @@ export function ResultList({
             id="toggle-unverified-btn"
             type="button"
             className="secondary-btn"
+            aria-expanded={showUnverified}
+            aria-controls="unverified-results-grid"
             onClick={onToggleUnverified}
           >
-            {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            {showUnverified ? (
+              <ChevronUp size={16} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={16} aria-hidden="true" />
+            )}
             {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
             {expansion?.inferredCuisine || ''} spots
           </button>
 
-          {showUnverified && (
-            <div className="clippings-grid">
-              {unverified.map((r, idx) => (
+          <div
+            id="unverified-results-grid"
+            className="clippings-grid"
+            hidden={!showUnverified}
+          >
+            {showUnverified &&
+              unverified.map((r, idx) => (
                 <RestaurantCard
                   key={r.placeId}
                   restaurant={r}
@@ -200,8 +219,7 @@ export function ResultList({
                   onSelect={onSelectPlace}
                 />
               ))}
-            </div>
-          )}
+          </div>
         </>
       )}
     </div>

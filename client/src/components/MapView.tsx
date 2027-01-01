@@ -19,24 +19,28 @@ const PIN_COLORS: Record<EvidenceTier, string> = {
   cuisine_only: '#777777',
 };
 
+const PIN_HIT_TARGET_PX = 44;
+
 function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
   const color = PIN_COLORS[tier];
   const size = selected ? 20 : 14;
   const border = selected ? '3px solid #FFD23F' : '2px solid #000000';
   return L.divIcon({
     className: 'dishmap-pin-wrapper',
-    html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color};border:${border};box-shadow:0 2px 0 rgba(0,0,0,0.65);transform:translate(-50%,-50%);"></div>`,
-    iconSize: [size, size],
-    iconAnchor: [0, 0],
+    html: `<span class="dishmap-pin-dot" style="width:${size}px;height:${size}px;background:${color};border:${border};"></span>`,
+    iconSize: [PIN_HIT_TARGET_PX, PIN_HIT_TARGET_PX],
+    iconAnchor: [PIN_HIT_TARGET_PX / 2, PIN_HIT_TARGET_PX / 2],
+    popupAnchor: [0, -(size / 2)],
   });
 }
 
 function createUserOriginIcon(): L.DivIcon {
   return L.divIcon({
     className: 'dishmap-origin-wrapper',
-    html: `<div style="width:15px;height:15px;border-radius:50%;background:#000000;border:3px solid #FFD23F;box-shadow:0 0 0 2px #000000;transform:translate(-50%,-50%);"></div>`,
-    iconSize: [15, 15],
-    iconAnchor: [0, 0],
+    html: '<span class="dishmap-origin-dot"></span>',
+    iconSize: [PIN_HIT_TARGET_PX, PIN_HIT_TARGET_PX],
+    iconAnchor: [PIN_HIT_TARGET_PX / 2, PIN_HIT_TARGET_PX / 2],
+    tooltipAnchor: [0, -10],
   });
 }
 
@@ -113,6 +117,8 @@ export function MapView({
     } else {
       originMarkerRef.current = L.marker([centerLat, centerLng], {
         icon: createUserOriginIcon(),
+        title: 'Search center',
+        alt: 'Search center',
         zIndexOffset: 500,
       })
         .bindTooltip('Search center', { direction: 'top', offset: [0, -8] })
@@ -136,8 +142,14 @@ export function MapView({
 
     for (const r of restaurants) {
       const isSelected = r.placeId === selectedPlaceId;
+      const matchedLabel =
+        r.evidence.tier === 'cuisine_only'
+          ? r.cuisineLabel
+          : r.evidence.matchedItemName || r.cuisineLabel;
       const marker = L.marker([r.lat, r.lng], {
         icon: createPinIcon(r.evidence.tier, isSelected),
+        title: r.name,
+        alt: `${r.name} — ${matchedLabel}`,
         zIndexOffset: isSelected ? 400 : r.evidence.tier === 'confirmed_menu' ? 200 : 100,
       }).addTo(map);
 
@@ -179,6 +191,7 @@ export function MapView({
         <div
           ref={containerRef}
           id="bay-area-map"
+          role="region"
           style={{ width: '100%', height: '100%' }}
           aria-label="Bay Area restaurant radius map"
         />
@@ -189,15 +202,15 @@ export function MapView({
         </span>
         <div className="map-legend-inline" aria-label="Map pin legend">
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#197249' }} />
+            <span className="legend-dot" style={{ background: '#197249' }} aria-hidden="true" />
             On menu
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#FF4D1C' }} />
+            <span className="legend-dot" style={{ background: '#FF4D1C' }} aria-hidden="true" />
             Mentioned
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#000000' }} />
+            <span className="legend-dot" style={{ background: '#000000' }} aria-hidden="true" />
             Similar
           </span>
         </div>
