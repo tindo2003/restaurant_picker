@@ -1914,4 +1914,161 @@ describe('Issue 6 — Backend Radius Monotonicity & Frontend Radius Sync', () =>
     expect(step2.nextSliderMiles).toBe(15);
     expect(step2.widenKey).toBe('search-2:2->15');
   });
+
+  it('13. Vibe-query monotonicity across 2 -> 5 -> 10 -> 15 -> 25 mi: admitRingSignatures preserves semantic matches under 40 lexical strict-AND FPs and outer high-RRF FPs', async () => {
+    const queryVec = new Int8Array([0, 120, 0, 0]);
+    const fpLexOnlyVec = new Int8Array([120, 0, 0, 0]); // orthogonal -> cosine 0
+    const outerHighRrfVec = new Int8Array([0, 115, 30, 0]); // high cosine (~0.967) < 1.0
+
+    const runVibeBandScenario = async (opts: {
+      prefix: string;
+      bandDistances: [number, number, number];
+      fpStartMiles: number;
+      fpSpanMiles: number;
+      expectedActiveRadii: number[];
+    }) => {
+      const { dir, dbPath, db } = createBaseMenuDb(opts.prefix);
+      cleanupDirs.push(dir);
+
+      const semanticNames = [
+        'Semantic Vibe Match 1',
+        'Semantic Vibe Match 2',
+        'Semantic Vibe Match 3',
+      ];
+
+      try {
+        db.exec('BEGIN');
+        // 3 genuine semantic vector matches inside target band (zero lexical overlap -> isStrictAnd=false)
+        semanticNames.forEach((name, idx) => {
+          const pos = offsetMiles(opts.bandDistances[idx]);
+          insertRestaurantDish(db, {
+            restaurantName: name,
+            lat: pos.lat,
+            lng: pos.lng,
+            rawName: `Signature Tonkotsu Ramen Bowl #${idx + 1}`,
+            canonicalName: `Tonkotsu Ramen #${idx + 1}`,
+            description: 'Slow-simmered pork bone ramen with chashu and soft egg',
+            vector: queryVec,
+          });
+        });
+
+        // 40 lexical strict-AND FPs inside the SAME ring (each distinct signature, orthogonal vector)
+        for (let i = 1; i <= 40; i++) {
+          const dist =
+            opts.fpStartMiles + ((i - 1) / 39) * opts.fpSpanMiles;
+          const pos = offsetMiles(dist, ((i % 3) - 1) * 0.05);
+          insertRestaurantDish(db, {
+            restaurantName: `Band Strict FP ${i}`,
+            lat: pos.lat,
+            lng: pos.lng,
+            rawName: `Warm Comforting Promo Tea Pack #${i}`,
+            canonicalName: `Warm Comforting Promo #${i}`,
+            description: `warm comforting dry sachet item ${i}`,
+            vector: fpLexOnlyVec,
+          });
+        }
+
+        // 60 outer high-RRF FPs (5.5–22 mi) with BOTH strict-AND FTS and high vector score
+        // so they dominate post-ring slots above quota 40 if inner semantic matches were ever skipped
+        for (let i = 1; i <= 60; i++) {
+          const dist = 5.5 + ((i - 1) / 59) * 16.5;
+          const pos = offsetMiles(dist, ((i % 5) - 2) * 0.3);
+          insertRestaurantDish(db, {
+            restaurantName: `Outer HighRRF FP ${i}`,
+            lat: pos.lat,
+            lng: pos.lng,
+            rawName: `Warm Comforting Gift Box #${i}`,
+            canonicalName: `Warm Comforting Gift Box #${i}`,
+            description: `warm comforting bottled merchandise ${i}`,
+            vector: outerHighRrfVec,
+          });
+        }
+        db.exec('COMMIT');
+      } finally {
+        db.close();
+      }
+
+      const observedModes = new Set<string>();
+      const index = new LocalMenuIndex({
+        dbPath,
+        minCoverageRestaurants: 1,
+        hydeFn: async () => ({
+          hydeText: 'rich tonkotsu ramen pho broth noodle bowl',
+          canonicalTitle: 'Comforting Soup',
+          modelId: 'test-hyde',
+        }),
+        embedQueryFn: async () => ({
+          vector: queryVec,
+          l2Norm: computeL2NormInt8(queryVec),
+        }),
+        stageBClassifyFn: async ({ candidates, mode }) => {
+          observedModes.add(mode);
+          const verdicts = new Map<string, 'exact' | 'similar' | 'reject'>();
+          for (const c of candidates) {
+            if (
+              c.rawName.includes('Promo') ||
+              c.rawName.includes('Gift Box')
+            ) {
+              verdicts.set(c.signatureHash, 'reject');
+            } else {
+              verdicts.set(c.signatureHash, 'exact');
+            }
+          }
+          return { verdicts, modelId: 'test-stage-b' };
+        },
+      });
+
+      try {
+        const radii = [2, 5, 10, 15, 25];
+        let prevCount = 0;
+        for (const r of radii) {
+          const freshCache = new DishCacheDb(':memory:', 60_000);
+          cleanupCaches.push(freshCache);
+          const res = await index.searchLocalIndex({
+            query: 'warm comforting',
+            ...SAN_JOSE,
+            radiusMiles: r,
+            cache: freshCache,
+          });
+          const confirmed = res.restaurants
+            .filter((x) => x.matchTier === 'confirmed_menu')
+            .map((x) => x.name);
+
+          expect(confirmed.length).toBeGreaterThanOrEqual(prevCount);
+          prevCount = confirmed.length;
+
+          if (opts.expectedActiveRadii.includes(r)) {
+            expect(confirmed.length).toBe(3);
+            for (const name of semanticNames) {
+              expect(confirmed).toContain(name);
+            }
+          } else {
+            expect(confirmed.length).toBe(0);
+          }
+        }
+        expect(observedModes.has('vibe')).toBe(true);
+      } finally {
+        index.close();
+      }
+    };
+
+    // Case A (Probe 4A-2mi): semantic matches inside <= 2 mi across 2 -> 5 -> 10 -> 15 -> 25 mi
+    await runVibeBandScenario({
+      prefix: 'dishmap-issue6-r3-vibe-2mi-',
+      bandDistances: [0.6, 1.1, 1.6],
+      fpStartMiles: 0.4,
+      fpSpanMiles: 1.4,
+      expectedActiveRadii: [2, 5, 10, 15, 25],
+    });
+
+    // Case B (Probe 4A-5mi): semantic matches inside 2.5–4.5 mi across 5 -> 10 -> 15 -> 25 mi
+    await runVibeBandScenario({
+      prefix: 'dishmap-issue6-r3-vibe-5mi-',
+      bandDistances: [2.7, 3.5, 4.3],
+      fpStartMiles: 2.5,
+      fpSpanMiles: 1.9,
+      expectedActiveRadii: [5, 10, 15, 25],
+    });
+  });
 });
+

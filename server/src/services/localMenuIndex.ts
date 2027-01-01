@@ -2211,17 +2211,9 @@ export class LocalMenuIndex {
     };
 
     const admitRingSignatures = (maxRingMiles: number, quota: number) => {
-      const ringCandidates = candidatesWithSig
-        .filter((item) => item.entry.distMiles <= maxRingMiles)
-        .sort((a, b) => {
-          if (a.isStrictAnd !== b.isStrictAnd) return a.isStrictAnd ? -1 : 1;
-          if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
-          const vecDiff = (b.vecScore ?? -1) - (a.vecScore ?? -1);
-          if (Math.abs(vecDiff) > 1e-9) return vecDiff;
-          return a.entry.distMiles - b.entry.distMiles;
-        });
-      for (const item of ringCandidates) {
+      for (const item of candidatesWithSig) {
         if (signatureCandidates.size >= quota) break;
+        if (item.entry.distMiles > maxRingMiles) continue;
         admitSignature(item, quota);
       }
     };
