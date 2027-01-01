@@ -29,6 +29,7 @@ interface SearchBarProps {
   onRadiusChange: (miles: number) => void;
   onRadiusDragStart?: () => void;
   onRadiusCommit?: (miles: number) => void;
+  onRadiusDragCancel?: () => void;
   widenNotice?: WidenNotice | null;
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
@@ -52,6 +53,7 @@ export function SearchBar({
   onRadiusChange,
   onRadiusDragStart,
   onRadiusCommit,
+  onRadiusDragCancel,
   widenNotice = null,
   onSubmit,
   loading,
@@ -163,15 +165,41 @@ export function SearchBar({
                       step={1}
                       value={radiusMiles}
                       aria-valuetext={radiusLabel.ariaValueText}
-                      onPointerDown={() => onRadiusDragStart?.()}
+                      onPointerDown={(e) => {
+                        try {
+                          e.currentTarget.setPointerCapture?.(e.pointerId);
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusDragStart?.();
+                      }}
                       onTouchStart={() => onRadiusDragStart?.()}
                       onChange={(e) => onRadiusChange(Number(e.target.value))}
-                      onPointerUp={(e) =>
-                        onRadiusCommit?.(Number(e.currentTarget.value))
-                      }
+                      onPointerUp={(e) => {
+                        try {
+                          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture?.(e.pointerId);
+                          }
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusCommit?.(Number(e.currentTarget.value));
+                      }}
                       onTouchEnd={(e) =>
                         onRadiusCommit?.(Number(e.currentTarget.value))
                       }
+                      onPointerCancel={(e) => {
+                        try {
+                          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture?.(e.pointerId);
+                          }
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusDragCancel?.();
+                      }}
+                      onTouchCancel={() => onRadiusDragCancel?.()}
+                      onBlur={() => onRadiusDragCancel?.()}
                     />
                     {radiusLabel.badgeText && (
                       <span className="radius-widened-pill" role="status">

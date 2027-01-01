@@ -33,7 +33,11 @@ export function circleToBoundingBox(
   radiusMiles: number,
   padFactor = 1.05,
 ): GeoBoundingBox {
-  const paddedMiles = Math.max(0.5, radiusMiles) * padFactor;
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
+  const safePad =
+    Number.isFinite(padFactor) && padFactor > 0 ? padFactor : 1.05;
+  const paddedMiles = Math.max(0.5, safeRadius) * safePad;
   const latDelta = paddedMiles / 69.0548;
   const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
   const lngDelta = paddedMiles / (69.172 * cosLat);

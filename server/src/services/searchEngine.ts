@@ -44,20 +44,26 @@ export function buildAutoWidenSteps(
   requestedMiles: number,
   maxAutoWidenMiles = 15,
 ): number[] {
-  const clampedStart = Math.max(1, Math.min(25, Math.round(requestedMiles)));
-  if (clampedStart >= maxAutoWidenMiles) {
+  const safeRequested =
+    Number.isFinite(requestedMiles) && requestedMiles > 0 ? requestedMiles : 5;
+  const safeMaxWiden =
+    Number.isFinite(maxAutoWidenMiles) && maxAutoWidenMiles > 0
+      ? maxAutoWidenMiles
+      : 15;
+  const clampedStart = Math.max(1, Math.min(25, Math.round(safeRequested)));
+  if (clampedStart >= safeMaxWiden) {
     return [clampedStart];
   }
 
-  const ladder = [5, 10, maxAutoWidenMiles];
+  const ladder = [5, 10, safeMaxWiden];
   const steps = [clampedStart];
   for (const step of ladder) {
-    if (step > steps[steps.length - 1] && step <= maxAutoWidenMiles) {
+    if (step > steps[steps.length - 1] && step <= safeMaxWiden) {
       steps.push(step);
     }
   }
-  if (steps[steps.length - 1] < maxAutoWidenMiles) {
-    steps.push(maxAutoWidenMiles);
+  if (steps[steps.length - 1] < safeMaxWiden) {
+    steps.push(safeMaxWiden);
   }
   return steps;
 }
@@ -109,7 +115,11 @@ export async function runDishSearchStream(
   deps: SearchEngineDependencies = {},
 ): Promise<void> {
   const aborted = () => isAborted() || Boolean(signal?.aborted);
-  const requestedRadius = Math.max(1, Math.min(25, Math.round(req.radiusMiles)));
+  const safeInputRadius =
+    Number.isFinite(req.radiusMiles) && req.radiusMiles > 0
+      ? req.radiusMiles
+      : 5;
+  const requestedRadius = Math.max(1, Math.min(25, Math.round(safeInputRadius)));
   const waveSize = config.maxCandidatesPerWave;
   const mockMode = req.forceMock ?? config.useMockData;
 
@@ -341,13 +351,14 @@ export async function runDishSearchStream(
       );
 
       // Avoid a non-monotonic Keep-and-Backfill cliff on wide radii (> autoWidenMaxMiles):
-      // if the inner auto-widen zone (<= 15 mi) had < minMatches local confirmed hits (meaning
-      // a 2 mi search would have triggered live Keep-and-Backfill), keep live backfill active
-      // unless Tier 0 already returned a strong wide set (>= max(minMatches * 2, 6)).
+      // whenever the inner auto-widen zone (<= 15 mi) had < minMatches local confirmed hits
+      // (meaning a narrow search would have triggered live Keep-and-Backfill), keep live
+      // backfill active up to localIndexMaxHydrate so 25 mi never returns fewer results
+      // than an auto-widened 2 mi search.
       const shouldKeepAndBackfillForWideMonotonicity =
         requestedRadius > config.autoWidenMaxMiles &&
         innerAutoWidenConfirmedCount < minMatches &&
-        hydratedConfirmedCount < Math.max(minMatches * 2, 6);
+        hydratedConfirmedCount < config.localIndexMaxHydrate;
 
       if (
         hydratedConfirmedCount >= minMatches &&

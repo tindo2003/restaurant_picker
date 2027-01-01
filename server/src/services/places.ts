@@ -185,7 +185,9 @@ export type PlacesTextSearchFn = (
  * matches in addition to outer-ring spots rather than relying on a single 20-place box.
  */
 export function buildDiscoveryRings(radiusMiles: number): number[] {
-  const clamped = Math.max(1, Math.min(25, Math.round(radiusMiles)));
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
+  const clamped = Math.max(1, Math.min(25, Math.round(safeRadius)));
   if (clamped <= 10) return [clamped];
   if (clamped <= 15) return [5, clamped];
   return [5, 12, clamped];
@@ -205,6 +207,11 @@ export function buildPlacesSearchRequestBody(params: {
   radiusMiles: number;
   useCircularBias?: boolean;
 }): Record<string, unknown> {
+  const safeRadius =
+    Number.isFinite(params.radiusMiles) && params.radiusMiles > 0
+      ? params.radiusMiles
+      : 5;
+
   if (params.useCircularBias) {
     return {
       textQuery: params.textQuery,
@@ -217,7 +224,7 @@ export function buildPlacesSearchRequestBody(params: {
           },
           radius: Math.min(
             50_000,
-            Math.max(500, Math.round(params.radiusMiles * 1609.344)),
+            Math.max(500, Math.round(safeRadius * 1609.344)),
           ),
         },
       },
@@ -228,7 +235,7 @@ export function buildPlacesSearchRequestBody(params: {
     textQuery: params.textQuery,
     maxResultCount: 20,
     locationRestriction: {
-      rectangle: circleToBoundingBox(params.lat, params.lng, params.radiusMiles),
+      rectangle: circleToBoundingBox(params.lat, params.lng, safeRadius),
     },
   };
 }
@@ -405,6 +412,8 @@ export async function discoverCandidatesFromPlaces(params: {
   searchTextFn?: PlacesTextSearchFn;
 }): Promise<DiscoverCandidatesResult> {
   const { expansion, lat, lng, radiusMiles, cache, refresh, signal } = params;
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
   const searchTextFn = params.searchTextFn ?? runTextSearch;
   const maxQueries =
     expansion.selectedDishes && expansion.selectedDishes.length > 1 ? 3 : 2;
@@ -414,7 +423,7 @@ export async function discoverCandidatesFromPlaces(params: {
     queries,
     lat,
     lng,
-    radiusMiles,
+    radiusMiles: safeRadius,
     openLateRequested: expansion.openLateRequested,
   });
 
@@ -437,7 +446,7 @@ export async function discoverCandidatesFromPlaces(params: {
     expansion.selectedDishes && expansion.selectedDishes.length > 1,
   );
 
-  const rings = buildDiscoveryRings(radiusMiles);
+  const rings = buildDiscoveryRings(safeRadius);
   const callSpecs: Array<{
     query: string;
     ringRadius: number;
@@ -463,8 +472,10 @@ export async function discoverCandidatesFromPlaces(params: {
     }
   }
 
-  // Execute all concentric Places Text Search calls in parallel
-  const queryResults = await Promise.all(
+  // Execute all concentric Places Text Search calls in parallel.
+  // Use Promise.allSettled so a transient failure on one outer/mid ring never discards
+  // inner-ring winners (skipping candidate-pool caching when any ring fails).
+  const settledResults = await Promise.allSettled(
     callSpecs.map((spec) =>
       searchTextFn(spec.query, lat, lng, spec.ringRadius, signal, {
         useCircularBias: spec.useCircularBias,
@@ -473,10 +484,23 @@ export async function discoverCandidatesFromPlaces(params: {
   );
   const placesApiCalls = callSpecs.length;
 
+  let succeededCalls = 0;
+  let hadFailure = false;
+  let firstError: unknown = null;
   const byId = new Map<string, CandidatePlace>();
 
-  for (let idx = 0; idx < queryResults.length; idx++) {
-    const rawPlaces = queryResults[idx];
+  for (let idx = 0; idx < settledResults.length; idx++) {
+    const settled = settledResults[idx];
+    if (settled.status === 'rejected') {
+      hadFailure = true;
+      if (firstError === null) {
+        firstError = settled.reason;
+      }
+      continue;
+    }
+
+    succeededCalls += 1;
+    const rawPlaces = settled.value;
     const isDishQuery = callSpecs[idx].isDishQuery;
 
     for (const item of rawPlaces) {
@@ -484,7 +508,7 @@ export async function discoverCandidatesFromPlaces(params: {
       if (!place) continue;
 
       const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
-      if (distanceMiles > radiusMiles) continue;
+      if (distanceMiles > safeRadius) continue;
 
       await cache.upsertPlace(place);
 
@@ -501,11 +525,15 @@ export async function discoverCandidatesFromPlaces(params: {
     }
   }
 
-  const ranked = rankCandidates(Array.from(byId.values()), radiusMiles, {
+  if (succeededCalls === 0 && firstError !== null && !signal?.aborted) {
+    throw firstError;
+  }
+
+  const ranked = rankCandidates(Array.from(byId.values()), safeRadius, {
     openLateRequested: expansion.openLateRequested,
   });
 
-  if (!signal?.aborted) {
+  if (!signal?.aborted && !hadFailure) {
     await cache.setCandidatePool(poolKey, ranked);
   }
 

@@ -13,6 +13,44 @@ export function clampRadiusMiles(miles: number): number {
   return Math.max(MIN_RADIUS_MILES, Math.min(MAX_RADIUS_MILES, Math.round(miles)));
 }
 
+export interface AutoWidenTransitionKeyInput {
+  searchId?: string | null;
+  hasSearched: boolean;
+  hasVibePicker: boolean;
+  serverRequestedMiles: number;
+  serverEffectiveMiles: number;
+  widenNotice: WidenNoticeLike | null;
+}
+
+/**
+ * Computes a stable transition key for an active server auto-widen event (or `null` when
+ * no clamped auto-widen occurred). Used to reconcile the slider at most once per server
+ * auto-widen transition so subsequent user keyboard/pointer edits never snap back.
+ */
+export function buildAutoWidenTransitionKey(
+  input: AutoWidenTransitionKeyInput,
+): string | null {
+  if (!input.hasSearched || input.hasVibePicker) return null;
+
+  const requested = clampRadiusMiles(input.serverRequestedMiles);
+  const effective = clampRadiusMiles(input.serverEffectiveMiles);
+  const noticeFrom = input.widenNotice
+    ? clampRadiusMiles(input.widenNotice.fromMiles)
+    : null;
+  const noticeTo = input.widenNotice
+    ? clampRadiusMiles(input.widenNotice.toMiles)
+    : null;
+  const noticeWidened =
+    noticeFrom !== null && noticeTo !== null && noticeTo > noticeFrom;
+  const serverWidened = effective > requested;
+
+  if (!serverWidened && !noticeWidened) return null;
+
+  const from = noticeWidened ? noticeFrom : requested;
+  const to = noticeWidened ? noticeTo : effective;
+  return `${input.searchId ?? ''}:${from}->${to}`;
+}
+
 export interface ReconcileServerRadiusInput {
   currentSliderMiles: number;
   hasSearched: boolean;
@@ -21,6 +59,8 @@ export interface ReconcileServerRadiusInput {
   serverEffectiveMiles: number;
   widenNotice: WidenNoticeLike | null;
   isDraggingSlider?: boolean;
+  searchId?: string | null;
+  lastAppliedWidenKey?: string | null;
 }
 
 export interface ReconcileServerRadiusResult {
@@ -28,13 +68,14 @@ export interface ReconcileServerRadiusResult {
   effectiveMiles: number;
   wasAutoWidened: boolean;
   syncedFromAutoWiden: boolean;
+  widenKey: string | null;
 }
 
 /**
  * Reconciles the local slider state with the server's reported effective radius.
  * When the server auto-widens (e.g. 2 mi -> 15 mi), syncs the slider to `serverEffectiveMiles`
- * (unless the user is actively dragging) so slider, map circle, FilterBar, and mobile tab
- * never contradict each other.
+ * at most once per server widen transition (unless the user is actively dragging) so slider,
+ * map circle, FilterBar, and mobile tab agree without ever snapping back subsequent user edits.
  */
 export function reconcileServerRadius(
   input: ReconcileServerRadiusInput,
@@ -46,21 +87,38 @@ export function reconcileServerRadius(
       effectiveMiles: slider,
       wasAutoWidened: false,
       syncedFromAutoWiden: false,
+      widenKey: null,
     };
   }
 
-  const requested = clampRadiusMiles(input.serverRequestedMiles);
   const effective = clampRadiusMiles(input.serverEffectiveMiles);
-  const wasAutoWidened =
-    effective > requested ||
-    Boolean(input.widenNotice && input.widenNotice.toMiles > input.widenNotice.fromMiles);
+  const widenKey = buildAutoWidenTransitionKey({
+    searchId: input.searchId,
+    hasSearched: input.hasSearched,
+    hasVibePicker: input.hasVibePicker,
+    serverRequestedMiles: input.serverRequestedMiles,
+    serverEffectiveMiles: input.serverEffectiveMiles,
+    widenNotice: input.widenNotice,
+  });
+  const wasAutoWidened = widenKey !== null;
+  const alreadyApplied =
+    widenKey !== null &&
+    input.lastAppliedWidenKey !== undefined &&
+    input.lastAppliedWidenKey !== null &&
+    input.lastAppliedWidenKey === widenKey;
 
-  if (wasAutoWidened && !input.isDraggingSlider && slider !== effective) {
+  if (
+    wasAutoWidened &&
+    !alreadyApplied &&
+    !input.isDraggingSlider &&
+    slider !== effective
+  ) {
     return {
       nextSliderMiles: effective,
       effectiveMiles: effective,
       wasAutoWidened: true,
       syncedFromAutoWiden: true,
+      widenKey,
     };
   }
 
@@ -69,6 +127,7 @@ export function reconcileServerRadius(
     effectiveMiles: effective,
     wasAutoWidened,
     syncedFromAutoWiden: false,
+    widenKey,
   };
 }
 
@@ -123,15 +182,16 @@ export function formatRadiusSliderLabel(params: {
 }): RadiusSliderLabel {
   const slider = clampRadiusMiles(params.sliderMiles);
   const notice = params.widenNotice;
+  const from = notice !== null ? clampRadiusMiles(notice.fromMiles) : null;
+  const to = notice !== null ? clampRadiusMiles(notice.toMiles) : null;
   const showWidenedBadge =
     params.hasSearched &&
-    notice !== null &&
-    notice.toMiles > notice.fromMiles &&
-    clampRadiusMiles(notice.toMiles) === slider;
+    from !== null &&
+    to !== null &&
+    to > from &&
+    to === slider;
 
-  if (showWidenedBadge && notice) {
-    const from = clampRadiusMiles(notice.fromMiles);
-    const to = clampRadiusMiles(notice.toMiles);
+  if (showWidenedBadge && from !== null && to !== null) {
     return {
       valueText: `${slider} mi`,
       badgeText: `Widened from ${from} mi to ${to} mi`,
@@ -178,12 +238,12 @@ export function formatFilterRadiusLabel(
   widenNotice: WidenNoticeLike | null,
 ): string {
   const effective = clampRadiusMiles(effectiveRadiusMiles);
-  if (
-    widenNotice &&
-    widenNotice.toMiles > widenNotice.fromMiles &&
-    clampRadiusMiles(widenNotice.toMiles) === effective
-  ) {
-    return `within ${effective} mi (widened from ${clampRadiusMiles(widenNotice.fromMiles)} mi)`;
+  if (widenNotice) {
+    const from = clampRadiusMiles(widenNotice.fromMiles);
+    const to = clampRadiusMiles(widenNotice.toMiles);
+    if (to > from && to === effective) {
+      return `within ${effective} mi (widened from ${from} mi)`;
+    }
   }
   return `within ${effective} mi`;
 }

@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DishExpansion, SearchSSEEvent } from '../../shared/types.js';
 import {
+  buildAutoWidenTransitionKey,
   clampRadiusMiles,
   formatFilterRadiusLabel,
   formatRadiusSliderLabel,
@@ -26,7 +27,11 @@ import {
   discoverCandidatesFromPlaces,
   type CandidatePlace,
 } from './services/places.js';
-import { runDishSearchStream } from './services/searchEngine.js';
+import {
+  buildAutoWidenSteps,
+  runDishSearchStream,
+} from './services/searchEngine.js';
+import { circleToBoundingBox } from './utils/geo.js';
 
 const SAN_JOSE = { lat: 37.3382, lng: -121.8863 };
 
@@ -1049,5 +1054,864 @@ describe('Issue 6 — Backend Radius Monotonicity & Frontend Radius Sync', () =>
       radiusMiles: 25,
     });
     expect(resolveRefreshLiveParams(baseParams, undefined)).toBe(baseParams);
+  });
+
+  it('5. Inner-core <= 2 mi survival across 2 -> 5 -> 5.01 -> 10 -> 15 -> 25 with 34 noisy signatures in 2.5–4.5 mi + 60 outer noisy signatures', async () => {
+    // Verify computeStageABudgets ring quotas are monotonically non-decreasing
+    const b2 = computeStageABudgets(2);
+    const b5 = computeStageABudgets(5);
+    const b10 = computeStageABudgets(10);
+    const b15 = computeStageABudgets(15);
+    const b25 = computeStageABudgets(25);
+    expect(b2.stageBMaxSignatures).toBe(40);
+    expect(b5.stageBMaxSignatures).toBe(40);
+    expect(b10.stageBMaxSignatures).toBe(60);
+    expect(b15.stageBMaxSignatures).toBe(80);
+    expect(b25.stageBMaxSignatures).toBe(96);
+    expect(b10.innerCoreSignatureQuota).toBeGreaterThanOrEqual(b5.stageBMaxSignatures);
+    expect(b15.innerCoreSignatureQuota).toBeGreaterThanOrEqual(b5.stageBMaxSignatures);
+    expect(b15.midRingSignatureQuota).toBeGreaterThanOrEqual(b10.stageBMaxSignatures);
+    expect(b25.innerCoreSignatureQuota).toBeGreaterThanOrEqual(b5.stageBMaxSignatures);
+    expect(b25.midRingSignatureQuota).toBeGreaterThanOrEqual(b10.stageBMaxSignatures);
+    expect(b25.wideMidSignatureQuota).toBeGreaterThanOrEqual(b15.stageBMaxSignatures);
+
+    const { dir, dbPath, db } = createBaseMenuDb('dishmap-issue6-r2-1c-');
+    cleanupDirs.push(dir);
+
+    const nearNames = ['NearCore Genuine 1', 'NearCore Genuine 2', 'NearCore Genuine 3'];
+    try {
+      db.exec('BEGIN');
+      // 3 genuine matches inside 2 mi with lower BM25 density
+      nearNames.forEach((name, idx) => {
+        const pos = offsetMiles(0.5 + idx * 0.45);
+        insertRestaurantDish(db, {
+          restaurantName: name,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Genuine Bun Mam ${idx + 1}`,
+          canonicalName: 'Bun Mam',
+          description: 'Fermented fish noodle soup',
+        });
+      });
+
+      // 34 keyword-stuffed noisy signatures in 2.5–4.5 mi
+      for (let i = 1; i <= 34; i++) {
+        const pos = offsetMiles(2.5 + (i % 20) * 0.1, ((i % 3) - 1) * 0.2);
+        insertRestaurantDish(db, {
+          restaurantName: `InnerBand Noise ${i}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Bun Mam Noise Pack #${i}`,
+          canonicalName: `Bun Mam Noise Pack #${i}`,
+          description: `bun mam bun mam bun mam inner noise ${i}`,
+        });
+      }
+
+      // 60 keyword-stuffed noisy signatures in 6–22 mi
+      for (let i = 1; i <= 60; i++) {
+        const pos = offsetMiles(6 + (i % 16), ((i % 5) - 2) * 0.3);
+        insertRestaurantDish(db, {
+          restaurantName: `OuterBand Noise ${i}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Bun Mam Outer Noise #${i}`,
+          canonicalName: `Bun Mam Outer Noise #${i}`,
+          description: `bun mam bun mam bun mam outer noise ${i}`,
+        });
+      }
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async () => null,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [
+            c.signatureHash,
+            c.rawName.includes('Noise') ? ('reject' as const) : ('exact' as const),
+          ]),
+        ),
+        modelId: 'test-stage-b',
+      }),
+    });
+
+    try {
+      const radii = [2, 5, 5.01, 10, 15, 25];
+      let prevCount = 0;
+      for (const r of radii) {
+        const res = await index.searchLocalIndex({
+          query: 'bun mam',
+          ...SAN_JOSE,
+          radiusMiles: r,
+          cache,
+        });
+        const confirmedNames = res.restaurants
+          .filter((x) => x.matchTier === 'confirmed_menu')
+          .map((x) => x.name);
+        expect(confirmedNames.length).toBeGreaterThanOrEqual(prevCount);
+        for (const name of nearNames) {
+          expect(confirmedNames).toContain(name);
+        }
+        prevCount = confirmedNames.length;
+      }
+    } finally {
+      index.close();
+    }
+  });
+
+  it('6. 15 mi -> 25 mi monotonicity under dense 12–24 mi noise and 850 corner rows at 26–34 mi', async () => {
+    const { dir, dbPath, db } = createBaseMenuDb('dishmap-issue6-r2-1ad-');
+    cleanupDirs.push(dir);
+
+    const innerNames = ['InnerMi1', 'InnerMi2', 'InnerMi3'];
+    const midNames = ['MidMi1', 'MidMi2'];
+    const ring15Names = ['Ring15Match1', 'Ring15Match2'];
+
+    try {
+      db.exec('BEGIN');
+      innerNames.forEach((name, idx) => {
+        const pos = offsetMiles(0.6 + idx * 0.4);
+        insertRestaurantDish(db, {
+          restaurantName: name,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Mi Quang Authentic ${idx + 1}`,
+          canonicalName: 'Mi Quang',
+          description: 'Turmeric noodle bowl',
+        });
+      });
+      midNames.forEach((name, idx) => {
+        const pos = offsetMiles(7.2 + idx * 1.3);
+        insertRestaurantDish(db, {
+          restaurantName: name,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Mi Quang Central ${idx + 1}`,
+          canonicalName: 'Mi Quang',
+          description: 'Central Vietnam noodle bowl',
+        });
+      });
+      ring15Names.forEach((name, idx) => {
+        const pos = offsetMiles(13.0 + idx * 1.1);
+        insertRestaurantDish(db, {
+          restaurantName: name,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Mi Quang Peninsula ${idx + 1}`,
+          canonicalName: 'Mi Quang',
+          description: 'Shrimp and pork turmeric noodles',
+        });
+      });
+
+      // 120 noisy signatures across 12–24 mi (3 rows each = 360 rows)
+      for (let sig = 1; sig <= 120; sig++) {
+        const dist = 12 + (sig % 12);
+        const pos = offsetMiles(dist, ((sig % 5) - 2) * 0.4);
+        for (let copy = 1; copy <= 3; copy++) {
+          insertRestaurantDish(db, {
+            restaurantName: `DenseNoise ${sig}-${copy}`,
+            lat: pos.lat,
+            lng: pos.lng,
+            rawName: `Mi Quang Noise Seasoning #${sig}`,
+            canonicalName: `Mi Quang Noise Seasoning #${sig}`,
+            description: `mi quang mi quang mi quang noise ${sig}`,
+          });
+        }
+      }
+
+      // 850 corner rows at ~29–33 mi (inside 25-mi bounding box corners, outside 25-mi circle!)
+      // Saturates LIMIT 800 on the full 25-mi FTS query unless <= 15 mi concentric ring runs.
+      for (let c = 1; c <= 850; c++) {
+        const pos = offsetMiles(21 + (c % 4), 21 + ((c >> 2) % 4));
+        insertRestaurantDish(db, {
+          restaurantName: `CornerSpam ${c}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Mi Quang Mi Quang Corner Noise #${c % 40}`,
+          canonicalName: `Mi Quang Corner Noise #${c % 40}`,
+          description: 'mi quang mi quang mi quang corner spam',
+        });
+      }
+      db.exec('COMMIT');
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async () => null,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [
+            c.signatureHash,
+            c.rawName.includes('Noise') ? ('reject' as const) : ('exact' as const),
+          ]),
+        ),
+        modelId: 'test-stage-b',
+      }),
+    });
+
+    try {
+      const r15 = await index.searchLocalIndex({
+        query: 'mi quang',
+        ...SAN_JOSE,
+        radiusMiles: 15,
+        cache,
+      });
+      const r25 = await index.searchLocalIndex({
+        query: 'mi quang',
+        ...SAN_JOSE,
+        radiusMiles: 25,
+        cache,
+      });
+
+      const names15 = r15.restaurants
+        .filter((r) => r.matchTier === 'confirmed_menu')
+        .map((r) => r.name);
+      const names25 = r25.restaurants
+        .filter((r) => r.matchTier === 'confirmed_menu')
+        .map((r) => r.name);
+
+      expect(names15.length).toBe(7);
+      expect(names25.length).toBeGreaterThanOrEqual(names15.length);
+      for (const expectedName of [...innerNames, ...midNames, ...ring15Names]) {
+        expect(names25).toContain(expectedName);
+      }
+    } finally {
+      index.close();
+    }
+  });
+
+  it('7. Mid-ring 10 mi -> 25 mi Pass 2 OR cliff: 6–9 mi OR matches survive 6 distant FPs at 16–22 mi', async () => {
+    const { dir, dbPath, db } = createBaseMenuDb('dishmap-issue6-r2-3b-');
+    cleanupDirs.push(dir);
+
+    try {
+      // 2 exact + 2 relaxed-OR matches in 6–9 mi
+      insertRestaurantDish(db, {
+        restaurantName: 'MidExact_1',
+        lat: offsetMiles(6.5).lat,
+        lng: offsetMiles(6.5).lng,
+        rawName: 'Smoked Duck Ramen',
+        canonicalName: 'Smoked Duck Ramen',
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'MidExact_2',
+        lat: offsetMiles(7.5).lat,
+        lng: offsetMiles(7.5).lng,
+        rawName: 'Smoked Duck Ramen Bowl',
+        canonicalName: 'Smoked Duck Ramen',
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'MidOR_1',
+        lat: offsetMiles(8.2).lat,
+        lng: offsetMiles(8.2).lng,
+        rawName: 'Roast Duck Noodle Soup',
+        canonicalName: 'Duck Noodle Soup',
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'MidOR_2',
+        lat: offsetMiles(8.9).lat,
+        lng: offsetMiles(8.9).lng,
+        rawName: 'Crispy Duck Shoyu Bowl',
+        canonicalName: 'Duck Shoyu Bowl',
+      });
+
+      // 6 distant FP strict rows at 16–22 mi
+      for (let i = 1; i <= 6; i++) {
+        const pos = offsetMiles(16 + i);
+        insertRestaurantDish(db, {
+          restaurantName: `DistantFP_${i}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Smoked Duck Ramen Broth Packet ${i}`,
+          canonicalName: `Smoked Duck Ramen Packet ${i}`,
+        });
+      }
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async () => null,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [
+            c.signatureHash,
+            c.rawName.includes('Packet') ? ('reject' as const) : ('exact' as const),
+          ]),
+        ),
+        modelId: 'test-stage-b',
+      }),
+    });
+
+    try {
+      const r10 = await index.searchLocalIndex({
+        query: 'smoked duck ramen',
+        ...SAN_JOSE,
+        radiusMiles: 10,
+        cache,
+      });
+      const r25 = await index.searchLocalIndex({
+        query: 'smoked duck ramen',
+        ...SAN_JOSE,
+        radiusMiles: 25,
+        cache,
+      });
+
+      const names10 = r10.restaurants
+        .filter((r) => r.matchTier === 'confirmed_menu')
+        .map((r) => r.name);
+      const names25 = r25.restaurants
+        .filter((r) => r.matchTier === 'confirmed_menu')
+        .map((r) => r.name);
+
+      expect(names10).toEqual(
+        expect.arrayContaining(['MidExact_1', 'MidExact_2', 'MidOR_1', 'MidOR_2']),
+      );
+      expect(names25).toEqual(
+        expect.arrayContaining(['MidExact_1', 'MidExact_2', 'MidOR_1', 'MidOR_2']),
+      );
+      expect(names25.length).toBeGreaterThanOrEqual(names10.length);
+    } finally {
+      index.close();
+    }
+  });
+
+  it('8. Pure vector-only inner HyDE cliff (2 mi -> 5 mi / 25 mi) with 5 FP strict rows in 2.5–4.5 mi', async () => {
+    const { dir, dbPath, db } = createBaseMenuDb('dishmap-issue6-r2-3c-');
+    cleanupDirs.push(dir);
+
+    const hydeVec = new Int8Array([0, 120, 0, 0]);
+    const rawVec = new Int8Array([120, 0, 0, 0]);
+
+    try {
+      // 1 strict exact + 2 pure vector-only HyDE matches within 1.8 mi (zero lexical overlap!)
+      insertRestaurantDish(db, {
+        restaurantName: 'NearExactLaksa',
+        lat: offsetMiles(0.6).lat,
+        lng: offsetMiles(0.6).lng,
+        rawName: 'Penang Laksa',
+        canonicalName: 'Penang Laksa',
+        vector: rawVec,
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'NearVectorOnly1',
+        lat: offsetMiles(1.1).lat,
+        lng: offsetMiles(1.1).lng,
+        rawName: 'Nonya Tamarind Fish Vermicelli',
+        canonicalName: 'Tamarind Fish Vermicelli',
+        description: 'Sour mackerel broth with rice noodles and mint',
+        vector: hydeVec,
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'NearVectorOnly2',
+        lat: offsetMiles(1.6).lat,
+        lng: offsetMiles(1.6).lng,
+        rawName: 'Malacca Tangy Coconut Bowl',
+        canonicalName: 'Malacca Tangy Coconut Bowl',
+        description: 'Fragrant galangal lemongrass soup',
+        vector: hydeVec,
+      });
+
+      // 5 FP strict rows in 2.5–4.5 mi (crossing 5 inside <= 5 mi!)
+      for (let i = 1; i <= 5; i++) {
+        const pos = offsetMiles(2.5 + i * 0.35);
+        insertRestaurantDish(db, {
+          restaurantName: `InnerFP_${i}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Penang Laksa Paste Jar ${i}`,
+          canonicalName: `Penang Laksa Paste ${i}`,
+          vector: rawVec,
+        });
+      }
+    } finally {
+      db.close();
+    }
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => ({
+        hydeText: 'Malaysian sour fish tamarind coconut noodle soup Nonya',
+        canonicalTitle: 'Penang Laksa',
+        modelId: 'test-hyde',
+      }),
+      embedQueryFn: async (text) => {
+        const vec = text.includes('tamarind') ? hydeVec : rawVec;
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [
+            c.signatureHash,
+            c.rawName.includes('Jar') ? ('reject' as const) : ('exact' as const),
+          ]),
+        ),
+        modelId: 'test-stage-b',
+      }),
+    });
+
+    try {
+      for (const r of [2, 5, 25]) {
+        const freshCache = new DishCacheDb(':memory:', 60_000);
+        cleanupCaches.push(freshCache);
+        const res = await index.searchLocalIndex({
+          query: 'penang laksa',
+          ...SAN_JOSE,
+          radiusMiles: r,
+          cache: freshCache,
+        });
+        const confirmed = res.restaurants
+          .filter((x) => x.matchTier === 'confirmed_menu')
+          .map((x) => x.name);
+        expect(res.hydeText).toContain('tamarind');
+        expect(confirmed).toEqual(
+          expect.arrayContaining([
+            'NearExactLaksa',
+            'NearVectorOnly1',
+            'NearVectorOnly2',
+          ]),
+        );
+      }
+    } finally {
+      index.close();
+    }
+  });
+
+  it('9. discoverCandidatesFromPlaces partial ring failure preserves inner-ring winners and skips caching partial pool', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+
+    const expansion: DishExpansion = {
+      rawQuery: 'sup cua',
+      queryType: 'dish',
+      canonicalName: 'Súp Cua',
+      variants: ['súp cua'],
+      modifiers: [],
+      inferredCuisine: 'Vietnamese',
+      relatedCousins: [],
+      openLateRequested: false,
+      searchQueries: ['sup cua', 'Vietnamese restaurant'],
+    };
+
+    let failOuter = true;
+    let totalCalls = 0;
+
+    const searchTextFn = async (
+      _q: string,
+      _lat: number,
+      _lng: number,
+      ringRadius: number,
+    ) => {
+      totalCalls += 1;
+      if (ringRadius === 25 && failOuter) {
+        throw new Error('Google Places Text Search failed (503): Service Unavailable');
+      }
+      if (ringRadius === 5) {
+        const p = offsetMiles(1.2);
+        return [
+          {
+            id: 'ChIJ-INNER-SURVIVOR',
+            displayName: { text: 'Inner Survivor' },
+            formattedAddress: '100 Story Rd, San Jose, CA',
+            location: { latitude: p.lat, longitude: p.lng },
+            rating: 4.8,
+            userRatingCount: 300,
+          },
+        ];
+      }
+      if (ringRadius === 12) {
+        const p = offsetMiles(9.0);
+        return [
+          {
+            id: 'ChIJ-MID-SURVIVOR',
+            displayName: { text: 'Mid Survivor' },
+            formattedAddress: '200 Castro St, Mountain View, CA',
+            location: { latitude: p.lat, longitude: p.lng },
+            rating: 4.6,
+            userRatingCount: 200,
+          },
+        ];
+      }
+      const p = offsetMiles(20.0);
+      return [
+        {
+          id: 'ChIJ-OUTER-RECOVERED',
+          displayName: { text: 'Outer Recovered' },
+          formattedAddress: '300 El Camino, San Mateo, CA',
+          location: { latitude: p.lat, longitude: p.lng },
+          rating: 4.5,
+          userRatingCount: 150,
+        },
+      ];
+    };
+
+    // First call: outer 25-mi ring fails with 503 -> inner + mid winners MUST survive!
+    const partialRes = await discoverCandidatesFromPlaces({
+      expansion,
+      ...SAN_JOSE,
+      radiusMiles: 25,
+      cache,
+      searchTextFn,
+    });
+    expect(partialRes.candidates.map((c) => c.placeId)).toEqual(
+      expect.arrayContaining(['ChIJ-INNER-SURVIVOR', 'ChIJ-MID-SURVIVOR']),
+    );
+    expect(partialRes.fromPoolCache).toBe(false);
+
+    // Second call (outer now healthy): partial pool MUST NOT have been cached, so it recovers outer!
+    failOuter = false;
+    const callsBefore = totalCalls;
+    const fullRes = await discoverCandidatesFromPlaces({
+      expansion,
+      ...SAN_JOSE,
+      radiusMiles: 25,
+      cache,
+      searchTextFn,
+    });
+    expect(totalCalls).toBeGreaterThan(callsBefore);
+    expect(fullRes.fromPoolCache).toBe(false);
+    expect(fullRes.candidates.map((c) => c.placeId)).toEqual(
+      expect.arrayContaining([
+        'ChIJ-INNER-SURVIVOR',
+        'ChIJ-MID-SURVIVOR',
+        'ChIJ-OUTER-RECOVERED',
+      ]),
+    );
+
+    // If ALL rings fail, discoverCandidatesFromPlaces rethrows the first error
+    const freshCache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(freshCache);
+    await expect(
+      discoverCandidatesFromPlaces({
+        expansion,
+        ...SAN_JOSE,
+        radiusMiles: 25,
+        cache: freshCache,
+        searchTextFn: async () => {
+          throw new Error('Places total outage (503)');
+        },
+      }),
+    ).rejects.toThrow('Places total outage (503)');
+  });
+
+  it('10. NaN / non-finite / non-positive radius sanitization across places, geo, localMenuIndex, and searchEngine', async () => {
+    for (const badRadius of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, 0, -5]) {
+      const rings = buildDiscoveryRings(badRadius);
+      expect(rings).toEqual([5]);
+      expect(rings.every((r) => Number.isFinite(r) && r >= 1 && r <= 25)).toBe(true);
+
+      const steps = buildAutoWidenSteps(badRadius, 15);
+      expect(steps).toEqual([5, 10, 15]);
+      expect(steps.every((s) => Number.isFinite(s) && s >= 1 && s <= 25)).toBe(true);
+
+      const circleBody = buildPlacesSearchRequestBody({
+        textQuery: 'sup cua',
+        ...SAN_JOSE,
+        radiusMiles: badRadius,
+        useCircularBias: true,
+      });
+      const circleRadius = (
+        circleBody.locationBias as { circle: { radius: number } }
+      ).circle.radius;
+      expect(Number.isFinite(circleRadius)).toBe(true);
+      expect(circleRadius).toBeGreaterThanOrEqual(500);
+      expect(circleRadius).toBeLessThanOrEqual(50_000);
+
+      const box = circleToBoundingBox(SAN_JOSE.lat, SAN_JOSE.lng, badRadius);
+      expect(Number.isFinite(box.low.latitude)).toBe(true);
+      expect(Number.isFinite(box.low.longitude)).toBe(true);
+      expect(Number.isFinite(box.high.latitude)).toBe(true);
+      expect(Number.isFinite(box.high.longitude)).toBe(true);
+
+      const budgets = computeStageABudgets(badRadius);
+      expect(budgets.poolSize).toBe(50);
+      expect(budgets.stageBMaxSignatures).toBe(40);
+    }
+
+    // SSE done event from runDishSearchStream with NaN radius MUST emit finite requested/effective radii
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+    const events: SearchSSEEvent[] = [];
+    await runDishSearchStream(
+      {
+        query: 'iphone 16 charger', // deterministic non-food fast path
+        ...SAN_JOSE,
+        radiusMiles: Number.NaN,
+        refresh: false,
+        offset: 0,
+        forceMock: false,
+      },
+      cache,
+      (ev) => events.push(ev),
+      () => false,
+      undefined,
+      { localIndex: null },
+    );
+    const done = events.find(
+      (e): e is Extract<SearchSSEEvent, { type: 'done' }> => e.type === 'done',
+    );
+    expect(done).toBeDefined();
+    expect(done!.requestedRadiusMiles).toBe(5);
+    expect(done!.effectiveRadiusMiles).toBe(5);
+    expect(Number.isFinite(done!.requestedRadiusMiles)).toBe(true);
+    expect(Number.isFinite(done!.effectiveRadiusMiles)).toBe(true);
+  });
+
+  it('11. Keep-and-Backfill boundary cliff: 25 mi with 2 inner + 4 outer local (6 total) still backfills live spots so 25 mi >= 2 mi', async () => {
+    const { dir, dbPath, db } = createBaseMenuDb('dishmap-issue6-r2-3e-');
+    cleanupDirs.push(dir);
+
+    try {
+      // 2 local inside 15 mi + 4 local at 18–23 mi = 6 total local confirmed
+      insertRestaurantDish(db, {
+        restaurantName: 'Local Inner 1',
+        lat: offsetMiles(0.8).lat,
+        lng: offsetMiles(0.8).lng,
+        rawName: 'Com Hen',
+        canonicalName: 'Com Hen',
+      });
+      insertRestaurantDish(db, {
+        restaurantName: 'Local Inner 2',
+        lat: offsetMiles(1.4).lat,
+        lng: offsetMiles(1.4).lng,
+        rawName: 'Com Hen Hue',
+        canonicalName: 'Com Hen',
+      });
+      for (let i = 1; i <= 4; i++) {
+        const pos = offsetMiles(18 + i);
+        insertRestaurantDish(db, {
+          restaurantName: `Local Outer ${i}`,
+          lat: pos.lat,
+          lng: pos.lng,
+          rawName: `Com Hen Outer ${i}`,
+          canonicalName: 'Com Hen',
+        });
+      }
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    cleanupCaches.push(cache);
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async () => null,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(candidates.map((c) => [c.signatureHash, 'exact' as const])),
+        modelId: 'test-stage-b',
+      }),
+    });
+
+    // 7 unindexed live spots inside 1.8 mi
+    const liveSpots: CandidatePlace[] = Array.from({ length: 7 }, (_, idx) =>
+      makeCandidatePlace(`ChIJ-LIVE-CH-${idx + 1}`, `Live Com Hen ${idx + 1}`, 0.5 + idx * 0.18),
+    );
+
+    const runAt = async (radiusMiles: number) => {
+      const events: SearchSSEEvent[] = [];
+      await runDishSearchStream(
+        {
+          query: 'com hen',
+          ...SAN_JOSE,
+          radiusMiles,
+          refresh: false,
+          offset: 0,
+          forceMock: false,
+        },
+        cache,
+        (ev) => events.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          hydrateOptions: { skipNetwork: true },
+          expandDishFn: async (q, c, opts) =>
+            expandDishQuery(q, c, { ...opts, skipLlm: true }),
+          discoverCandidatesFn: async ({ radiusMiles: r }) => ({
+            placesApiCalls: 1,
+            fromPoolCache: false,
+            candidates: liveSpots.filter((s) => s.distanceMiles <= r),
+          }),
+          verifyCandidateWaveFn: async ({ candidates, onResult, onProgress }) => {
+            for (const c of candidates) {
+              onProgress(1, `Checked ${c.name}`);
+              onResult({
+                placeId: c.placeId,
+                name: c.name,
+                address: c.address,
+                city: c.city,
+                lat: c.lat,
+                lng: c.lng,
+                distanceMiles: c.distanceMiles,
+                rating: c.rating,
+                ratingCount: c.ratingCount,
+                priceLevel: c.priceLevel,
+                isOpenNow: c.isOpenNow,
+                todayHours: c.todayHours,
+                websiteUri: c.websiteUri,
+                googleMapsUri: c.googleMapsUri,
+                cuisineLabel: c.cuisineLabel,
+                evidence: {
+                  tier: 'confirmed_menu',
+                  matchedItemName: 'Cơm Hến',
+                  price: '$14.00',
+                  snippet: 'Hue baby clam rice',
+                  sourceUrl: 'https://example.com',
+                  sourceLabel: 'Official Menu',
+                  sourceType: 'official_menu',
+                  modifierMatch: false,
+                  verifiedAt: Date.now(),
+                  fromCache: false,
+                },
+              });
+            }
+          },
+        },
+      );
+      return events.find(
+        (e): e is Extract<SearchSSEEvent, { type: 'done' }> => e.type === 'done',
+      )!;
+    };
+
+    try {
+      const done2 = await runAt(2);
+      const done25 = await runAt(25);
+      // 2 mi gets 2 local + 7 live = 9 confirmed
+      expect(done2.stats.confirmedCount).toBe(9);
+      // 25 mi MUST also run Keep-and-Backfill (6 local + 7 live = 13 >= 9), not short-circuit at 6!
+      expect(done25.stats.confirmedCount).toBe(13);
+      expect(done25.stats.confirmedCount).toBeGreaterThanOrEqual(
+        done2.stats.confirmedCount,
+      );
+    } finally {
+      index.close();
+    }
+  });
+
+  it('12. Frontend radiusSync: clamped-equal float guard and once-per-server-widen transition key (no keyboard snap-back)', () => {
+    // Clamped-equal floats MUST NEVER produce bogus "Widened from 2 mi to 2 mi" or wasAutoWidened=true
+    const sameClampedLabel = formatRadiusSliderLabel({
+      sliderMiles: 2,
+      widenNotice: { fromMiles: 2, toMiles: 2.3, reason: '' },
+      hasSearched: true,
+    });
+    expect(sameClampedLabel.badgeText).toBeNull();
+    expect(sameClampedLabel.valueText).toBe('2 mi');
+
+    expect(
+      formatFilterRadiusLabel(2, { fromMiles: 2, toMiles: 2.3, reason: '' }),
+    ).toBe('within 2 mi');
+
+    const cappedSame = reconcileServerRadius({
+      currentSliderMiles: 25,
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 25,
+      serverEffectiveMiles: 30,
+      widenNotice: { fromMiles: 25, toMiles: 30, reason: '' },
+      searchId: 'search-cap',
+      lastAppliedWidenKey: null,
+    });
+    expect(cappedSame.wasAutoWidened).toBe(false);
+    expect(cappedSame.syncedFromAutoWiden).toBe(false);
+    expect(cappedSame.widenKey).toBeNull();
+
+    // Once-per-server-widen transition key: first widen 2 -> 15 syncs slider to 15
+    const widenKey = buildAutoWidenTransitionKey({
+      searchId: 'search-1',
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 2,
+      serverEffectiveMiles: 15,
+      widenNotice: { fromMiles: 2, toMiles: 15, reason: 'Widened to 15 mi.' },
+    });
+    expect(widenKey).toBe('search-1:2->15');
+
+    const firstSync = reconcileServerRadius({
+      currentSliderMiles: 2,
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 2,
+      serverEffectiveMiles: 15,
+      widenNotice: { fromMiles: 2, toMiles: 15, reason: 'Widened to 15 mi.' },
+      isDraggingSlider: false,
+      searchId: 'search-1',
+      lastAppliedWidenKey: null,
+    });
+    expect(firstSync.syncedFromAutoWiden).toBe(true);
+    expect(firstSync.nextSliderMiles).toBe(15);
+    expect(firstSync.widenKey).toBe('search-1:2->15');
+
+    // Keyboard ArrowRight edits slider from 15 -> 16 while server still reports search-1 (2 -> 15):
+    // because lastAppliedWidenKey === 'search-1:2->15', slider MUST NOT snap back to 15!
+    const afterKeyboardEdit = reconcileServerRadius({
+      currentSliderMiles: 16,
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 2,
+      serverEffectiveMiles: 15,
+      widenNotice: { fromMiles: 2, toMiles: 15, reason: 'Widened to 15 mi.' },
+      isDraggingSlider: false,
+      searchId: 'search-1',
+      lastAppliedWidenKey: firstSync.widenKey,
+    });
+    expect(afterKeyboardEdit.syncedFromAutoWiden).toBe(false);
+    expect(afterKeyboardEdit.nextSliderMiles).toBe(16);
+
+    // Multi-step server auto-widen within same search (2 -> 10 then 2 -> 15) has a NEW key and DOES sync!
+    const step1 = reconcileServerRadius({
+      currentSliderMiles: 2,
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 2,
+      serverEffectiveMiles: 10,
+      widenNotice: { fromMiles: 2, toMiles: 10, reason: 'Widened to 10 mi.' },
+      isDraggingSlider: false,
+      searchId: 'search-2',
+      lastAppliedWidenKey: firstSync.widenKey,
+    });
+    expect(step1.syncedFromAutoWiden).toBe(true);
+    expect(step1.nextSliderMiles).toBe(10);
+    expect(step1.widenKey).toBe('search-2:2->10');
+
+    const step2 = reconcileServerRadius({
+      currentSliderMiles: 10,
+      hasSearched: true,
+      hasVibePicker: false,
+      serverRequestedMiles: 2,
+      serverEffectiveMiles: 15,
+      widenNotice: { fromMiles: 2, toMiles: 15, reason: 'Widened to 15 mi.' },
+      isDraggingSlider: false,
+      searchId: 'search-2',
+      lastAppliedWidenKey: step1.widenKey,
+    });
+    expect(step2.syncedFromAutoWiden).toBe(true);
+    expect(step2.nextSliderMiles).toBe(15);
+    expect(step2.widenKey).toBe('search-2:2->15');
   });
 });

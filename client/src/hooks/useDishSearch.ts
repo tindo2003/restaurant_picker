@@ -418,6 +418,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
+        requestedRadiusMiles: params.radiusMiles,
+        effectiveRadiusMiles: params.radiusMiles,
         widenNotice: null,
         statusMessage: `Understanding "${params.query}"…`,
       }));

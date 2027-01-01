@@ -74,6 +74,9 @@ export function App() {
   const isDraggingRadiusRef = useRef(false);
   const radiusDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const syncedAutoWidenRadiusRef = useRef<number | null>(null);
+  const lastAppliedWidenKeyRef = useRef<string | null>(null);
+  const latestRadiusMilesRef = useRef(radiusMiles);
+  latestRadiusMilesRef.current = radiusMiles;
 
   useEffect(() => {
     return () => {
@@ -173,31 +176,48 @@ export function App() {
     [activePresetId, coords, locationText, query, radiusMiles, search],
   );
 
-  // Sync slider value when the server auto-widens so slider, map circle, FilterBar,
-  // and mobile tab always agree (without triggering a re-search loop).
+  // Sync slider value at most once per server auto-widen transition so slider, map circle,
+  // FilterBar, and mobile tab agree without ever snapping back subsequent user keyboard/drag edits.
   useEffect(() => {
+    if (!state.hasSearched) {
+      lastAppliedWidenKeyRef.current = null;
+      return;
+    }
+
     const reconciled = reconcileServerRadius({
-      currentSliderMiles: radiusMiles,
+      currentSliderMiles: latestRadiusMilesRef.current,
       hasSearched: state.hasSearched,
       hasVibePicker: Boolean(state.vibePicker),
       serverRequestedMiles: state.requestedRadiusMiles,
       serverEffectiveMiles: state.effectiveRadiusMiles,
       widenNotice: state.widenNotice,
       isDraggingSlider: isDraggingRadiusRef.current,
+      searchId: state.searchId,
+      lastAppliedWidenKey: lastAppliedWidenKeyRef.current,
     });
+
+    if (reconciled.widenKey === null) {
+      lastAppliedWidenKeyRef.current = null;
+      return;
+    }
+
     if (reconciled.syncedFromAutoWiden) {
       if (radiusDebounceRef.current) {
         clearTimeout(radiusDebounceRef.current);
         radiusDebounceRef.current = null;
       }
+      lastAppliedWidenKeyRef.current = reconciled.widenKey;
       syncedAutoWidenRadiusRef.current = reconciled.nextSliderMiles;
+      latestRadiusMilesRef.current = reconciled.nextSliderMiles;
       setRadiusMiles(reconciled.nextSliderMiles);
+    } else if (!isDraggingRadiusRef.current) {
+      lastAppliedWidenKeyRef.current = reconciled.widenKey;
     }
   }, [
-    radiusMiles,
     state.effectiveRadiusMiles,
     state.hasSearched,
     state.requestedRadiusMiles,
+    state.searchId,
     state.vibePicker,
     state.widenNotice,
   ]);
@@ -210,8 +230,13 @@ export function App() {
     }
   }, []);
 
+  const handleRadiusDragCancel = useCallback(() => {
+    isDraggingRadiusRef.current = false;
+  }, []);
+
   const handleRadiusCommit = useCallback(
     (nextMiles: number) => {
+      if (!isDraggingRadiusRef.current) return;
       isDraggingRadiusRef.current = false;
       if (radiusDebounceRef.current) {
         clearTimeout(radiusDebounceRef.current);
@@ -496,6 +521,7 @@ export function App() {
         onRadiusChange={handleRadiusChange}
         onRadiusDragStart={handleRadiusDragStart}
         onRadiusCommit={handleRadiusCommit}
+        onRadiusDragCancel={handleRadiusDragCancel}
         widenNotice={state.hasSearched && !state.vibePicker ? state.widenNotice : null}
         onSubmit={(overrideQ) => {
           void executeSearch(overrideQ);
