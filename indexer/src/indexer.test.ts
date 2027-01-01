@@ -38,8 +38,14 @@ import {
   type OverturePlace,
   type OvertureSeedPlace,
 } from './discover/overture.js';
-import { AsyncSemaphore, isPrivateIp } from './net/guard.js';
-import { looksLikeWafChallenge } from './fetch/robots.js';
+import { AsyncSemaphore, CrawlBlockedError, isPrivateIp } from './net/guard.js';
+import {
+  DomainRateLimiter,
+  looksLikeWafChallenge,
+  RobotsCache,
+  safeFetchBuffer,
+} from './fetch/robots.js';
+import { classifyPlaywrightNavigationError } from './fetch/playwrightFetcher.js';
 import {
   GOOGLE_MAPS_MENU_PHOTO_CATEGORY_ID,
   asHttpUrl,
@@ -373,6 +379,235 @@ describe('Stage 3 — SSRF, WAF detection, magic-byte sniffing, and HTML/JSON-LD
     } finally {
       store.close();
     }
+  });
+
+  it('safeFetchBuffer classifies network errors, HTTP statuses, and SiteGround 202 sg-captcha into CrawlBlockedError taxonomy', async () => {
+    const rateLimiter = new DomainRateLimiter(0);
+    const robots = new RobotsCache();
+    const baseOpts = {
+      rateLimiter,
+      robots,
+      skipRobots: true,
+      skipSsrfCheck: true,
+    };
+
+    const expectBlocked = async (
+      url: string,
+      fetchFn: typeof fetch,
+      expectedTaxonomy: CrawlBlockedError['taxonomy'],
+    ) => {
+      await assert.rejects(
+        () => safeFetchBuffer(url, { ...baseOpts, fetchFn }),
+        (err: unknown) => {
+          assert.ok(err instanceof CrawlBlockedError);
+          assert.equal(err.taxonomy, expectedTaxonomy);
+          return true;
+        },
+      );
+    };
+
+    // TCP reset (ECONNRESET) -> probe_blocked (keeps SerpApi Priority #1)
+    await expectBlocked(
+      'https://duchuongsandwiches.com/',
+      async () => {
+        const err = new Error('fetch failed') as Error & {
+          cause?: { code?: string; message?: string };
+        };
+        err.cause = { code: 'ECONNRESET', message: 'read ECONNRESET' };
+        throw err;
+      },
+      'probe_blocked',
+    );
+
+    // TimeoutError whose message omits "timeout"/"abort" -> timeout (via err.name)
+    await expectBlocked(
+      'https://slow-restaurant.example.com/',
+      async () => {
+        const err = new Error('signal triggered');
+        err.name = 'TimeoutError';
+        throw err;
+      },
+      'timeout',
+    );
+
+    // UND_ERR_CONNECT_TIMEOUT -> timeout
+    await expectBlocked(
+      'https://connect-timeout.example.com/',
+      async () => {
+        const err = new Error('fetch failed') as Error & {
+          cause?: { code?: string };
+        };
+        err.cause = { code: 'UND_ERR_CONNECT_TIMEOUT' };
+        throw err;
+      },
+      'timeout',
+    );
+
+    // ENOTFOUND -> dead_domain
+    await expectBlocked(
+      'https://nonexistent.invalid/',
+      async () => {
+        const err = new Error('fetch failed') as Error & {
+          cause?: { code?: string };
+        };
+        err.cause = { code: 'ENOTFOUND' };
+        throw err;
+      },
+      'dead_domain',
+    );
+
+    // HTTP 503 (non-WAF) and HTTP 502 -> probe_blocked
+    await expectBlocked(
+      'https://temp-503.example.com/',
+      async () =>
+        new Response('Service temporarily unavailable', {
+          status: 503,
+          headers: { 'content-type': 'text/plain' },
+        }),
+      'probe_blocked',
+    );
+    await expectBlocked(
+      'https://temp-502.example.com/',
+      async () =>
+        new Response('Bad Gateway', {
+          status: 502,
+          headers: { 'content-type': 'text/plain' },
+        }),
+      'probe_blocked',
+    );
+
+    // HTTP 404 and HTTP 410 -> dead_domain
+    await expectBlocked(
+      'https://missing-404.example.com/menu',
+      async () => new Response('Not Found', { status: 404 }),
+      'dead_domain',
+    );
+    await expectBlocked(
+      'https://gone-410.example.com/menu',
+      async () => new Response('Gone', { status: 410 }),
+      'dead_domain',
+    );
+
+    // SiteGround HTTP 202 with sg-captcha header -> blocked_waf
+    await expectBlocked(
+      'https://duchuongsandwiches.com/',
+      async () =>
+        new Response('<html><body></body></html>', {
+          status: 202,
+          headers: {
+            'content-type': 'text/html',
+            'sg-captcha': 'challenge',
+          },
+        }),
+      'blocked_waf',
+    );
+
+    // SiteGround HTTP 202 with /.well-known/sgcaptcha meta refresh -> blocked_waf
+    await expectBlocked(
+      'https://duchuongsandwiches.com/menu',
+      async () =>
+        new Response(
+          '<html><head><meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2Fmenu"></head></html>',
+          {
+            status: 202,
+            headers: { 'content-type': 'text/html' },
+          },
+        ),
+      'blocked_waf',
+    );
+
+    // Clean HTTP 200 succeeds
+    const ok = await safeFetchBuffer('https://clean-menu.example.com/', {
+      ...baseOpts,
+      fetchFn: async () =>
+        new Response('<html><body><h1>Banh Mi Dac Biet $8.50</h1></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        }),
+    });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.finalUrl, 'https://clean-menu.example.com/');
+    assert.match(ok.buffer.toString('utf8'), /Banh Mi Dac Biet/);
+  });
+
+  it('classifyPlaywrightNavigationError preserves timeout, dead_domain, probe_blocked, unknown_error, and existing CrawlBlockedError', () => {
+    const url = 'https://order.online/store/duc-huong-san-jose';
+
+    // Playwright TimeoutError -> timeout
+    const pwTimeout = new Error('page.goto: Timeout 25000ms exceeded.');
+    pwTimeout.name = 'TimeoutError';
+    const timeoutErr = classifyPlaywrightNavigationError(pwTimeout, url);
+    assert.ok(timeoutErr instanceof CrawlBlockedError);
+    assert.equal(timeoutErr.taxonomy, 'timeout');
+
+    // TimeoutError with generic message -> timeout (via err.name)
+    const namedTimeout = new Error('limit reached');
+    namedTimeout.name = 'TimeoutError';
+    assert.equal(classifyPlaywrightNavigationError(namedTimeout, url).taxonomy, 'timeout');
+
+    // Chromium ERR_CONNECTION_TIMED_OUT / ERR_TIMED_OUT -> timeout
+    assert.equal(
+      classifyPlaywrightNavigationError(
+        new Error(`page.goto: net::ERR_CONNECTION_TIMED_OUT at ${url}`),
+        url,
+      ).taxonomy,
+      'timeout',
+    );
+    assert.equal(
+      classifyPlaywrightNavigationError(
+        new Error(`page.goto: net::ERR_TIMED_OUT at ${url}`),
+        url,
+      ).taxonomy,
+      'timeout',
+    );
+
+    // DNS failure -> dead_domain
+    assert.equal(
+      classifyPlaywrightNavigationError(
+        new Error(`page.goto: net::ERR_NAME_NOT_RESOLVED at ${url}`),
+        url,
+      ).taxonomy,
+      'dead_domain',
+    );
+
+    // Connection reset / HTTP2 / TLS errors -> probe_blocked
+    for (const msg of [
+      `page.goto: net::ERR_CONNECTION_RESET at ${url}`,
+      `page.goto: net::ERR_HTTP2_PROTOCOL_ERROR at ${url}`,
+      `page.goto: net::ERR_CONNECTION_CLOSED at ${url}`,
+      `page.goto: net::ERR_CONNECTION_REFUSED at ${url}`,
+      `page.goto: net::ERR_CONNECTION_ABORTED at ${url}`,
+      `page.goto: net::ERR_EMPTY_RESPONSE at ${url}`,
+      `page.goto: net::ERR_SSL_PROTOCOL_ERROR at ${url}`,
+      `page.goto: net::ERR_CERT_AUTHORITY_INVALID at ${url}`,
+      `page.goto: net::ERR_SOCKET_NOT_CONNECTED at ${url}`,
+    ]) {
+      assert.equal(
+        classifyPlaywrightNavigationError(new Error(msg), url).taxonomy,
+        'probe_blocked',
+        `Expected probe_blocked for: ${msg}`,
+      );
+    }
+
+    // ERR_ABORTED (downloads/frame aborts) & non-network Playwright errors -> unknown_error
+    assert.equal(
+      classifyPlaywrightNavigationError(
+        new Error(`page.goto: net::ERR_ABORTED at ${url}`),
+        url,
+      ).taxonomy,
+      'unknown_error',
+    );
+    assert.equal(
+      classifyPlaywrightNavigationError(
+        new Error('Target page, context or browser has been closed'),
+        url,
+      ).taxonomy,
+      'unknown_error',
+    );
+
+    // Existing CrawlBlockedError passes through unchanged
+    const existing = new CrawlBlockedError('blocked_waf', 'already classified');
+    assert.strictEqual(classifyPlaywrightNavigationError(existing, url), existing);
   });
 
   it('sniffs WebP/PDF magic bytes regardless of Content-Type and extracts JSON-LD menus', () => {

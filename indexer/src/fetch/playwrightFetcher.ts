@@ -32,6 +32,59 @@ export interface PlaywrightFetchOutcome {
   discoveredMenuUrls: string[];
 }
 
+export function classifyPlaywrightNavigationError(
+  err: unknown,
+  url: string,
+): CrawlBlockedError {
+  if (err instanceof CrawlBlockedError) {
+    return err;
+  }
+  const name = err instanceof Error ? err.name : '';
+  const msg = err instanceof Error ? err.message : String(err);
+  const cause =
+    err && typeof err === 'object' && 'cause' in err
+      ? (err as { cause?: { code?: unknown; message?: unknown } }).cause
+      : undefined;
+  const code =
+    typeof cause?.code === 'string'
+      ? cause.code
+      : err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+        ? ((err as { code?: string }).code ?? '')
+        : '';
+  const combined = `${name} ${msg} ${code} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+
+  if (
+    /TimeoutError|AbortError|timeout|ERR_TIMED_OUT|ERR_CONNECTION_TIMED_OUT/i.test(
+      combined,
+    )
+  ) {
+    return new CrawlBlockedError(
+      'timeout',
+      `Playwright timeout navigating to ${url}: ${code || msg || name}`,
+    );
+  }
+  if (/ERR_NAME_NOT_RESOLVED|ENOTFOUND|EAI_NONAME|NXDOMAIN/i.test(combined)) {
+    return new CrawlBlockedError(
+      'dead_domain',
+      `Playwright DNS error navigating to ${url}: ${code || msg || name}`,
+    );
+  }
+  if (
+    /ERR_CONNECTION_RESET|ERR_CONNECTION_CLOSED|ERR_CONNECTION_REFUSED|ERR_CONNECTION_ABORTED|ERR_HTTP2_PROTOCOL_ERROR|ERR_EMPTY_RESPONSE|ERR_SSL_|ERR_CERT_|ERR_SOCKET_|ECONNRESET|ECONNREFUSED/i.test(
+      combined,
+    )
+  ) {
+    return new CrawlBlockedError(
+      'probe_blocked',
+      `Playwright network error navigating to ${url}: ${code || msg || name}`,
+    );
+  }
+  return new CrawlBlockedError(
+    'unknown_error',
+    `Playwright navigation error at ${url}: ${msg || name}`,
+  );
+}
+
 let sharedBrowser: Browser | null = null;
 let browserPagesServed = 0;
 let browserLaunchPromise: Promise<Browser> | null = null;
@@ -272,10 +325,15 @@ export async function fetchWithPlaywright(
       }
     });
 
-    const navRes = await page.goto(url, {
-      waitUntil: 'domcontentloaded',
-      timeout: config.playwrightTimeoutMs,
-    });
+    let navRes: Awaited<ReturnType<typeof page.goto>>;
+    try {
+      navRes = await page.goto(url, {
+        waitUntil: 'domcontentloaded',
+        timeout: config.playwrightTimeoutMs,
+      });
+    } catch (err) {
+      throw classifyPlaywrightNavigationError(err, url);
+    }
 
     const finalUrl = page.url();
     await assertSafeUrl(finalUrl);

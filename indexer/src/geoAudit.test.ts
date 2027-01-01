@@ -1251,5 +1251,286 @@ describe('Phase 2 Forward-Looking Geo-Guard — urlResolver integration', () => 
       store.close();
     }
   });
+
+  it('runResolveStage blocks noisy official_site blog citations when Overture URL probe-failed, preserving ovProbeFailed', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const id = store.upsertRestaurant({
+        external_id: 'res-ov-probe-blog-guard',
+        name: 'DUC HUONG',
+        address: '2345 MCKEE RD',
+        city: 'SAN JOSE',
+        postal_code: '95116',
+        lat: 37.367,
+        lng: -121.849,
+      });
+
+      const overtureIndex = buildOvertureSpatialIndex([
+        {
+          id: 'ov-duc-huong-blog-guard',
+          name: 'Duc Huong',
+          normalized_name: normalizeText('Duc Huong'),
+          lat: 37.367,
+          lng: -121.849,
+          phones: [],
+          websites: ['https://duchuong-ov-timeout.example.com/'],
+          socials: [],
+          category: 'sandwich_shop',
+        },
+      ]);
+
+      const probedUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        probedUrls.push(url);
+        if (url.includes('duchuong-ov-timeout.example.com')) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return makeResponse(
+          '<html><title>Best Banh Mi in San Jose</title><body>San Jose CA 95116 blog post</body></html>',
+          { status: 200, url },
+        );
+      };
+
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runResolveStage(store, budget, {
+        preloadedOvertureIndex: overtureIndex,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+        lookupGroundingFn: async () => ({
+          official_url: null,
+          ordering_url: null,
+          link_hub_url: null,
+          fallback_url: null,
+          citation_urls: ['https://sanjosespotlight.com/best-banh-mi-in-san-jose/'],
+          permanently_closed: false,
+          inputTokens: 80,
+          outputTokens: 30,
+        }),
+      });
+
+      assert.deepEqual(probedUrls, ['https://duchuong-ov-timeout.example.com/']);
+      assert.equal(summary.probeFailed, 1);
+      assert.equal(summary.resolvedGrounding, 0);
+      const rec = store.getRestaurantById(id)!;
+      assert.equal(rec.website_url, 'https://duchuong-ov-timeout.example.com/');
+      assert.equal(rec.website_source, 'overture');
+      assert.equal(rec.crawl_status, 'failed');
+      assert.ok(rec.error_reason?.startsWith('probe_timeout:'));
+    } finally {
+      store.close();
+    }
+  });
+
+  it('runResolveStage allows clean first_party_ordering citation to displace probe-failed Overture URL while skipping blog citations', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const id = store.upsertRestaurant({
+        external_id: 'res-ov-probe-ordering-citation',
+        name: 'DUC HUONG',
+        address: '1020 STORY RD',
+        city: 'SAN JOSE',
+        postal_code: '95122',
+        lat: 37.331,
+        lng: -121.856,
+      });
+
+      const overtureIndex = buildOvertureSpatialIndex([
+        {
+          id: 'ov-duc-huong-story',
+          name: 'Duc Huong',
+          normalized_name: normalizeText('Duc Huong'),
+          lat: 37.331,
+          lng: -121.856,
+          phones: [],
+          websites: ['https://duchuong-ov-timeout.example.com/'],
+          socials: [],
+          category: 'sandwich_shop',
+        },
+      ]);
+
+      const probedUrls: string[] = [];
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        probedUrls.push(url);
+        if (url.includes('duchuong-ov-timeout.example.com')) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return makeResponse(
+          '<html><title>Duc Huong Sandwiches — San Jose CA 95122</title><body>1020 Story Rd, San Jose, CA 95122. Banh Mi Dac Biet $8.50</body></html>',
+          { status: 200, url },
+        );
+      };
+
+      const budget = new BudgetTracker(10, 0);
+      const summary = await runResolveStage(store, budget, {
+        preloadedOvertureIndex: overtureIndex,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+        lookupGroundingFn: async () => ({
+          official_url: null,
+          ordering_url: null,
+          link_hub_url: null,
+          fallback_url: null,
+          citation_urls: [
+            'https://sanjosespotlight.com/best-banh-mi-in-san-jose/',
+            'https://order.online/store/duc-huong-sandwiches-san-jose-12345',
+          ],
+          permanently_closed: false,
+          inputTokens: 80,
+          outputTokens: 30,
+        }),
+      });
+
+      assert.deepEqual(probedUrls, [
+        'https://duchuong-ov-timeout.example.com/',
+        'https://order.online/store/duc-huong-sandwiches-san-jose-12345',
+      ]);
+      assert.equal(summary.resolvedGrounding, 1);
+      assert.equal(summary.probeFailed, 0);
+      const rec = store.getRestaurantById(id)!;
+      assert.equal(
+        rec.website_url,
+        'https://order.online/store/duc-huong-sandwiches-san-jose-12345',
+      );
+      assert.equal(rec.website_source, 'nova_grounding');
+      assert.equal(rec.source_type, 'first_party_ordering');
+      assert.equal(rec.crawl_status, 'resolved');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('runResolveStage retries preserved ovProbeFailed rows under onlyFailed after a transient grounding error', async () => {
+    const store = new MenuStore(':memory:');
+    try {
+      const id = store.upsertRestaurant({
+        external_id: 'res-ov-probe-retry-only-failed',
+        name: 'DUC HUONG',
+        address: '2345 MCKEE RD',
+        city: 'SAN JOSE',
+        postal_code: '95116',
+        lat: 37.367,
+        lng: -121.849,
+      });
+
+      const overtureIndex = buildOvertureSpatialIndex([
+        {
+          id: 'ov-duc-huong-retry',
+          name: 'Duc Huong',
+          normalized_name: normalizeText('Duc Huong'),
+          lat: 37.367,
+          lng: -121.849,
+          phones: [],
+          websites: ['https://duchuong-ov-timeout.example.com/'],
+          socials: [],
+          category: 'sandwich_shop',
+        },
+      ]);
+
+      const mockFetch: typeof fetch = async (input) => {
+        const url = String(input);
+        if (url.includes('duchuong-ov-timeout.example.com')) {
+          const err = new Error('The operation was aborted due to timeout');
+          err.name = 'TimeoutError';
+          throw err;
+        }
+        return makeResponse(
+          '<html><title>Duc Huong — San Jose CA 95116</title><body>2345 McKee Rd, San Jose, CA 95116. Banh Mi $8.50</body></html>',
+          { status: 200, url },
+        );
+      };
+
+      let groundingCalls = 0;
+      const budget = new BudgetTracker(10, 0);
+
+      // First run: Overture probe times out, then nova_grounding throws transient Bedrock error
+      const firstSummary = await runResolveStage(store, budget, {
+        preloadedOvertureIndex: overtureIndex,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+        lookupGroundingFn: async () => {
+          groundingCalls++;
+          throw new Error('ThrottlingException: Rate exceeded');
+        },
+      });
+
+      assert.equal(groundingCalls, 1);
+      assert.equal(firstSummary.failed, 1);
+      const afterFirst = store.getRestaurantById(id)!;
+      assert.equal(afterFirst.website_url, 'https://duchuong-ov-timeout.example.com/');
+      assert.equal(afterFirst.website_source, 'overture');
+      assert.equal(afterFirst.crawl_status, 'failed');
+      assert.ok(afterFirst.error_reason?.startsWith('resolve_error:'));
+
+      // Second run with onlyFailed: true must retry nova_grounding instead of skipping as alreadySeeded
+      const retrySummary = await runResolveStage(store, budget, {
+        onlyFailed: true,
+        preloadedOvertureIndex: overtureIndex,
+        fetchFn: mockFetch,
+        skipSsrfCheck: true,
+        lookupGroundingFn: async () => {
+          groundingCalls++;
+          return {
+            official_url: null,
+            ordering_url: 'https://order.online/store/duc-huong-mckee-999',
+            link_hub_url: null,
+            fallback_url: null,
+            citation_urls: [],
+            permanently_closed: false,
+            inputTokens: 90,
+            outputTokens: 35,
+          };
+        },
+      });
+
+      assert.equal(groundingCalls, 2);
+      assert.equal(retrySummary.alreadySeeded, 0);
+      assert.equal(retrySummary.resolvedGrounding, 1);
+      const afterRetry = store.getRestaurantById(id)!;
+      assert.equal(
+        afterRetry.website_url,
+        'https://order.online/store/duc-huong-mckee-999',
+      );
+      assert.equal(afterRetry.website_source, 'nova_grounding');
+      assert.equal(afterRetry.source_type, 'first_party_ordering');
+      assert.equal(afterRetry.crawl_status, 'resolved');
+    } finally {
+      store.close();
+    }
+  });
+
+  it('probeCandidateUrl classifies TimeoutError and AbortError by err.name even when message omits timeout/abort', async () => {
+    const timeoutFetch: typeof fetch = async () => {
+      const err = new Error('operation cancelled by signal');
+      err.name = 'TimeoutError';
+      throw err;
+    };
+    const timeoutRes = await probeCandidateUrl(
+      'https://slow-site.example.com/',
+      undefined,
+      { fetchFn: timeoutFetch, skipSsrfCheck: true },
+    );
+    assert.equal(timeoutRes.reachable, false);
+    assert.equal(timeoutRes.failureKind, 'timeout');
+
+    const abortFetch: typeof fetch = async () => {
+      const err = new Error('request ended early');
+      err.name = 'AbortError';
+      throw err;
+    };
+    const abortRes = await probeCandidateUrl(
+      'https://aborted-site.example.com/',
+      undefined,
+      { fetchFn: abortFetch, skipSsrfCheck: true },
+    );
+    assert.equal(abortRes.reachable, false);
+    assert.equal(abortRes.failureKind, 'timeout');
+  });
 });
+
 

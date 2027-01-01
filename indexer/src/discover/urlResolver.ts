@@ -120,6 +120,7 @@ function classifyProbeNetworkError(err: unknown): {
       errorMessage: err.message,
     };
   }
+  const name = err instanceof Error ? err.name : '';
   const msg = err instanceof Error ? err.message : String(err);
   const cause =
     err && typeof err === 'object' && 'cause' in err
@@ -131,14 +132,14 @@ function classifyProbeNetworkError(err: unknown): {
       : err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
         ? ((err as { code?: string }).code ?? '')
         : '';
-  const combined = `${msg} ${code} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+  const combined = `${name} ${msg} ${code} ${typeof cause?.message === 'string' ? cause.message : ''}`;
   if (/timeout|abort|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(combined)) {
-    return { failureKind: 'timeout', errorMessage: code || msg };
+    return { failureKind: 'timeout', errorMessage: code || msg || name };
   }
   if (/ENOTFOUND|EAI_NONAME|NXDOMAIN/i.test(combined)) {
-    return { failureKind: 'dns_not_found', errorMessage: code || msg };
+    return { failureKind: 'dns_not_found', errorMessage: code || msg || name };
   }
-  return { failureKind: 'network_error', errorMessage: code || msg };
+  return { failureKind: 'network_error', errorMessage: code || msg || name };
 }
 
 const DEFAULT_GEO_PROBE_MAX_BYTES = 64 * 1024;
@@ -350,6 +351,7 @@ export async function pickBestLiveCandidate(
     target?: GeoTarget;
     fetchFn?: typeof fetch;
     skipSsrfCheck?: boolean;
+    hasPriorPreservedCandidate?: boolean;
     onGeoReject?: (url: string, assessment: GeoAssessment) => void;
   } = {},
 ): Promise<{
@@ -514,7 +516,9 @@ export async function pickBestLiveCandidate(
   if (explicitHit) return explicitHit;
 
   const hasExplicitPreserved = Boolean(
-    state.bestWafReachable || state.bestProbeFailed,
+    options.hasPriorPreservedCandidate ||
+      state.bestWafReachable ||
+      state.bestProbeFailed,
   );
   const eligibleCitations = hasExplicitPreserved
     ? citationCrawlable.filter(
@@ -769,7 +773,10 @@ export async function runResolveStage(
       const r = targets[idx];
       summary.processed++;
 
-      if (r.website_url && (r.website_source === 'golden_seed' || !options.force)) {
+      if (
+        r.website_url &&
+        (r.website_source === 'golden_seed' || (!options.force && !options.onlyFailed))
+      ) {
         summary.alreadySeeded++;
         store.updateJob(r.id, 'resolve', 'done');
         recordType(r.source_type);
@@ -887,6 +894,7 @@ export async function runResolveStage(
               target: geoTarget,
               fetchFn: options.fetchFn,
               skipSsrfCheck: options.skipSsrfCheck,
+              hasPriorPreservedCandidate: Boolean(ovProbeFailed),
               onGeoReject,
             },
           );
