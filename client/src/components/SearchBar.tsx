@@ -85,6 +85,9 @@ export function SearchBar({
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
         dispatchMobileForm({ type: 'collapse' });
+        requestAnimationFrame(() =>
+          document.getElementById('mobile-search-toggle')?.focus(),
+        );
       }
     };
     window.addEventListener('keydown', handleKeyDown);
@@ -103,6 +106,7 @@ export function SearchBar({
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (loading || !query.trim()) return;
     dispatchMobileForm({ type: 'search_submitted' });
     onSubmit();
   };
@@ -153,7 +157,12 @@ export function SearchBar({
                 aria-expanded={mobileFormExpanded}
                 aria-controls="zine-search-form"
                 aria-label={mobileSummary.ariaLabel}
-                onClick={() => dispatchMobileForm({ type: 'toggle' })}
+                onClick={() => {
+                  dispatchMobileForm({ type: 'toggle' });
+                  requestAnimationFrame(() =>
+                    document.getElementById('dish-query-input')?.focus(),
+                  );
+                }}
               >
                 <Search
                   size={15}
@@ -187,7 +196,12 @@ export function SearchBar({
                 aria-expanded={true}
                 aria-controls="zine-search-form"
                 aria-label="Collapse search form"
-                onClick={() => dispatchMobileForm({ type: 'collapse' })}
+                onClick={() => {
+                  dispatchMobileForm({ type: 'collapse' });
+                  requestAnimationFrame(() =>
+                    document.getElementById('mobile-search-toggle')?.focus(),
+                  );
+                }}
               >
                 <X size={16} aria-hidden="true" />
                 <span>Close</span>
@@ -319,7 +333,9 @@ export function SearchBar({
                   type="button"
                   className={`zine-chip ${activePresetId === preset.id ? 'active' : ''}`}
                   onClick={() => {
-                    dispatchMobileForm({ type: 'preset_selected' });
+                    if (query.trim().length > 0) {
+                      dispatchMobileForm({ type: 'preset_selected' });
+                    }
                     onSelectPreset(preset);
                   }}
                 >

@@ -87,6 +87,27 @@ describe('shortenMobileLocation', () => {
     expect(customShort.length).toBeLessThanOrEqual(14);
     expect(customShort.endsWith('…')).toBe(true);
   });
+
+  it('falls back to default maxLength when maxLength is non-finite and truncates astral emojis without lone surrogates', () => {
+    expect(shortenMobileLocation('San Jose, CA', Number.NaN)).toBe('San Jose');
+    expect(shortenMobileLocation('San Jose, CA', Number.POSITIVE_INFINITY)).toBe(
+      'San Jose',
+    );
+
+    const loneSurrogatePattern =
+      /(?:^|[^\uD800-\uDBFF])[\uDC00-\uDFFF]|[\uD800-\uDBFF](?:$|[^\uDC00-\uDFFF])/;
+
+    const emojis = '🍜🦀🔥🥢🍲🍤🥟🍱🍣';
+    const truncated4 = shortenMobileLocation(emojis, 4);
+    expect(truncated4).toBe('🍜🦀🔥…');
+    expect(Array.from(truncated4)).toHaveLength(4);
+    expect(loneSurrogatePattern.test(truncated4)).toBe(false);
+
+    const truncated5 = shortenMobileLocation(emojis, 5);
+    expect(truncated5).toBe('🍜🦀🔥🥢…');
+    expect(Array.from(truncated5)).toHaveLength(5);
+    expect(loneSurrogatePattern.test(truncated5)).toBe(false);
+  });
 });
 
 describe('formatMobileHeaderSummary', () => {
@@ -220,6 +241,14 @@ describe('SearchBar.tsx and index.css mobile header contracts', () => {
     expect(searchBarTsx).toContain('mobile-expanded');
     expect(searchBarTsx).toContain("event.key === 'Escape'");
     expect(searchBarTsx).toMatch(/dish-banner\$\{hasSearched \? ' is-searched' : ''\}/);
+    expect(searchBarTsx).toMatch(
+      /const handleFormSubmit\s*=\s*\(e:\s*FormEvent\)\s*=>\s*\{[\s\S]*?if\s*\(loading\s*\|\|\s*!query\.trim\(\)\)\s*return;[\s\S]*?dispatchMobileForm\(\{\s*type:\s*'search_submitted'\s*\}\);/,
+    );
+    expect(searchBarTsx).toMatch(
+      /if\s*\(query\.trim\(\)\.length\s*>\s*0\)\s*\{\s*dispatchMobileForm\(\{\s*type:\s*'preset_selected'\s*\}\);/,
+    );
+    expect(searchBarTsx).toContain("document.getElementById('dish-query-input')?.focus()");
+    expect(searchBarTsx).toContain("document.getElementById('mobile-search-toggle')?.focus()");
   });
 
   it('keeps compact mobile .zine-top height strictly under 60px (<9% of 667px and 844px viewports)', () => {
@@ -256,32 +285,57 @@ describe('SearchBar.tsx and index.css mobile header contracts', () => {
     expect(mobile768).toMatch(
       /\.zine-form\.is-mobile-collapsed\s*\{[^}]*display:\s*none;/,
     );
+    const expandedRule = extractRuleBody(
+      mobile768,
+      /\.zine-top\.mobile-expanded\s*\{([^}]*)\}/,
+    );
+    expect(expandedRule).toContain('max-height: calc(100vh - 24px)');
+    expect(expandedRule).toContain('max-height: calc(100dvh - 24px)');
+
+    const pillQueryRule = extractRuleBody(
+      mobile768,
+      /\.mobile-pill-query\s*\{([^}]*)\}/,
+    );
+    expect(pillQueryRule).toContain('flex: 0 1 auto');
   });
 
-  it('enforces single-line horizontal scroll chip strips and hides .banner-sub after search on <= 640px', () => {
+  it('scopes single-line horizontal scroll chip strips strictly to .dish-banner, guards .clippings-side min-width, and hides .banner-sub after search on <= 640px', () => {
     const mobile640 = extractMediaBlock(indexCss, '@media (max-width: 640px)');
     expect(mobile640).not.toBe('');
 
-    const chipSetRule = extractRuleBody(mobile640, /\.chip-set\s*\{([^}]*)\}/);
-    expect(chipSetRule).toContain('flex-wrap: nowrap');
-    expect(chipSetRule).toContain('overflow-x: auto');
-    expect(chipSetRule).toContain('scrollbar-width: none');
+    const scopedChipSetRule = extractRuleBody(
+      mobile640,
+      /\.dish-banner\s+\.chip-set\s*\{([^}]*)\}/,
+    );
+    expect(scopedChipSetRule).toContain('flex-wrap: nowrap');
+    expect(scopedChipSetRule).toContain('overflow-x: auto');
+    expect(scopedChipSetRule).toContain('scrollbar-width: none');
+
+    // Bare unscoped .chip-set MUST NOT get flex-wrap: nowrap inside <= 640px
+    // (FilterBar and ProgressBanner Vibe Picker reuse .chip-set inside .clippings-side)
+    expect(mobile640).not.toMatch(/(?:^|[;},])\s*\.chip-set\s*\{/);
 
     expect(mobile640).toMatch(
-      /\.chip-set\s+\.zine-chip,\s*\.chip-set\s+\.chip-caption\s*\{[^}]*flex-shrink:\s*0;/,
+      /\.dish-banner\s+\.chip-set\s+\.zine-chip,\s*\.dish-banner\s+\.chip-set\s+\.chip-caption\s*\{[^}]*flex-shrink:\s*0;/,
     );
     expect(mobile640).toMatch(
       /\.dish-banner\.is-searched\s+\.banner-sub\s*\{[^}]*display:\s*none;/,
     );
+
+    const clippingsSideRule = extractRuleBody(
+      indexCss,
+      /\.clippings-side\s*\{([^}]*)\}/,
+    );
+    expect(clippingsSideRule).toContain('min-width: 0');
   });
 
   it('fixes desktop .map-side sticky offset and prevents .zine-top-inner wrapping on desktop', () => {
-    expect(indexCss).toMatch(/--zine-top-height:\s*67px;/);
+    expect(indexCss).toMatch(/--zine-top-height:\s*74px;/);
 
     const mapSideRule = extractRuleBody(indexCss, /\.map-side\s*\{([^}]*)\}/);
-    expect(mapSideRule).toContain('top: var(--zine-top-height, 67px)');
+    expect(mapSideRule).toContain('top: var(--zine-top-height, 74px)');
     expect(mapSideRule).toContain(
-      'height: calc(100vh - var(--zine-top-height, 67px))',
+      'height: calc(100vh - var(--zine-top-height, 74px))',
     );
 
     const topInnerRule = extractRuleBody(

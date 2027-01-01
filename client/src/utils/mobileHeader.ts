@@ -37,11 +37,18 @@ const INLINE_STATE_ZIP_SUFFIX_PATTERN =
   /\s+(?:[A-Z]{2}\s+\d{5}(?:-\d{4})?|CA)$/;
 
 function truncateWithEllipsis(value: string, maxLength: number): string {
-  const safeMax = Math.max(4, Math.floor(maxLength));
-  if (value.length <= safeMax) {
+  const effectiveMax = Number.isFinite(maxLength)
+    ? maxLength
+    : DEFAULT_MAX_LOCATION_LENGTH;
+  const safeMax = Math.max(4, Math.floor(effectiveMax));
+  const codePoints = Array.from(value);
+  if (codePoints.length <= safeMax) {
     return value;
   }
-  const sliced = value.slice(0, safeMax - 1).trimEnd();
+  const sliced = codePoints
+    .slice(0, safeMax - 1)
+    .join('')
+    .trimEnd();
   return `${sliced}…`;
 }
 
