@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BayAreaPreset,
   GeocodeResult,
@@ -17,6 +17,14 @@ import {
   bindHealthRefreshLifecycle,
   createHealthRefresher,
 } from './utils/healthRefresh';
+import {
+  buildAbsoluteShareUrl,
+  buildSearchUrl,
+  DEFAULT_RADIUS_MILES,
+  extractRawPresetSlug,
+  parseSearchUrl,
+  type ParsedSearchUrl,
+} from './utils/urlState';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -30,13 +38,154 @@ const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'oakland', label: 'Oakland, CA', shortLabel: 'Oakland', lat: 37.8044, lng: -122.2712 },
 ];
 
+const DEFAULT_QUERY = 'súp cua';
+const DEFAULT_PRESET_ID = 'san-jose';
+const DEFAULT_LOCATION_TEXT = 'San Jose, CA';
+const DEFAULT_COORDS = { lat: 37.3382, lng: -121.8863 };
+
+interface CommittedSearchSnapshot {
+  q: string;
+  loc: string;
+  preset: string | null;
+  lat: number;
+  lng: number;
+  r: number;
+}
+
+interface ExecuteSearchOverrides {
+  query?: string;
+  locationText?: string;
+  coords?: { lat: number; lng: number } | null;
+  presetId?: string | null;
+  radiusMiles?: number;
+  searchId?: string;
+  filters?: FilterState;
+  initialChipId?: string | null;
+  historyMode?: 'push' | 'replace' | 'none';
+}
+
+function resolveLocationStateFromParsed(parsed: ParsedSearchUrl): {
+  locationText: string;
+  coords: { lat: number; lng: number };
+  activePresetId: string | null;
+  hasResolvedCoords: boolean;
+} {
+  if (parsed.preset) {
+    const hasCoords = parsed.lat !== null && parsed.lng !== null;
+    return {
+      locationText: parsed.loc ?? DEFAULT_LOCATION_TEXT,
+      coords: hasCoords
+        ? { lat: parsed.lat!, lng: parsed.lng! }
+        : DEFAULT_COORDS,
+      activePresetId: parsed.preset,
+      hasResolvedCoords: hasCoords,
+    };
+  }
+  if (parsed.lat !== null && parsed.lng !== null) {
+    return {
+      locationText:
+        parsed.loc ?? `${parsed.lat.toFixed(4)}, ${parsed.lng.toFixed(4)}`,
+      coords: { lat: parsed.lat, lng: parsed.lng },
+      activePresetId: null,
+      hasResolvedCoords: true,
+    };
+  }
+  if (parsed.loc) {
+    return {
+      locationText: parsed.loc,
+      coords: DEFAULT_COORDS,
+      activePresetId: null,
+      hasResolvedCoords: false,
+    };
+  }
+  return {
+    locationText: DEFAULT_LOCATION_TEXT,
+    coords: DEFAULT_COORDS,
+    activePresetId: DEFAULT_PRESET_ID,
+    hasResolvedCoords: true,
+  };
+}
+
+function filtersFromParsed(parsed: ParsedSearchUrl): FilterState {
+  return {
+    openNow: parsed.open,
+    confirmedOnly: parsed.menu,
+    price: parsed.price,
+    minRating: parsed.rating,
+    sortBy: parsed.sort,
+  };
+}
+
+async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    typeof navigator !== 'undefined' &&
+    navigator.clipboard &&
+    typeof navigator.clipboard.writeText === 'function'
+  ) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback to execCommand below
+    }
+  }
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '-9999px';
+  textarea.style.left = '-9999px';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  try {
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
 export function App() {
+  const initialHydration = useMemo(() => {
+    const searchStr =
+      typeof window !== 'undefined' ? window.location.search : '';
+    const parsed = parseSearchUrl(searchStr, DEFAULT_PRESETS);
+    const rawPresetSlug = extractRawPresetSlug(searchStr);
+    const locState = resolveLocationStateFromParsed(parsed);
+    const needsPresetsBeforeAutoSearch = Boolean(
+      parsed.hasSearchParams &&
+        rawPresetSlug &&
+        !parsed.preset &&
+        parsed.lat === null,
+    );
+    return {
+      parsed,
+      locState,
+      needsPresetsBeforeAutoSearch,
+    };
+  }, []);
+
   const [presets, setPresets] = useState<BayAreaPreset[]>(DEFAULT_PRESETS);
-  const [query, setQuery] = useState('súp cua');
-  const [locationText, setLocationText] = useState('San Jose, CA');
-  const [coords, setCoords] = useState({ lat: 37.3382, lng: -121.8863 });
-  const [activePresetId, setActivePresetId] = useState<string | null>('san-jose');
-  const [radiusMiles, setRadiusMiles] = useState(5);
+  const [presetsLoaded, setPresetsLoaded] = useState(false);
+  const [query, setQuery] = useState(
+    initialHydration.parsed.hasSearchParams && initialHydration.parsed.q
+      ? initialHydration.parsed.q
+      : DEFAULT_QUERY,
+  );
+  const [locationText, setLocationText] = useState(
+    initialHydration.locState.locationText,
+  );
+  const [coords, setCoords] = useState(initialHydration.locState.coords);
+  const [activePresetId, setActivePresetId] = useState<string | null>(
+    initialHydration.locState.activePresetId,
+  );
+  const [radiusMiles, setRadiusMiles] = useState(initialHydration.parsed.r);
+  const [geocoding, setGeocoding] = useState(false);
+  const [geocodingLocation, setGeocodingLocation] = useState('');
   const [locatingGps, setLocatingGps] = useState(false);
   const [geoError, setGeoError] = useState<string | null>(null);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
@@ -45,19 +194,19 @@ export function App() {
   const [serverMockMode, setServerMockMode] = useState(true);
   const [localIndexStatus, setLocalIndexStatus] =
     useState<LocalIndexStatus | null>(null);
+  const [linkCopied, setLinkCopied] = useState(false);
 
-  const [filters, setFilters] = useState<FilterState>({
-    openNow: false,
-    confirmedOnly: false,
-    price: 'all',
-    minRating: 0,
-    sortBy: 'best',
-  });
+  const [filters, setFilters] = useState<FilterState>(() =>
+    filtersFromParsed(initialHydration.parsed),
+  );
 
   const {
     state,
     search,
+    cancelSearch,
+    resetSearch,
     selectDishChip,
+    setDishChip,
     toggleVibeDish,
     confirmVibeSelection,
     searchVibeAsLiteral,
@@ -66,13 +215,53 @@ export function App() {
     loadMore,
   } = useDishSearch(localIndexStatus);
 
+  const presetsRef = useRef<BayAreaPreset[]>(presets);
+  presetsRef.current = presets;
+  const committedSearchRef = useRef<CommittedSearchSnapshot | null>(null);
+  const geocodeAbortRef = useRef<AbortController | null>(null);
+  const copyTimerRef = useRef<number | null>(null);
+  const initialAutoSearchPendingRef = useRef<boolean>(
+    initialHydration.parsed.hasSearchParams,
+  );
+  const hasSearchedRef = useRef<boolean>(state.hasSearched);
+  hasSearchedRef.current = state.hasSearched;
+
+  const cancelGeocode = useCallback(() => {
+    if (geocodeAbortRef.current) {
+      geocodeAbortRef.current.abort();
+      geocodeAbortRef.current = null;
+    }
+    setGeocoding(false);
+    setGeocodingLocation('');
+  }, []);
+
+  useEffect(() => cancelGeocode, [cancelGeocode]);
+
   useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+        copyTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    let active = true;
     fetch('/api/presets')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { presets?: BayAreaPreset[] } | null) => {
-        if (data?.presets && data.presets.length > 0) setPresets(data.presets);
+        if (active && data?.presets && data.presets.length > 0) {
+          setPresets(data.presets);
+        }
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (active) setPresetsLoaded(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   useEffect(() => {
@@ -89,76 +278,324 @@ export function App() {
     return bindHealthRefreshLifecycle(refresher);
   }, []);
 
+  const syncUrlForFilters = useCallback(
+    (nextFilters: FilterState, nextChipId: string | null) => {
+      const committed = committedSearchRef.current;
+      const hasQueryInUrl = Boolean(
+        new URLSearchParams(window.location.search).get('q')?.trim(),
+      );
+      if (!committed && !hasSearchedRef.current && !hasQueryInUrl) return;
+
+      const base: CommittedSearchSnapshot = committed ?? {
+        q: query.trim(),
+        loc: locationText.trim(),
+        preset: activePresetId && activePresetId !== 'gps' ? activePresetId : null,
+        lat: coords.lat,
+        lng: coords.lng,
+        r: radiusMiles,
+      };
+      if (!base.q) return;
+
+      const nextSearch = buildSearchUrl({
+        q: base.q,
+        loc: base.loc,
+        preset: base.preset,
+        lat: base.lat,
+        lng: base.lng,
+        r: base.r,
+        open: nextFilters.openNow,
+        menu: nextFilters.confirmedOnly,
+        price: nextFilters.price,
+        rating: nextFilters.minRating,
+        sort: nextFilters.sortBy,
+        chip: nextChipId,
+      });
+      const nextRelativeUrl = `${window.location.pathname}${nextSearch}`;
+      const currentRelativeUrl = `${window.location.pathname}${window.location.search}`;
+      if (nextRelativeUrl !== currentRelativeUrl) {
+        window.history.replaceState(null, '', nextRelativeUrl);
+      }
+    },
+    [activePresetId, coords.lat, coords.lng, locationText, query, radiusMiles],
+  );
+
   const executeSearch = useCallback(
-    async (
-      overrideQuery?: string,
-      overrideCoords?: { lat: number; lng: number },
-      overridePresetId?: string | null,
-      overrideSearchId?: string,
-    ) => {
-      const q = (overrideQuery ?? query).trim();
+    async (overrides: ExecuteSearchOverrides = {}) => {
+      const q = (overrides.query ?? query).trim();
       if (!q) return;
+
+      cancelGeocode();
       setGeoError(null);
       setSelectedPlaceId(null);
       setShowUnverified(false);
 
-      const nextSearchId = overrideSearchId ?? createClientSearchId();
-      let targetCoords = overrideCoords ?? coords;
+      const nextSearchId = overrides.searchId ?? createClientSearchId();
+      const effectiveLocationText =
+        overrides.locationText !== undefined ? overrides.locationText : locationText;
       const effectivePresetId =
-        overridePresetId !== undefined ? overridePresetId : activePresetId;
+        overrides.presetId !== undefined ? overrides.presetId : activePresetId;
+      const effectiveRadiusMiles = overrides.radiusMiles ?? radiusMiles;
+      const effectiveFilters = overrides.filters ?? filters;
+      const historyMode = overrides.historyMode ?? 'push';
 
-      if (!overrideCoords && !effectivePresetId && locationText.trim()) {
+      let targetCoords = overrides.coords ?? coords;
+      let resolvedLocationText = effectiveLocationText.trim();
+
+      if (!overrides.coords && !effectivePresetId && resolvedLocationText) {
+        const controller = new AbortController();
+        geocodeAbortRef.current = controller;
+        setGeocoding(true);
+        setGeocodingLocation(resolvedLocationText);
         try {
           const res = await fetch(
-            `/api/geocode?q=${encodeURIComponent(locationText.trim())}`,
+            `/api/geocode?q=${encodeURIComponent(resolvedLocationText)}`,
+            { signal: controller.signal },
           );
+          if (controller.signal.aborted) return;
           if (!res.ok) {
             trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
             const err = (await res.json().catch(() => ({}))) as { error?: string };
             setGeoError(
-              err.error || `Could not locate "${locationText}". Pick a Bay Area city or enter a valid address.`,
+              err.error ||
+                `Could not locate "${resolvedLocationText}". Pick a Bay Area city or enter a valid address.`,
             );
             return;
           }
           const geo = (await res.json()) as GeocodeResult;
-          trackClientEvent('location_method', { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea }, nextSearchId);
+          if (controller.signal.aborted) return;
+          trackClientEvent(
+            'location_method',
+            { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea },
+            nextSearchId,
+          );
           targetCoords = { lat: geo.lat, lng: geo.lng };
+          resolvedLocationText = geo.displayName;
           setCoords(targetCoords);
           setLocationText(geo.displayName);
         } catch {
+          if (controller.signal.aborted) return;
           trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
           setGeoError('Location lookup failed. Check your connection and try again.');
           return;
+        } finally {
+          if (geocodeAbortRef.current === controller) {
+            geocodeAbortRef.current = null;
+            setGeocoding(false);
+            setGeocodingLocation('');
+          }
         }
       }
 
-      search(
+      const canonicalPreset =
+        effectivePresetId && effectivePresetId !== 'gps'
+          ? effectivePresetId
+          : null;
+
+      committedSearchRef.current = {
+        q,
+        loc: resolvedLocationText,
+        preset: canonicalPreset,
+        lat: targetCoords.lat,
+        lng: targetCoords.lng,
+        r: effectiveRadiusMiles,
+      };
+
+      if (historyMode !== 'none') {
+        const nextSearch = buildSearchUrl({
+          q,
+          loc: resolvedLocationText,
+          preset: canonicalPreset,
+          lat: targetCoords.lat,
+          lng: targetCoords.lng,
+          r: effectiveRadiusMiles,
+          open: effectiveFilters.openNow,
+          menu: effectiveFilters.confirmedOnly,
+          price: effectiveFilters.price,
+          rating: effectiveFilters.minRating,
+          sort: effectiveFilters.sortBy,
+          chip: overrides.initialChipId ?? null,
+        });
+        const nextRelativeUrl = `${window.location.pathname}${nextSearch}`;
+        const currentRelativeUrl = `${window.location.pathname}${window.location.search}`;
+        if (nextRelativeUrl !== currentRelativeUrl) {
+          if (historyMode === 'push') {
+            window.history.pushState(null, '', nextRelativeUrl);
+          } else {
+            window.history.replaceState(null, '', nextRelativeUrl);
+          }
+        }
+      }
+
+      void search(
         {
           query: q,
           lat: targetCoords.lat,
           lng: targetCoords.lng,
-          radiusMiles,
+          radiusMiles: effectiveRadiusMiles,
           presetId: effectivePresetId,
         },
-        { searchId: nextSearchId },
+        {
+          searchId: nextSearchId,
+          initialChipId: overrides.initialChipId ?? null,
+        },
       );
     },
-    [activePresetId, coords, locationText, query, radiusMiles, search],
+    [
+      activePresetId,
+      cancelGeocode,
+      coords,
+      filters,
+      locationText,
+      query,
+      radiusMiles,
+      search,
+    ],
   );
+
+  const executeSearchRef = useRef(executeSearch);
+  executeSearchRef.current = executeSearch;
+
+  const autoSearchReady =
+    !initialHydration.needsPresetsBeforeAutoSearch || presetsLoaded;
+
+  // StrictMode-safe auto-search when URL contains `?q=...` on initial mount
+  useEffect(() => {
+    if (!initialAutoSearchPendingRef.current || !autoSearchReady) return;
+
+    let cancelled = false;
+    const parsed = parseSearchUrl(window.location.search, presetsRef.current);
+    if (!parsed.hasSearchParams || !parsed.q) {
+      initialAutoSearchPendingRef.current = false;
+      return;
+    }
+
+    const locState = resolveLocationStateFromParsed(parsed);
+    const nextFilters = filtersFromParsed(parsed);
+
+    setQuery(parsed.q);
+    setLocationText(locState.locationText);
+    setCoords(locState.coords);
+    setActivePresetId(locState.activePresetId);
+    setRadiusMiles(parsed.r);
+    setFilters(nextFilters);
+
+    void executeSearchRef
+      .current({
+        query: parsed.q,
+        locationText: locState.locationText,
+        coords: locState.hasResolvedCoords ? locState.coords : null,
+        presetId: locState.activePresetId,
+        radiusMiles: parsed.r,
+        filters: nextFilters,
+        initialChipId: parsed.chip,
+        historyMode: 'none',
+      })
+      .then(() => {
+        if (!cancelled) {
+          initialAutoSearchPendingRef.current = false;
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      cancelGeocode();
+      cancelSearch();
+    };
+  }, [autoSearchReady, cancelGeocode, cancelSearch]);
+
+  // Browser Back / Forward support via popstate
+  useEffect(() => {
+    const handlePopState = () => {
+      initialAutoSearchPendingRef.current = false;
+      cancelGeocode();
+
+      const parsed = parseSearchUrl(window.location.search, presetsRef.current);
+      const nextFilters = filtersFromParsed(parsed);
+      setFilters(nextFilters);
+      setGeoError(null);
+      setSelectedPlaceId(null);
+      setShowUnverified(false);
+
+      if (!parsed.hasSearchParams || !parsed.q) {
+        committedSearchRef.current = null;
+        resetSearch();
+        const fallbackLoc = resolveLocationStateFromParsed(parsed);
+        setQuery(DEFAULT_QUERY);
+        setLocationText(fallbackLoc.locationText);
+        setCoords(fallbackLoc.coords);
+        setActivePresetId(fallbackLoc.activePresetId);
+        setRadiusMiles(parsed.r || DEFAULT_RADIUS_MILES);
+        return;
+      }
+
+      const locState = resolveLocationStateFromParsed(parsed);
+      setQuery(parsed.q);
+      setLocationText(locState.locationText);
+      setCoords(locState.coords);
+      setActivePresetId(locState.activePresetId);
+      setRadiusMiles(parsed.r);
+
+      const prev = committedSearchRef.current;
+      const sameCoreSearch =
+        Boolean(prev) &&
+        hasSearchedRef.current &&
+        prev!.q === parsed.q &&
+        prev!.r === parsed.r &&
+        prev!.preset === (locState.activePresetId ?? null) &&
+        prev!.loc === locState.locationText &&
+        Math.abs(prev!.lat - locState.coords.lat) < 1e-5 &&
+        Math.abs(prev!.lng - locState.coords.lng) < 1e-5;
+
+      if (sameCoreSearch) {
+        setDishChip(parsed.chip);
+        return;
+      }
+
+      void executeSearchRef.current({
+        query: parsed.q,
+        locationText: locState.locationText,
+        coords: locState.hasResolvedCoords ? locState.coords : null,
+        presetId: locState.activePresetId,
+        radiusMiles: parsed.r,
+        filters: nextFilters,
+        initialChipId: parsed.chip,
+        historyMode: 'none',
+      });
+    };
+
+    window.addEventListener('popstate', handlePopState);
+    return () => window.removeEventListener('popstate', handlePopState);
+  }, [cancelGeocode, resetSearch, setDishChip]);
+
+  const handleCancelSearch = useCallback(() => {
+    cancelGeocode();
+    cancelSearch();
+  }, [cancelGeocode, cancelSearch]);
 
   const handleSelectPreset = useCallback(
     (preset: BayAreaPreset) => {
+      cancelGeocode();
       setActivePresetId(preset.id);
       setLocationText(preset.label);
       setCoords({ lat: preset.lat, lng: preset.lng });
       setGeoError(null);
       const nextSearchId = query.trim() ? createClientSearchId() : null;
-      trackClientEvent('location_method', { method: 'preset', presetId: preset.id, status: 'ok' }, nextSearchId);
+      trackClientEvent(
+        'location_method',
+        { method: 'preset', presetId: preset.id, status: 'ok' },
+        nextSearchId,
+      );
       if (query.trim() && nextSearchId) {
-        void executeSearch(query, { lat: preset.lat, lng: preset.lng }, preset.id, nextSearchId);
+        void executeSearch({
+          query,
+          locationText: preset.label,
+          coords: { lat: preset.lat, lng: preset.lng },
+          presetId: preset.id,
+          searchId: nextSearchId,
+        });
       }
     },
-    [executeSearch, query],
+    [cancelGeocode, executeSearch, query],
   );
 
   const handleUseMyLocation = useCallback(() => {
@@ -167,6 +604,7 @@ export function App() {
       setGeoError('Browser geolocation is unavailable. Enter a Bay Area city or address.');
       return;
     }
+    cancelGeocode();
     setLocatingGps(true);
     setGeoError(null);
     navigator.geolocation.getCurrentPosition(
@@ -175,14 +613,21 @@ export function App() {
           lat: Number(pos.coords.latitude.toFixed(5)),
           lng: Number(pos.coords.longitude.toFixed(5)),
         };
+        const nextLabel = `My Location (${nextCoords.lat}, ${nextCoords.lng})`;
         setCoords(nextCoords);
         setActivePresetId('gps');
-        setLocationText(`My Location (${nextCoords.lat}, ${nextCoords.lng})`);
+        setLocationText(nextLabel);
         setLocatingGps(false);
         const nextSearchId = query.trim() ? createClientSearchId() : null;
         trackClientEvent('location_method', { method: 'gps', status: 'ok' }, nextSearchId);
         if (query.trim() && nextSearchId) {
-          void executeSearch(query, nextCoords, 'gps', nextSearchId);
+          void executeSearch({
+            query,
+            locationText: nextLabel,
+            coords: nextCoords,
+            presetId: 'gps',
+            searchId: nextSearchId,
+          });
         }
       },
       () => {
@@ -192,7 +637,7 @@ export function App() {
       },
       { enableHighAccuracy: false, timeout: 7000 },
     );
-  }, [executeSearch, query]);
+  }, [cancelGeocode, executeSearch, query]);
 
   const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
     useMemo(() => {
@@ -336,14 +781,72 @@ export function App() {
         state.searchId,
       );
       setFilters(next);
+      syncUrlForFilters(next, state.activeDishChipId);
     },
-    [filters, state.restaurants, state.searchId],
+    [filters, state.activeDishChipId, state.restaurants, state.searchId, syncUrlForFilters],
   );
+
+  const handleSelectDishChip = useCallback(
+    (chipId: string | null) => {
+      const nextChipId = state.activeDishChipId === chipId ? null : chipId;
+      selectDishChip(chipId);
+      syncUrlForFilters(filters, nextChipId);
+    },
+    [filters, selectDishChip, state.activeDishChipId, syncUrlForFilters],
+  );
+
+  const handleShareLink = useCallback(async () => {
+    const base = committedSearchRef.current;
+    const shareUrl = buildAbsoluteShareUrl({
+      q: base?.q ?? query.trim(),
+      loc: base?.loc ?? locationText.trim(),
+      preset:
+        base !== null
+          ? base.preset
+          : activePresetId && activePresetId !== 'gps'
+            ? activePresetId
+            : null,
+      lat: base?.lat ?? coords.lat,
+      lng: base?.lng ?? coords.lng,
+      r: base?.r ?? radiusMiles,
+      open: filters.openNow,
+      menu: filters.confirmedOnly,
+      price: filters.price,
+      rating: filters.minRating,
+      sort: filters.sortBy,
+      chip: state.activeDishChipId,
+    });
+
+    const copied = await copyTextToClipboard(shareUrl);
+    if (copied) {
+      setLinkCopied(true);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setLinkCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
+    }
+  }, [
+    activePresetId,
+    coords.lat,
+    coords.lng,
+    filters,
+    locationText,
+    query,
+    radiusMiles,
+    state.activeDishChipId,
+  ]);
 
   const effectiveRadius =
     state.hasSearched && !state.vibePicker
       ? state.effectiveRadiusMiles
       : radiusMiles;
+
+  const progressStatusMessage = geocoding
+    ? `Locating "${geocodingLocation}"…`
+    : state.statusMessage;
 
   return (
     <div className="app-shell">
@@ -363,9 +866,9 @@ export function App() {
         radiusMiles={radiusMiles}
         onRadiusChange={setRadiusMiles}
         onSubmit={(overrideQ) => {
-          void executeSearch(overrideQ);
+          void executeSearch({ query: overrideQ });
         }}
-        loading={state.expanding || state.loading}
+        loading={geocoding || state.expanding || state.loading}
         mockMode={state.hasSearched || Boolean(state.vibePicker) ? state.mockMode : serverMockMode}
         searchSource={state.hasSearched && !state.vibePicker ? state.searchSource : null}
         expansion={state.expansion}
@@ -413,13 +916,15 @@ export function App() {
             expansion={state.expansion}
             vibePicker={state.vibePicker}
             widenNotice={state.widenNotice}
+            geocoding={geocoding}
             expanding={state.expanding}
             loading={state.loading}
             loadingMore={state.loadingMore}
-            statusMessage={state.statusMessage}
+            statusMessage={progressStatusMessage}
             checked={state.checked}
             total={state.total}
             error={geoError || state.error}
+            onCancel={handleCancelSearch}
             onToggleVibeDish={toggleVibeDish}
             onConfirmVibeSelection={() => confirmVibeSelection(radiusMiles)}
             onSearchVibeAsLiteral={() => searchVibeAsLiteral(radiusMiles)}
@@ -437,10 +942,14 @@ export function App() {
               onRefreshLive={refreshLive}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
+              onShare={() => {
+                void handleShareLink();
+              }}
+              linkCopied={linkCopied}
               groundedChips={state.groundedChips}
               activeDishChipId={state.activeDishChipId}
               totalGroundedCount={totalGroundedCount}
-              onSelectDishChip={selectDishChip}
+              onSelectDishChip={handleSelectDishChip}
             />
           )}
 
@@ -466,6 +975,8 @@ export function App() {
               }}
               hasMore={state.hasMore}
               remainingUnchecked={state.stats?.remainingUnchecked ?? 0}
+              geocoding={geocoding}
+              expanding={state.expanding}
               loading={state.loading}
               loadingMore={state.loadingMore}
               hasSearched={state.hasSearched}

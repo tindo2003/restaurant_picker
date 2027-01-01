@@ -1,4 +1,4 @@
-import { RefreshCw } from 'lucide-react';
+import { Check, RefreshCw, Share2 } from 'lucide-react';
 import type { GroundedDishChip, PriceLevel } from '../../../shared/types';
 
 export type SortMode = 'best' | 'distance' | 'rating';
@@ -19,6 +19,8 @@ interface FilterBarProps {
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
+  onShare?: () => void;
+  linkCopied?: boolean;
   groundedChips?: GroundedDishChip[];
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
@@ -33,6 +35,8 @@ export function FilterBar({
   onRefreshLive,
   loading,
   showRefresh,
+  onShare,
+  linkCopied = false,
   groundedChips = [],
   activeDishChipId = null,
   totalGroundedCount = 0,
@@ -46,19 +50,41 @@ export function FilterBar({
           <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
         </h2>
 
-        {showRefresh && (
-          <button
-            id="refresh-live-btn"
-            type="button"
-            className="refresh-live-btn"
-            onClick={onRefreshLive}
-            disabled={loading}
-            title="Search live web & Google Maps for additional spots and fresh menu checks"
-          >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />
-            Check again live
-          </button>
-        )}
+        <div className="filter-top-actions">
+          {onShare && (
+            <button
+              id="share-search-btn"
+              type="button"
+              className={`share-link-btn ${linkCopied ? 'copied' : ''}`}
+              onClick={onShare}
+              title="Copy shareable link to this search"
+            >
+              {linkCopied ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Share2 size={13} aria-hidden="true" />
+              )}
+              {linkCopied ? 'Link copied!' : 'Copy link'}
+            </button>
+          )}
+          <span className="sr-only" role="status" aria-live="polite">
+            {linkCopied ? 'Link copied to clipboard.' : ''}
+          </span>
+
+          {showRefresh && (
+            <button
+              id="refresh-live-btn"
+              type="button"
+              className="refresh-live-btn"
+              onClick={onRefreshLive}
+              disabled={loading}
+              title="Search live web & Google Maps for additional spots and fresh menu checks"
+            >
+              <RefreshCw size={13} className={loading ? 'spin' : ''} aria-hidden="true" />
+              Check again live
+            </button>
+          )}
+        </div>
       </div>
 
       {groundedChips.length > 0 && onSelectDishChip && (

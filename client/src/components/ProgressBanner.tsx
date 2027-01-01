@@ -1,4 +1,4 @@
-import { Check, Compass, Moon, RefreshCw, Search } from 'lucide-react';
+import { Check, Compass, Moon, RefreshCw, Search, X } from 'lucide-react';
 import type { DishExpansion } from '../../../shared/types';
 import type { VibePickerState, WidenNotice } from '../hooks/useDishSearch';
 
@@ -6,6 +6,7 @@ interface ProgressBannerProps {
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
   widenNotice: WidenNotice | null;
+  geocoding?: boolean;
   expanding: boolean;
   loading: boolean;
   loadingMore: boolean;
@@ -13,6 +14,7 @@ interface ProgressBannerProps {
   checked: number;
   total: number;
   error: string | null;
+  onCancel?: () => void;
   onToggleVibeDish: (dish: string) => void;
   onConfirmVibeSelection: () => void;
   onSearchVibeAsLiteral: () => void;
@@ -23,6 +25,7 @@ export function ProgressBanner({
   expansion,
   vibePicker,
   widenNotice,
+  geocoding = false,
   expanding,
   loading,
   loadingMore,
@@ -30,17 +33,21 @@ export function ProgressBanner({
   checked,
   total,
   error,
+  onCancel,
   onToggleVibeDish,
   onConfirmVibeSelection,
   onSearchVibeAsLiteral,
   onRefreshVibeIdeas,
 }: ProgressBannerProps) {
+  const isBusy = geocoding || expanding || loading || loadingMore;
   const pct =
     total > 0
       ? Math.min(100, Math.round((checked / total) * 100))
-      : expanding || loading
-        ? 18
-        : 0;
+      : geocoding
+        ? 12
+        : expanding || loading
+          ? 18
+          : 0;
 
   return (
     <div className="status-stack">
@@ -147,20 +154,35 @@ export function ProgressBanner({
         </div>
       )}
 
-      {(expanding || loading || loadingMore) && (
+      {isBusy && (
         <div className="progress-box" role="status" aria-live="polite">
           <div className="progress-row">
             <span>
               {statusMessage ||
-                (expanding
-                  ? 'Matching your craving to Bay Area dishes…'
-                  : 'Checking nearby restaurant menus')}
+                (geocoding
+                  ? 'Locating address…'
+                  : expanding
+                    ? 'Matching your craving to Bay Area dishes…'
+                    : 'Checking nearby restaurant menus')}
             </span>
-            {!expanding && total > 0 && (
-              <span>
-                {checked} of {total} checked
-              </span>
-            )}
+            <div className="progress-row-right">
+              {!geocoding && !expanding && total > 0 && (
+                <span>
+                  {checked} of {total} checked
+                </span>
+              )}
+              {onCancel && (
+                <button
+                  id="cancel-search-btn"
+                  type="button"
+                  className="progress-cancel-btn"
+                  onClick={onCancel}
+                >
+                  <X size={13} aria-hidden="true" />
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
           <div className="progress-track">
             <div className="progress-fill" style={{ width: `${pct}%` }} />
