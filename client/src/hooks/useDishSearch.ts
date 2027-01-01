@@ -22,6 +22,8 @@ export interface ActiveSearchParams {
   lng: number;
   radiusMiles: number;
   presetId?: string | null;
+  locationLabel?: string;
+  isBayArea?: boolean;
 }
 
 export interface WidenNotice {
@@ -60,6 +62,8 @@ export interface DishSearchState {
   hasMore: boolean;
   nextOffset: number;
   hasSearched: boolean;
+  locationLabel: string | null;
+  isBayArea: boolean | null;
 }
 
 const INITIAL_STATE: DishSearchState = {
@@ -85,6 +89,8 @@ const INITIAL_STATE: DishSearchState = {
   hasMore: false,
   nextOffset: 0,
   hasSearched: false,
+  locationLabel: null,
+  isBayArea: null,
 };
 
 const MAX_SELECTED_DISHES = 3;
@@ -142,6 +148,17 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     }
   }, []);
 
+  const clearResults = useCallback(() => {
+    closeStream();
+    activeSearchIdRef.current = null;
+    pendingVibeSearchIdRef.current = null;
+    lastParamsRef.current = null;
+    setState((prev) => ({
+      ...INITIAL_STATE,
+      mockMode: prev.mockMode,
+    }));
+  }, [closeStream]);
+
   useEffect(() => closeStream, [closeStream]);
 
   const startStream = useCallback(
@@ -182,6 +199,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         error: null,
         vibePicker: null,
         hasSearched: true,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         ...(append
           ? {}
           : {
@@ -401,11 +420,23 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         loading: false,
         loadingMore: false,
         error: null,
+        expansion: null,
         vibePicker: null,
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
         widenNotice: null,
+        restaurants: [],
+        stats: null,
+        hasMore: false,
+        nextOffset: 0,
+        checked: 0,
+        total: 0,
+        hasSearched: false,
+        requestedRadiusMiles: params.radiusMiles,
+        effectiveRadiusMiles: params.radiusMiles,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         statusMessage: `Understanding "${params.query}"…`,
       }));
 
@@ -456,6 +487,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             total: 0,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
             error: null,
           }));
@@ -481,10 +514,26 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             searchId: resolvedSearchId,
             expanding: false,
             loading: false,
+            loadingMore: false,
+            hasSearched: false,
             expansion: data.expansion,
+            restaurants: [],
+            groundedChips: [],
+            activeDishChipId: null,
+            widenNotice: null,
+            stats: null,
+            hasMore: false,
+            nextOffset: 0,
+            checked: 0,
+            total: 0,
+            requestedRadiusMiles: params.radiusMiles,
+            effectiveRadiusMiles: params.radiusMiles,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
+            error: null,
             vibePicker: {
               expansion: data.expansion,
               selectedDishes: [suggested[0]],
@@ -691,6 +740,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   return {
     state,
     search,
+    clearResults,
     selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,

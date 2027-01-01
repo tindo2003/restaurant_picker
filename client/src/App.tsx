@@ -1,7 +1,6 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BayAreaPreset,
-  GeocodeResult,
   LocalIndexStatus,
   VerifiedRestaurant,
 } from '../../shared/types';
@@ -17,6 +16,18 @@ import {
   bindHealthRefreshLifecycle,
   createHealthRefresher,
 } from './utils/healthRefresh';
+import {
+  DEFAULT_COMMITTED_LOCATION,
+  committedLocationFromGps,
+  committedLocationFromPreset,
+  createAsyncRequestGuard,
+  formatShortCityLabel,
+  getMockModeCoverageNotice,
+  isDraftLocationDirty,
+  requestGeocodeLocation,
+  validateLocationInput,
+  type CommittedLocation,
+} from './utils/locationState';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -33,11 +44,19 @@ const DEFAULT_PRESETS: BayAreaPreset[] = [
 export function App() {
   const [presets, setPresets] = useState<BayAreaPreset[]>(DEFAULT_PRESETS);
   const [query, setQuery] = useState('súp cua');
-  const [locationText, setLocationText] = useState('San Jose, CA');
-  const [coords, setCoords] = useState({ lat: 37.3382, lng: -121.8863 });
-  const [activePresetId, setActivePresetId] = useState<string | null>('san-jose');
+  const [locationInput, setLocationInput] = useState(
+    DEFAULT_COMMITTED_LOCATION.label,
+  );
+  const [committedLocation, setCommittedLocation] = useState<CommittedLocation>(
+    DEFAULT_COMMITTED_LOCATION,
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(
+    DEFAULT_COMMITTED_LOCATION.presetId,
+  );
   const [radiusMiles, setRadiusMiles] = useState(5);
   const [locatingGps, setLocatingGps] = useState(false);
+  const [geocoding, setGeocoding] = useState(false);
+  const [geocodingTarget, setGeocodingTarget] = useState('');
   const [geoError, setGeoError] = useState<string | null>(null);
   const [selectedPlaceId, setSelectedPlaceId] = useState<string | null>(null);
   const [showUnverified, setShowUnverified] = useState(false);
@@ -45,6 +64,9 @@ export function App() {
   const [serverMockMode, setServerMockMode] = useState(true);
   const [localIndexStatus, setLocalIndexStatus] =
     useState<LocalIndexStatus | null>(null);
+
+  const locationInputRef = useRef<HTMLInputElement | null>(null);
+  const geocodeGuardRef = useRef(createAsyncRequestGuard());
 
   const [filters, setFilters] = useState<FilterState>({
     openNow: false,
@@ -57,6 +79,7 @@ export function App() {
   const {
     state,
     search,
+    clearResults,
     selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,
@@ -65,6 +88,13 @@ export function App() {
     refreshLive,
     loadMore,
   } = useDishSearch(localIndexStatus);
+
+  useEffect(() => {
+    const guard = geocodeGuardRef.current;
+    return () => {
+      guard.invalidate();
+    };
+  }, []);
 
   useEffect(() => {
     fetch('/api/presets')
@@ -89,110 +119,266 @@ export function App() {
     return bindHealthRefreshLifecycle(refresher);
   }, []);
 
+  const focusLocationInput = useCallback(() => {
+    const el =
+      locationInputRef.current ??
+      (document.getElementById('location-input') as HTMLInputElement | null);
+    if (el) {
+      el.focus();
+      el.select();
+    }
+  }, []);
+
+  const syncDraftToCommittedLocation = useCallback(() => {
+    geocodeGuardRef.current.invalidate();
+    setGeocoding(false);
+    setGeocodingTarget('');
+    setLocatingGps(false);
+    setGeoError(null);
+    setLocationInput(committedLocation.label);
+    setActivePresetId(committedLocation.presetId);
+  }, [committedLocation.label, committedLocation.presetId]);
+
+  const handleLocationInputChange = useCallback(
+    (val: string) => {
+      setLocationInput(val);
+      setGeoError(null);
+      if (activePresetId) {
+        const matchedPreset = presets.find((p) => p.id === activePresetId);
+        if (
+          !matchedPreset ||
+          val.trim().toLowerCase() !== matchedPreset.label.trim().toLowerCase()
+        ) {
+          setActivePresetId(null);
+        }
+      }
+    },
+    [activePresetId, presets],
+  );
+
   const executeSearch = useCallback(
     async (
       overrideQuery?: string,
-      overrideCoords?: { lat: number; lng: number },
-      overridePresetId?: string | null,
+      overrideLocation?: CommittedLocation,
       overrideSearchId?: string,
     ) => {
       const q = (overrideQuery ?? query).trim();
       if (!q) return;
+
+      const guard = geocodeGuardRef.current;
+      if (!overrideLocation) {
+        guard.invalidate();
+        setGeocoding(false);
+        setGeocodingTarget('');
+        setLocatingGps(false);
+      }
+
       setGeoError(null);
       setSelectedPlaceId(null);
       setShowUnverified(false);
 
       const nextSearchId = overrideSearchId ?? createClientSearchId();
-      let targetCoords = overrideCoords ?? coords;
-      const effectivePresetId =
-        overridePresetId !== undefined ? overridePresetId : activePresetId;
+      let targetLocation: CommittedLocation =
+        overrideLocation ?? committedLocation;
 
-      if (!overrideCoords && !effectivePresetId && locationText.trim()) {
-        try {
-          const res = await fetch(
-            `/api/geocode?q=${encodeURIComponent(locationText.trim())}`,
+      if (!overrideLocation) {
+        const validation = validateLocationInput(locationInput, {
+          hasOverrideCoords: false,
+          presetId: activePresetId,
+        });
+        if (!validation.valid) {
+          setGeoError(validation.error);
+          focusLocationInput();
+          return;
+        }
+
+        const needsGeocode = isDraftLocationDirty(
+          validation.trimmedInput,
+          committedLocation,
+        );
+
+        if (needsGeocode) {
+          setGeocoding(true);
+          setGeocodingTarget(validation.trimmedInput);
+          const outcome = await requestGeocodeLocation(
+            validation.trimmedInput,
+            guard,
           );
-          if (!res.ok) {
-            trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
-            const err = (await res.json().catch(() => ({}))) as { error?: string };
-            setGeoError(
-              err.error || `Could not locate "${locationText}". Pick a Bay Area city or enter a valid address.`,
-            );
+          if (outcome.status === 'aborted') {
             return;
           }
-          const geo = (await res.json()) as GeocodeResult;
-          trackClientEvent('location_method', { method: 'geocode', status: 'ok', isBayArea: geo.isBayArea }, nextSearchId);
-          targetCoords = { lat: geo.lat, lng: geo.lng };
-          setCoords(targetCoords);
-          setLocationText(geo.displayName);
-        } catch {
-          trackClientEvent('location_method', { method: 'geocode', status: 'error' }, null);
-          setGeoError('Location lookup failed. Check your connection and try again.');
-          return;
+          setGeocoding(false);
+          setGeocodingTarget('');
+
+          if (outcome.status === 'error') {
+            trackClientEvent(
+              'location_method',
+              { method: 'geocode', status: 'error' },
+              null,
+            );
+            clearResults();
+            setSelectedPlaceId(null);
+            setGeoError(outcome.error);
+            return;
+          }
+
+          const matchedPreset = presets.find(
+            (p) =>
+              p.label.trim().toLowerCase() ===
+              outcome.location.label.trim().toLowerCase(),
+          );
+          const resolvedLocation: CommittedLocation = matchedPreset
+            ? { ...outcome.location, presetId: matchedPreset.id }
+            : outcome.location;
+
+          trackClientEvent(
+            'location_method',
+            {
+              method: 'geocode',
+              status: 'ok',
+              isBayArea: resolvedLocation.isBayArea,
+            },
+            nextSearchId,
+          );
+          targetLocation = resolvedLocation;
+          setCommittedLocation(resolvedLocation);
+          setLocationInput(resolvedLocation.label);
+          setActivePresetId(resolvedLocation.presetId);
+        } else {
+          setLocationInput(committedLocation.label);
+          setActivePresetId(committedLocation.presetId);
         }
       }
 
-      search(
+      void search(
         {
           query: q,
-          lat: targetCoords.lat,
-          lng: targetCoords.lng,
+          lat: targetLocation.lat,
+          lng: targetLocation.lng,
           radiusMiles,
-          presetId: effectivePresetId,
+          presetId: targetLocation.presetId,
+          locationLabel: targetLocation.label,
+          isBayArea: targetLocation.isBayArea,
         },
         { searchId: nextSearchId },
       );
     },
-    [activePresetId, coords, locationText, query, radiusMiles, search],
+    [
+      activePresetId,
+      clearResults,
+      committedLocation,
+      focusLocationInput,
+      locationInput,
+      presets,
+      query,
+      radiusMiles,
+      search,
+    ],
   );
 
   const handleSelectPreset = useCallback(
     (preset: BayAreaPreset) => {
+      geocodeGuardRef.current.invalidate();
+      setGeocoding(false);
+      setGeocodingTarget('');
+      setLocatingGps(false);
+
+      const nextCommitted = committedLocationFromPreset(preset);
       setActivePresetId(preset.id);
-      setLocationText(preset.label);
-      setCoords({ lat: preset.lat, lng: preset.lng });
+      setLocationInput(preset.label);
+      setCommittedLocation(nextCommitted);
       setGeoError(null);
+
       const nextSearchId = query.trim() ? createClientSearchId() : null;
-      trackClientEvent('location_method', { method: 'preset', presetId: preset.id, status: 'ok' }, nextSearchId);
+      trackClientEvent(
+        'location_method',
+        { method: 'preset', presetId: preset.id, status: 'ok' },
+        nextSearchId,
+      );
       if (query.trim() && nextSearchId) {
-        void executeSearch(query, { lat: preset.lat, lng: preset.lng }, preset.id, nextSearchId);
+        void executeSearch(query, nextCommitted, nextSearchId);
+      } else {
+        clearResults();
+        setSelectedPlaceId(null);
       }
     },
-    [executeSearch, query],
+    [clearResults, executeSearch, query],
   );
 
   const handleUseMyLocation = useCallback(() => {
     if (!navigator.geolocation) {
-      trackClientEvent('location_method', { method: 'gps', status: 'unavailable' }, null);
-      setGeoError('Browser geolocation is unavailable. Enter a Bay Area city or address.');
+      trackClientEvent(
+        'location_method',
+        { method: 'gps', status: 'unavailable' },
+        null,
+      );
+      setGeoError(
+        'Browser geolocation is unavailable. Enter a city, ZIP code, or address — or pick a Bay Area city above.',
+      );
       return;
     }
+
+    const gpsSeq = geocodeGuardRef.current.invalidate();
+    setGeocoding(false);
+    setGeocodingTarget('');
     setLocatingGps(true);
     setGeoError(null);
+
     navigator.geolocation.getCurrentPosition(
       (pos) => {
-        const nextCoords = {
-          lat: Number(pos.coords.latitude.toFixed(5)),
-          lng: Number(pos.coords.longitude.toFixed(5)),
-        };
-        setCoords(nextCoords);
-        setActivePresetId('gps');
-        setLocationText(`My Location (${nextCoords.lat}, ${nextCoords.lng})`);
+        if (!geocodeGuardRef.current.isCurrent(gpsSeq)) return;
+        const nextCommitted = committedLocationFromGps(
+          pos.coords.latitude,
+          pos.coords.longitude,
+        );
         setLocatingGps(false);
+        if (!nextCommitted) {
+          trackClientEvent(
+            'location_method',
+            { method: 'gps', status: 'error' },
+            null,
+          );
+          setGeoError(
+            'Could not read valid GPS coordinates. Enter a city, ZIP code, or address.',
+          );
+          return;
+        }
+        setCommittedLocation(nextCommitted);
+        setActivePresetId('gps');
+        setLocationInput(nextCommitted.label);
         const nextSearchId = query.trim() ? createClientSearchId() : null;
-        trackClientEvent('location_method', { method: 'gps', status: 'ok' }, nextSearchId);
+        trackClientEvent(
+          'location_method',
+          { method: 'gps', status: 'ok', isBayArea: nextCommitted.isBayArea },
+          nextSearchId,
+        );
         if (query.trim() && nextSearchId) {
-          void executeSearch(query, nextCoords, 'gps', nextSearchId);
+          void executeSearch(query, nextCommitted, nextSearchId);
+        } else {
+          clearResults();
+          setSelectedPlaceId(null);
         }
       },
       () => {
+        if (!geocodeGuardRef.current.isCurrent(gpsSeq)) return;
         setLocatingGps(false);
-        trackClientEvent('location_method', { method: 'gps', status: 'error' }, null);
-        setGeoError('Could not access GPS location. Choose a Bay Area city or type your address.');
+        trackClientEvent(
+          'location_method',
+          { method: 'gps', status: 'error' },
+          null,
+        );
+        setGeoError(
+          'Could not access GPS location. Enter a city, ZIP code, or address — or pick a Bay Area city above.',
+        );
       },
       { enableHighAccuracy: false, timeout: 7000 },
     );
-  }, [executeSearch, query]);
+  }, [clearResults, executeSearch, query]);
+
+  const handleResetBayAreaLocation = useCallback(() => {
+    const fallbackPreset = presets[0] ?? DEFAULT_PRESETS[0];
+    handleSelectPreset(fallbackPreset);
+  }, [handleSelectPreset, presets]);
 
   const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
     useMemo(() => {
@@ -345,28 +531,40 @@ export function App() {
       ? state.effectiveRadiusMiles
       : radiusMiles;
 
+  const effectiveMockMode =
+    state.hasSearched || Boolean(state.vibePicker)
+      ? state.mockMode
+      : serverMockMode;
+
+  const mockModeCoverageNotice = getMockModeCoverageNotice({
+    mockMode: effectiveMockMode,
+    committedLocation,
+    hasSearched: state.hasSearched,
+  });
+
   return (
     <div className="app-shell">
       <SearchBar
         query={query}
         onQueryChange={setQuery}
-        locationText={locationText}
-        onLocationTextChange={(val) => {
-          setLocationText(val);
-          setActivePresetId(null);
-        }}
+        locationInput={locationInput}
+        onLocationInputChange={handleLocationInputChange}
+        committedLocation={committedLocation}
+        locationInputRef={locationInputRef}
+        locationInvalid={Boolean(geoError)}
         activePresetId={activePresetId}
         presets={presets}
         onSelectPreset={handleSelectPreset}
         onUseMyLocation={handleUseMyLocation}
         locatingGps={locatingGps}
+        geocoding={geocoding}
         radiusMiles={radiusMiles}
         onRadiusChange={setRadiusMiles}
         onSubmit={(overrideQ) => {
           void executeSearch(overrideQ);
         }}
         loading={state.expanding || state.loading}
-        mockMode={state.hasSearched || Boolean(state.vibePicker) ? state.mockMode : serverMockMode}
+        mockMode={effectiveMockMode}
         searchSource={state.hasSearched && !state.vibePicker ? state.searchSource : null}
         expansion={state.expansion}
         hasSearched={state.hasSearched}
@@ -398,9 +596,9 @@ export function App() {
       <main className={`zine-ledger mobile-show-${mobileView}`}>
         <aside className="map-side">
           <MapView
-            centerLat={coords.lat}
-            centerLng={coords.lng}
-            locationLabel={locationText}
+            centerLat={committedLocation.lat}
+            centerLng={committedLocation.lng}
+            locationLabel={formatShortCityLabel(committedLocation.label)}
             radiusMiles={effectiveRadius}
             restaurants={mapRestaurants}
             selectedPlaceId={selectedPlaceId}
@@ -413,6 +611,8 @@ export function App() {
             expansion={state.expansion}
             vibePicker={state.vibePicker}
             widenNotice={state.widenNotice}
+            geocoding={geocoding}
+            geocodingTarget={geocodingTarget}
             expanding={state.expanding}
             loading={state.loading}
             loadingMore={state.loadingMore}
@@ -420,10 +620,23 @@ export function App() {
             checked={state.checked}
             total={state.total}
             error={geoError || state.error}
+            isLocationError={Boolean(geoError)}
+            onFocusLocation={focusLocationInput}
+            onResetBayAreaLocation={handleResetBayAreaLocation}
+            coverageNotice={mockModeCoverageNotice}
             onToggleVibeDish={toggleVibeDish}
-            onConfirmVibeSelection={() => confirmVibeSelection(radiusMiles)}
-            onSearchVibeAsLiteral={() => searchVibeAsLiteral(radiusMiles)}
-            onRefreshVibeIdeas={() => refreshVibeIdeas(radiusMiles)}
+            onConfirmVibeSelection={() => {
+              syncDraftToCommittedLocation();
+              confirmVibeSelection(radiusMiles);
+            }}
+            onSearchVibeAsLiteral={() => {
+              syncDraftToCommittedLocation();
+              searchVibeAsLiteral(radiusMiles);
+            }}
+            onRefreshVibeIdeas={() => {
+              syncDraftToCommittedLocation();
+              refreshVibeIdeas(radiusMiles);
+            }}
           />
 
           {state.hasSearched &&
@@ -434,7 +647,10 @@ export function App() {
               onChange={handleFiltersChange}
               verifiedCount={verified.length}
               effectiveRadiusMiles={effectiveRadius}
-              onRefreshLive={refreshLive}
+              onRefreshLive={() => {
+                syncDraftToCommittedLocation();
+                refreshLive();
+              }}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
               groundedChips={state.groundedChips}
@@ -469,7 +685,10 @@ export function App() {
               loading={state.loading}
               loadingMore={state.loadingMore}
               hasSearched={state.hasSearched}
-              onLoadMore={loadMore}
+              onLoadMore={() => {
+                syncDraftToCommittedLocation();
+                loadMore();
+              }}
             />
           )}
         </section>

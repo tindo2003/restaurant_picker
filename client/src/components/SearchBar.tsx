@@ -1,6 +1,12 @@
 import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
-import type { FormEvent } from 'react';
+import type { FormEvent, RefObject } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
+import {
+  buildHeroHeading,
+  formatShortCityLabel,
+  isDraftLocationDirty,
+  type CommittedLocation,
+} from '../utils/locationState';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -16,13 +22,17 @@ const EXAMPLE_DISHES = [
 interface SearchBarProps {
   query: string;
   onQueryChange: (v: string) => void;
-  locationText: string;
-  onLocationTextChange: (v: string) => void;
+  locationInput: string;
+  onLocationInputChange: (v: string) => void;
+  committedLocation: CommittedLocation;
+  locationInputRef?: RefObject<HTMLInputElement | null>;
+  locationInvalid?: boolean;
   activePresetId: string | null;
   presets: BayAreaPreset[];
   onSelectPreset: (preset: BayAreaPreset) => void;
   onUseMyLocation: () => void;
   locatingGps: boolean;
+  geocoding?: boolean;
   radiusMiles: number;
   onRadiusChange: (miles: number) => void;
   onSubmit: (overrideQuery?: string) => void;
@@ -36,13 +46,17 @@ interface SearchBarProps {
 export function SearchBar({
   query,
   onQueryChange,
-  locationText,
-  onLocationTextChange,
+  locationInput,
+  onLocationInputChange,
+  committedLocation,
+  locationInputRef,
+  locationInvalid = false,
   activePresetId,
   presets,
   onSelectPreset,
   onUseMyLocation,
   locatingGps,
+  geocoding = false,
   radiusMiles,
   onRadiusChange,
   onSubmit,
@@ -54,16 +68,17 @@ export function SearchBar({
 }: SearchBarProps) {
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (geocoding || loading) return;
     onSubmit();
   };
 
-  const cityShort = locationText.split(',')[0]?.trim() || 'Bay Area';
-  const heroHeading =
-    hasSearched && expansion
-      ? expansion.queryType === 'non_food'
-        ? `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`
-        : `${expansion.canonicalName} near ${cityShort}`
-      : `${query.trim() || 'Bay Area dishes'} near ${cityShort}`;
+  const regionWord = committedLocation.isBayArea ? 'Bay Area' : 'nearby';
+  const heroHeading = buildHeroHeading({
+    query,
+    committedLocation,
+    expansion,
+    hasSearched,
+  });
 
   const heroSubtitle =
     hasSearched && expansion
@@ -73,11 +88,15 @@ export function SearchBar({
         : expansion.selectedDishes && expansion.selectedDishes.length > 1
           ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
           : expansion.queryType === 'vibe'
-            ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
+            ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across ${regionWord} menus.`
             : expansion.queryType === 'cuisine'
               ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
               : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
-      : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
+      : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
+
+  const draftDirty = isDraftLocationDirty(locationInput, committedLocation);
+  const committedShort = formatShortCityLabel(committedLocation.label);
+  const trimmedDraft = locationInput.trim();
 
   const modeTagLabel =
     searchSource === 'local_index'
@@ -106,23 +125,28 @@ export function SearchBar({
               />
             </label>
 
-            <label className="zine-field" htmlFor="location-input">
+            <label
+              className={`zine-field ${locationInvalid ? 'zine-field-invalid' : ''}`}
+              htmlFor="location-input"
+            >
               <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
               <input
+                ref={locationInputRef}
                 id="location-input"
                 type="text"
                 className="zine-input"
-                value={locationText}
-                onChange={(e) => onLocationTextChange(e.target.value)}
-                placeholder="Bay Area city, ZIP, or street address"
+                value={locationInput}
+                onChange={(e) => onLocationInputChange(e.target.value)}
+                placeholder="City, ZIP code, or street address"
                 autoComplete="off"
+                aria-invalid={locationInvalid ? 'true' : undefined}
               />
               <button
                 id="gps-location-btn"
                 type="button"
                 className="gps-btn"
                 onClick={onUseMyLocation}
-                disabled={locatingGps}
+                disabled={locatingGps || geocoding}
                 title="Use my current location"
                 aria-label="Use my current location"
               >
@@ -154,9 +178,14 @@ export function SearchBar({
               id="search-submit-btn"
               type="submit"
               className="zine-go"
-              disabled={loading || !query.trim()}
+              disabled={loading || geocoding || !query.trim()}
             >
-              {loading ? (
+              {geocoding ? (
+                <>
+                  <Loader2 size={16} className="spin" />
+                  Locating…
+                </>
+              ) : loading ? (
                 <>
                   <Loader2 size={16} className="spin" />
                   Checking
@@ -178,6 +207,13 @@ export function SearchBar({
             <div className="banner-copy">
               <h1 className="big-dish-title">{heroHeading}</h1>
               <p className="banner-sub">{heroSubtitle}</p>
+              {hasSearched && draftDirty && !geocoding && !locationInvalid && (
+                <p className="location-draft-hint" role="status">
+                  {trimmedDraft
+                    ? `Showing results for ${committedShort} — press Find dish to search "${trimmedDraft}".`
+                    : `Showing results for ${committedShort} — enter a location and press Find dish.`}
+                </p>
+              )}
             </div>
             <span className="mode-tag">{modeTagLabel}</span>
           </div>
