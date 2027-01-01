@@ -4,11 +4,13 @@ import {
   getVenueLocalClock,
   inferFallbackTimeZone,
   mergeGoogleOpeningHours,
+  parseHoursDaySchedule,
   parseTodayHoursStatus,
   resolveRestaurantOpenState,
+  sanitizeUtcOffsetMinutes,
   type OpeningPeriod,
 } from '../../shared/hours.js';
-import type { DishExpansion } from '../../shared/types.js';
+import type { DishExpansion, VerifiedRestaurant } from '../../shared/types.js';
 import { DishCacheDb, type CachedPlace } from './db/cache.js';
 import type { LocalMatchedRestaurant } from './services/localMenuIndex.js';
 import { getMockRestaurantsForQuery } from './services/mockData.js';
@@ -21,6 +23,7 @@ import {
   hydrateLocalRestaurants,
   type HydratorFetchFn,
 } from './services/placesHydrator.js';
+import { verifyCandidateWave } from './services/verifier.js';
 
 // Helper for PDT (UTC-7) timestamps in May 2026:
 // 2026-05-01 is a Friday, 2026-05-02 is Saturday, 2026-05-03 is Sunday, 2026-05-04 is Monday.
@@ -731,7 +734,7 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
       hoursText: '11:00 AM – 9:00 PM',
     });
 
-    // 4. Long-open tab crossing overnight tail ("Until 2:00 AM")
+    // 4. Long-open tab crossing overnight tail ("Until 2:00 AM") strips expired Until prefix once closed
     const overnightTailPayload = {
       isOpenNow: true,
       todayHours: 'Until 2:00 AM',
@@ -743,10 +746,28 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
       statusLabel: 'Open now',
       hoursText: 'Until 2:00 AM',
     });
-    expect(resolveRestaurantOpenState(overnightTailPayload, pdt(3, 2, 30))).toEqual({
+    expect(resolveRestaurantOpenState(overnightTailPayload, pdt(3, 2, 5))).toEqual({
       isOpenNow: false,
       statusLabel: 'Closed',
-      hoursText: 'Until 2:00 AM',
+      hoursText: null,
+    });
+
+    // Combined "Until 2:00 AM, 5:00 PM – 10:00 PM" strips only the expired Until segment after 2:00 AM
+    const combinedTailPayload = {
+      isOpenNow: true,
+      todayHours: 'Until 2:00 AM, 5:00 PM – 10:00 PM',
+      lat: SAN_JOSE_COORDS.lat,
+      lng: SAN_JOSE_COORDS.lng,
+    };
+    expect(resolveRestaurantOpenState(combinedTailPayload, pdt(2, 1, 30))).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: 'Until 2:00 AM, 5:00 PM – 10:00 PM',
+    });
+    expect(resolveRestaurantOpenState(combinedTailPayload, pdt(2, 2, 5))).toEqual({
+      isOpenNow: false,
+      statusLabel: 'Closed',
+      hoursText: '5:00 PM – 10:00 PM',
     });
 
     // 5. Unknown hours (both null) -> isOpenNow: null (excluded by strict openNow filter)
@@ -765,5 +786,609 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
       hoursText: null,
     });
     expect(unknownSpot.isOpenNow === true).toBe(false);
+  });
+
+  it('never flips closed asymmetric-overnight venues to Open now on the client (structured & legacy payloads)', async () => {
+    const cache = new DishCacheDb(':memory:', 7 * 24 * 60 * 60 * 1000);
+    cachesToClose.push(cache);
+
+    // Mon–Thu 5:00 PM – 10:00 PM, Fri–Sat 5:00 PM – 2:00 AM
+    // At Friday May 1, 2026 1:00 AM PDT, Thursday closed 3 hours ago!
+    const friday1amPdt = pdt(1, 1, 0);
+    const friday6pmPdt = pdt(1, 18, 0);
+
+    const asymDescriptions = [
+      'Monday: 5:00 PM – 10:00 PM',
+      'Tuesday: 5:00 PM – 10:00 PM',
+      'Wednesday: 5:00 PM – 10:00 PM',
+      'Thursday: 5:00 PM – 10:00 PM',
+      'Friday: 5:00 PM – 2:00 AM',
+      'Saturday: 5:00 PM – 2:00 AM',
+      'Sunday: Closed',
+    ];
+    const asymPeriods: OpeningPeriod[] = [
+      { open: { day: 4, hour: 17, minute: 0 }, close: { day: 4, hour: 22, minute: 0 } },
+      { open: { day: 5, hour: 17, minute: 0 }, close: { day: 6, hour: 2, minute: 0 } },
+      { open: { day: 6, hour: 17, minute: 0 }, close: { day: 0, hour: 2, minute: 0 } },
+    ];
+
+    // 1. Backend evaluateOpeningHours -> false at Fri 1:00 AM
+    const backendEval = evaluateOpeningHours({
+      periods: asymPeriods,
+      weekdayDescriptions: asymDescriptions,
+      utcOffsetMinutes: -420,
+      nowMs: friday1amPdt,
+    });
+    expect(backendEval.isOpenNow).toBe(false);
+    expect(backendEval.todayHours).toBe('5:00 PM – 2:00 AM');
+
+    // 2. Full structured fields propagated through placesHydrator -> resolveRestaurantOpenState()
+    const cachedAsym: CachedPlace = {
+      placeId: 'ChIJ-asym-izakaya',
+      name: 'Late Night Izakaya',
+      address: '200 Jackson St, San Jose, CA 95112',
+      city: 'San Jose',
+      lat: SAN_JOSE_COORDS.lat,
+      lng: SAN_JOSE_COORDS.lng,
+      rating: 4.6,
+      ratingCount: 420,
+      priceLevel: '$$',
+      isOpenNow: false,
+      todayHours: '5:00 PM – 2:00 AM',
+      weekdayDescriptions: asymDescriptions,
+      openingPeriods: asymPeriods,
+      utcOffsetMinutes: -420,
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?cid=99',
+      cuisineLabel: 'Izakaya',
+      reviews: [],
+      updatedAt: Date.now(),
+    };
+    await cache.upsertPlace(cachedAsym);
+    await cache.setPlaceLink('bay-area:501', cachedAsym.placeId);
+
+    const localAsym: LocalMatchedRestaurant = {
+      restaurantId: 501,
+      shardId: 'bay-area',
+      restaurantKey: 'bay-area:501',
+      placeId: 'local:bay-area:501',
+      name: 'Late Night Izakaya',
+      address: '200 Jackson St, San Jose, CA',
+      city: 'San Jose',
+      postalCode: '95112',
+      phone: null,
+      websiteUrl: null,
+      lat: SAN_JOSE_COORDS.lat,
+      lng: SAN_JOSE_COORDS.lng,
+      distanceMiles: 0.7,
+      matchTier: 'confirmed_menu',
+      bestScore: 0.9,
+      matchedDishes: [
+        {
+          dishId: 10,
+          name: 'Yakitori',
+          canonicalName: 'yakitori',
+          nativeName: null,
+          price: '$14.00',
+          description: 'Charcoal grilled skewers',
+          sourceUrl: null,
+          clusterKey: 'yakitori',
+        },
+      ],
+    };
+
+    const hydrated = await hydrateLocalRestaurants([localAsym], cache, {
+      skipNetwork: true,
+      nowMs: friday1amPdt,
+    });
+    const verifiedFromHydrator = hydrated.restaurants[0];
+    expect(verifiedFromHydrator.isOpenNow).toBe(false);
+    expect(verifiedFromHydrator.utcOffsetMinutes).toBe(-420);
+    expect(verifiedFromHydrator.weekdayDescriptions).toEqual(asymDescriptions);
+    expect(verifiedFromHydrator.openingPeriods).toEqual(asymPeriods);
+    expect(resolveRestaurantOpenState(verifiedFromHydrator, friday1amPdt)).toEqual({
+      isOpenNow: false,
+      statusLabel: 'Closed',
+      hoursText: '5:00 PM – 2:00 AM',
+    });
+    // Opens on time at Friday 6:00 PM in the same long-lived browser tab
+    expect(resolveRestaurantOpenState(verifiedFromHydrator, friday6pmPdt)).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: '5:00 PM – 2:00 AM',
+    });
+
+    // 3. Legacy/minimal payload lacking openingPeriods & weekdayDescriptions:
+    // explicit fallbackOpenNow: false MUST NOT flip to Open now at Friday 1:00 AM!
+    const legacyPayload = {
+      isOpenNow: false,
+      todayHours: '5:00 PM – 2:00 AM',
+      lat: SAN_JOSE_COORDS.lat,
+      lng: SAN_JOSE_COORDS.lng,
+    };
+    expect(resolveRestaurantOpenState(legacyPayload, friday1amPdt)).toEqual({
+      isOpenNow: false,
+      statusLabel: 'Closed',
+      hoursText: '5:00 PM – 2:00 AM',
+    });
+    // Still opens normally once Friday's 5:00 PM shift begins
+    expect(resolveRestaurantOpenState(legacyPayload, friday6pmPdt)).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: '5:00 PM – 2:00 AM',
+    });
+
+    // When backend explicitly returned isOpenNow: true at 1:00 AM (yesterday WAS open late),
+    // legacy payload stays open until 2:00 AM and closes at 2:05 AM
+    const openTailLegacy = { ...legacyPayload, isOpenNow: true };
+    expect(resolveRestaurantOpenState(openTailLegacy, friday1amPdt).isOpenNow).toBe(true);
+    expect(resolveRestaurantOpenState(openTailLegacy, pdt(1, 2, 5)).isOpenNow).toBe(false);
+  });
+
+  it('propagates utcOffsetMinutes onto VerifiedRestaurant for Phoenix AZ, Tokyo, and London through hydrator & verifier', async () => {
+    const cache = new DishCacheDb(':memory:', 7 * 24 * 60 * 60 * 1000);
+    cachesToClose.push(cache);
+
+    // 1. Phoenix AZ (no DST: UTC-7 MST even in July!)
+    // July 14, 2026 at 9:30 PM MST === July 15, 2026 at 04:30 UTC (Denver is 10:30 PM MDT!)
+    const julyPhoenix930pm = Date.UTC(2026, 6, 15, 4, 30, 0);
+    expect(inferFallbackTimeZone(33.4484, -112.074)).toBe('America/Phoenix');
+    // Even legacy rows without utcOffsetMinutes resolve Phoenix accurately in summer
+    expect(
+      resolveRestaurantOpenState(
+        {
+          isOpenNow: true,
+          todayHours: '11:00 AM – 10:00 PM',
+          lat: 33.4484,
+          lng: -112.074,
+        },
+        julyPhoenix930pm,
+      ).isOpenNow,
+    ).toBe(true);
+
+    const phoenixCached: CachedPlace = {
+      placeId: 'ChIJ-phoenix-tacos',
+      name: 'Phoenix Tacos',
+      address: '100 Central Ave, Phoenix, AZ 85004',
+      city: 'Phoenix',
+      lat: 33.4484,
+      lng: -112.074,
+      rating: 4.7,
+      ratingCount: 800,
+      priceLevel: '$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 10:00 PM',
+      utcOffsetMinutes: -420,
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?cid=101',
+      cuisineLabel: 'Mexican Restaurant',
+      reviews: [],
+      updatedAt: Date.now(),
+    };
+    await cache.upsertPlace(phoenixCached);
+    await cache.setPlaceLink('bay-area:601', phoenixCached.placeId);
+
+    // 2. Tokyo (UTC+9 = +540): May 1, 2026 12:00 PM JST === 03:00 UTC (8:00 PM Thu PDT)
+    const tokyoNoon = Date.UTC(2026, 4, 1, 3, 0, 0);
+    const tokyoCached: CachedPlace = {
+      placeId: 'ChIJ-tokyo-ramen',
+      name: 'Shibuya Ramen',
+      address: '1-1 Shibuya, Tokyo',
+      city: 'Tokyo',
+      lat: 35.6762,
+      lng: 139.6503,
+      rating: 4.8,
+      ratingCount: 1200,
+      priceLevel: '$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 2:00 PM',
+      utcOffsetMinutes: 540,
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?cid=102',
+      cuisineLabel: 'Ramen Restaurant',
+      reviews: [],
+      updatedAt: Date.now(),
+    };
+    await cache.upsertPlace(tokyoCached);
+    await cache.setPlaceLink('bay-area:602', tokyoCached.placeId);
+
+    const makeLocal = (id: number, place: CachedPlace): LocalMatchedRestaurant => ({
+      restaurantId: id,
+      shardId: 'bay-area',
+      restaurantKey: `bay-area:${id}`,
+      placeId: `local:bay-area:${id}`,
+      name: place.name,
+      address: place.address,
+      city: place.city,
+      postalCode: null,
+      phone: null,
+      websiteUrl: null,
+      lat: place.lat,
+      lng: place.lng,
+      distanceMiles: 1.0,
+      matchTier: 'confirmed_menu',
+      bestScore: 0.9,
+      matchedDishes: [
+        {
+          dishId: id,
+          name: 'House Special',
+          canonicalName: 'house special',
+          nativeName: null,
+          price: '$12.00',
+          description: null,
+          sourceUrl: null,
+          clusterKey: 'house special',
+        },
+      ],
+    });
+
+    const hydratedPhoenix = await hydrateLocalRestaurants(
+      [makeLocal(601, phoenixCached)],
+      cache,
+      { skipNetwork: true, nowMs: julyPhoenix930pm },
+    );
+    expect(hydratedPhoenix.restaurants[0].utcOffsetMinutes).toBe(-420);
+    expect(hydratedPhoenix.restaurants[0].isOpenNow).toBe(true);
+    expect(
+      resolveRestaurantOpenState(hydratedPhoenix.restaurants[0], julyPhoenix930pm),
+    ).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: '11:00 AM – 10:00 PM',
+    });
+
+    const hydratedTokyo = await hydrateLocalRestaurants(
+      [makeLocal(602, tokyoCached)],
+      cache,
+      { skipNetwork: true, nowMs: tokyoNoon },
+    );
+    expect(hydratedTokyo.restaurants[0].utcOffsetMinutes).toBe(540);
+    expect(hydratedTokyo.restaurants[0].isOpenNow).toBe(true);
+    expect(
+      resolveRestaurantOpenState(hydratedTokyo.restaurants[0], tokyoNoon),
+    ).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: '11:00 AM – 2:00 PM',
+    });
+
+    // 3. London (UTC+0 = 0) through verifier.ts verifyCandidateWave -> VerifiedRestaurant
+    // May 1, 2026 12:00 PM UTC (5:00 AM PDT)
+    const londonNoon = Date.UTC(2026, 4, 1, 12, 0, 0);
+    const londonCandidate: CandidatePlace = {
+      placeId: 'ChIJ-london-pub',
+      name: 'Soho Noodle Bar',
+      address: '10 Dean St, London',
+      city: 'London',
+      lat: 51.5074,
+      lng: -0.1278,
+      rating: 4.5,
+      ratingCount: 650,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '11:00 AM – 10:00 PM',
+      weekdayDescriptions: [
+        'Monday: 11:00 AM – 10:00 PM',
+        'Tuesday: 11:00 AM – 10:00 PM',
+        'Wednesday: 11:00 AM – 10:00 PM',
+        'Thursday: 11:00 AM – 10:00 PM',
+        'Friday: 11:00 AM – 10:00 PM',
+        'Saturday: 11:00 AM – 10:00 PM',
+        'Sunday: 11:00 AM – 10:00 PM',
+      ],
+      openingPeriods: [
+        { open: { day: 5, hour: 11, minute: 0 }, close: { day: 5, hour: 22, minute: 0 } },
+      ],
+      utcOffsetMinutes: 0,
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?cid=103',
+      cuisineLabel: 'Noodle Bar',
+      reviews: [],
+      updatedAt: Date.now(),
+      distanceMiles: 0.4,
+      isDirectDishHit: true,
+    };
+
+    const emitted: VerifiedRestaurant[] = [];
+    const cuisineExpansion: DishExpansion = {
+      rawQuery: 'noodle',
+      queryType: 'cuisine',
+      canonicalName: 'Noodle',
+      variants: ['noodle'],
+      modifiers: [],
+      inferredCuisine: 'Noodle',
+      relatedCousins: [],
+      openLateRequested: false,
+      searchQueries: ['noodle'],
+    };
+
+    const verified = await verifyCandidateWave({
+      candidates: [londonCandidate],
+      expansion: cuisineExpansion,
+      cache,
+      refresh: false,
+      counters: { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 },
+      onResult: (r) => emitted.push(r),
+      onProgress: () => {},
+    });
+
+    expect(verified).toHaveLength(1);
+    expect(emitted).toHaveLength(1);
+    expect(verified[0].utcOffsetMinutes).toBe(0);
+    expect(verified[0].openingPeriods).toEqual(londonCandidate.openingPeriods);
+    expect(verified[0].weekdayDescriptions).toEqual(londonCandidate.weekdayDescriptions);
+    expect(resolveRestaurantOpenState(verified[0], londonNoon)).toEqual({
+      isOpenNow: true,
+      statusLabel: 'Open now',
+      hoursText: '11:00 AM – 10:00 PM',
+    });
+  });
+
+  it('prevents holiday schedule contradictions in mergeGoogleOpeningHours (Case A & Case B) and Priority 1', () => {
+    const regularPeriods: OpeningPeriod[] = [
+      { open: { day: 5, hour: 11, minute: 0 }, close: { day: 5, hour: 21, minute: 0 } },
+    ];
+    const regularDescriptions = [
+      'Monday: 11:00 AM – 9:00 PM',
+      'Tuesday: 11:00 AM – 9:00 PM',
+      'Wednesday: 11:00 AM – 9:00 PM',
+      'Thursday: 11:00 AM – 9:00 PM',
+      'Friday: 11:00 AM – 9:00 PM',
+      'Saturday: 11:00 AM – 9:00 PM',
+      'Sunday: 11:00 AM – 9:00 PM',
+    ];
+
+    // Case A1: Shortened holiday weekdayDescriptions without periods + regular periods
+    const shortenedHolidayDescriptions = [
+      ...regularDescriptions.slice(0, 4),
+      'Friday: 11:00 AM – 3:00 PM (Holiday)',
+      ...regularDescriptions.slice(5),
+    ];
+    const mergedCaseA1 = mergeGoogleOpeningHours(
+      { openNow: false, periods: [], weekdayDescriptions: shortenedHolidayDescriptions },
+      { openNow: true, periods: regularPeriods, weekdayDescriptions: regularDescriptions },
+    );
+    expect(mergedCaseA1.periods).toBeUndefined();
+    expect(mergedCaseA1.weekdayDescriptions).toEqual(shortenedHolidayDescriptions);
+
+    const evalCaseA1 = evaluateOpeningHours({
+      periods: mergedCaseA1.periods,
+      weekdayDescriptions: mergedCaseA1.weekdayDescriptions,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 17, 0), // Friday 5:00 PM PDT -> after 3:00 PM holiday close
+    });
+    expect(evalCaseA1.isOpenNow).toBe(false);
+    expect(evalCaseA1.todayHours).toBe('11:00 AM – 3:00 PM (Holiday)');
+
+    // Case A2: Extended holiday weekdayDescriptions without periods + regular periods
+    const extendedHolidayDescriptions = [
+      ...regularDescriptions.slice(0, 4),
+      'Friday: 11:00 AM – 11:00 PM',
+      ...regularDescriptions.slice(5),
+    ];
+    const mergedCaseA2 = mergeGoogleOpeningHours(
+      { openNow: true, weekdayDescriptions: extendedHolidayDescriptions },
+      { openNow: false, periods: regularPeriods, weekdayDescriptions: regularDescriptions },
+    );
+    expect(mergedCaseA2.periods).toBeUndefined();
+    const evalCaseA2 = evaluateOpeningHours({
+      periods: mergedCaseA2.periods,
+      weekdayDescriptions: mergedCaseA2.weekdayDescriptions,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 22, 0), // Friday 10:00 PM PDT -> open until 11:00 PM holiday hours
+    });
+    expect(evalCaseA2.isOpenNow).toBe(true);
+    expect(evalCaseA2.todayHours).toBe('11:00 AM – 11:00 PM');
+
+    // Case B: Holiday periods without weekdayDescriptions + regular weekdayDescriptions
+    const holidayShortPeriods: OpeningPeriod[] = [
+      { open: { day: 5, hour: 11, minute: 0 }, close: { day: 5, hour: 15, minute: 0 } },
+    ];
+    const mergedCaseB = mergeGoogleOpeningHours(
+      { openNow: false, periods: holidayShortPeriods },
+      { openNow: true, periods: regularPeriods, weekdayDescriptions: regularDescriptions },
+    );
+    expect(mergedCaseB.periods).toEqual(holidayShortPeriods);
+    expect(mergedCaseB.weekdayDescriptions).toBeUndefined();
+
+    const evalCaseB = evaluateOpeningHours({
+      periods: mergedCaseB.periods,
+      weekdayDescriptions: mergedCaseB.weekdayDescriptions,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 17, 0), // Friday 5:00 PM PDT -> closed per holiday periods, synthesized hours match!
+    });
+    expect(evalCaseB.isOpenNow).toBe(false);
+    expect(evalCaseB.todayHours).toBe('11:00 AM – 3:00 PM');
+
+    // Defense-in-depth Priority 1: even if mismatched periods & descriptions are passed directly,
+    // evaluateOpeningHours never emits contradictory isOpenNow vs todayHours!
+    const directMismatch = evaluateOpeningHours({
+      periods: regularPeriods,
+      weekdayDescriptions: shortenedHolidayDescriptions,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 17, 0),
+    });
+    expect(directMismatch.isOpenNow).toBe(false);
+    expect(directMismatch.todayHours).toBe('11:00 AM – 3:00 PM (Holiday)');
+
+    // Stale fallbackTodayHours: "Closed" from yesterday never overrides today's structured periods
+    const staleFallbackWithPeriods = evaluateOpeningHours({
+      periods: regularPeriods,
+      fallbackTodayHours: 'Closed',
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 13, 0),
+    });
+    expect(staleFallbackWithPeriods.isOpenNow).toBe(true);
+    expect(staleFallbackWithPeriods.todayHours).toBe('11:00 AM – 9:00 PM');
+  });
+
+  it('rejects out-of-bounds utcOffsetMinutes and falls back cleanly without NaN or weekday shift', () => {
+    // Valid Earth bounds [-720, 840]
+    expect(sanitizeUtcOffsetMinutes(-720)).toBe(-720);
+    expect(sanitizeUtcOffsetMinutes(-420)).toBe(-420);
+    expect(sanitizeUtcOffsetMinutes(0)).toBe(0);
+    expect(sanitizeUtcOffsetMinutes(330)).toBe(330);
+    expect(sanitizeUtcOffsetMinutes(840)).toBe(840);
+
+    const invalidOffsets = [
+      1e15,
+      -1e15,
+      99999,
+      -99999,
+      1440,
+      -1440,
+      -721,
+      841,
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+    ];
+    const friday1pmPdt = pdt(1, 13, 0);
+
+    for (const badOffset of invalidOffsets) {
+      expect(sanitizeUtcOffsetMinutes(badOffset)).toBeNull();
+
+      const clock = getVenueLocalClock({
+        nowMs: friday1pmPdt,
+        utcOffsetMinutes: badOffset,
+        lat: SAN_JOSE_COORDS.lat,
+        lng: SAN_JOSE_COORDS.lng,
+      });
+      expect(Number.isInteger(clock.dayOfWeek)).toBe(true);
+      expect(clock.dayOfWeek).toBe(5); // Friday
+      expect(clock.hour).toBe(13);
+      expect(clock.minute).toBe(0);
+
+      const evaluated = evaluateOpeningHours({
+        fallbackTodayHours: '11:00 AM – 9:00 PM',
+        utcOffsetMinutes: badOffset,
+        lat: SAN_JOSE_COORDS.lat,
+        lng: SAN_JOSE_COORDS.lng,
+        nowMs: friday1pmPdt,
+      });
+      expect(evaluated.isOpenNow).toBe(true);
+      expect(evaluated.todayHours).toBe('11:00 AM – 9:00 PM');
+    }
+  });
+
+  it('synthesizes Open 24 hours for the middle day of a multi-day continuous OpeningPeriod', () => {
+    const multiDayPeriods: OpeningPeriod[] = [
+      // Friday 5:00 PM -> Sunday 2:00 AM (continuously open all day Saturday)
+      { open: { day: 5, hour: 17, minute: 0 }, close: { day: 0, hour: 2, minute: 0 } },
+    ];
+
+    // Saturday noon -> open 24 hours (NOT falsely overridden to Closed!)
+    const satNoon = evaluateOpeningHours({
+      periods: multiDayPeriods,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(2, 12, 0),
+    });
+    expect(satNoon).toEqual({
+      isOpenNow: true,
+      todayHours: 'Open 24 hours',
+      isOvernightTail: false,
+    });
+
+    // Sunday 1:00 AM -> overnight tail Until 2:00 AM
+    const sun1am = evaluateOpeningHours({
+      periods: multiDayPeriods,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(3, 1, 0),
+    });
+    expect(sun1am).toEqual({
+      isOpenNow: true,
+      todayHours: 'Until 2:00 AM',
+      isOvernightTail: true,
+    });
+
+    // Sunday 3:00 AM -> Closed
+    const sun3am = evaluateOpeningHours({
+      periods: multiDayPeriods,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(3, 3, 0),
+    });
+    expect(sun3am).toEqual({
+      isOpenNow: false,
+      todayHours: 'Closed',
+      isOvernightTail: false,
+    });
+  });
+
+  it('handles polish edge cases: post-midnight isOpenLateHours, non-day0 no-close, invalid 24:30, Closed: Thanksgiving, and Unicode minus', () => {
+    // 1. Post-midnight shift starting after 12:00 AM
+    expect(isOpenLateHours('12:30 AM – 2:00 AM')).toBe(true);
+    expect(isOpenLateHours('1:00 AM – 3:00 AM')).toBe(true);
+    expect(isOpenLateHours('4:30 AM – 2:00 PM')).toBe(false);
+
+    // 2. Single no-close period only short-circuits to 24/7 for day=0, hour=0, minute=0
+    const nonDay0NoClose: OpeningPeriod[] = [{ open: { day: 5, hour: 17, minute: 0 } }];
+    const monNoon = evaluateOpeningHours({
+      periods: nonDay0NoClose,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(4, 12, 0), // Monday May 4, 2026 noon
+    });
+    expect(monNoon.isOpenNow).toBe(false);
+    expect(monNoon.todayHours).toBe('Closed');
+
+    const fri6pm = evaluateOpeningHours({
+      periods: nonDay0NoClose,
+      utcOffsetMinutes: -420,
+      nowMs: pdt(1, 18, 0), // Friday May 1, 2026 6:00 PM
+    });
+    expect(fri6pm.isOpenNow).toBe(true);
+
+    // 3. Invalid 24-hour range 24:01–24:59 rejected; 24:00 still accepted
+    expect(parseHoursDaySchedule('11:00 – 24:30')).toEqual({
+      kind: 'unparseable',
+      intervals: [],
+    });
+    expect(parseHoursDaySchedule('11:00 – 24:01')).toEqual({
+      kind: 'unparseable',
+      intervals: [],
+    });
+    expect(parseHoursDaySchedule('11:00 – 24:00')).toEqual({
+      kind: 'intervals',
+      intervals: [{ startMin: 660, endMin: 1440, overnight: false }],
+    });
+
+    // 4. "Closed: Thanksgiving" is recognized as Closed (never stripped to "Thanksgiving")
+    expect(parseHoursDaySchedule('Closed: Thanksgiving')).toEqual({
+      kind: 'closed',
+      intervals: [],
+    });
+    expect(parseHoursDaySchedule('Thursday: Closed: Thanksgiving')).toEqual({
+      kind: 'closed',
+      intervals: [],
+    });
+    expect(
+      resolveRestaurantOpenState(
+        {
+          isOpenNow: false,
+          todayHours: 'Closed: Thanksgiving',
+          lat: SAN_JOSE_COORDS.lat,
+          lng: SAN_JOSE_COORDS.lng,
+        },
+        pdt(1, 13, 0),
+      ),
+    ).toEqual({
+      isOpenNow: false,
+      statusLabel: 'Closed today',
+      hoursText: null,
+    });
+
+    // 5. Unicode minus sign U+2212 ('−') supported in both 12-hour and 24-hour ranges
+    expect(parseHoursDaySchedule('11:00 AM \u2212 9:00 PM')).toEqual({
+      kind: 'intervals',
+      intervals: [{ startMin: 660, endMin: 1260, overnight: false }],
+    });
+    expect(parseHoursDaySchedule('11:00 \u2212 22:00')).toEqual({
+      kind: 'intervals',
+      intervals: [{ startMin: 660, endMin: 1320, overnight: false }],
+    });
+    expect(
+      parseTodayHoursStatus('11:00 AM \u2212 9:00 PM', pdt(1, 13, 0), {
+        utcOffsetMinutes: -420,
+      }),
+    ).toBe(true);
   });
 });

@@ -1,6 +1,7 @@
 import {
   evaluateOpeningHours,
   mergeGoogleOpeningHours,
+  sanitizeUtcOffsetMinutes,
   type OpeningPeriod,
 } from '../../../shared/hours.js';
 import type {
@@ -192,11 +193,7 @@ function lightPlaceToCached(
     item.currentOpeningHours,
     item.regularOpeningHours,
   );
-  const utcOffsetMinutes =
-    typeof item.utcOffsetMinutes === 'number' &&
-    Number.isFinite(item.utcOffsetMinutes)
-      ? item.utcOffsetMinutes
-      : null;
+  const utcOffsetMinutes = sanitizeUtcOffsetMinutes(item.utcOffsetMinutes);
   const evaluatedHours = evaluateOpeningHours({
     periods: hours.periods,
     weekdayDescriptions: hours.weekdayDescriptions,
@@ -531,11 +528,14 @@ function toVerifiedFromLocal(
       : r.address
     : cityZip;
 
+  const hydratedUtcOffset = sanitizeUtcOffsetMinutes(
+    hydrated?.utcOffsetMinutes,
+  );
   const evaluatedHours = hydrated
     ? evaluateOpeningHours({
         periods: hydrated.openingPeriods,
         weekdayDescriptions: hydrated.weekdayDescriptions,
-        utcOffsetMinutes: hydrated.utcOffsetMinutes,
+        utcOffsetMinutes: hydratedUtcOffset,
         lat: hydrated.lat,
         lng: hydrated.lng,
         fallbackOpenNow: hydrated.isOpenNow,
@@ -559,6 +559,9 @@ function toVerifiedFromLocal(
       hydrated?.priceLevel ?? inferPriceLevelFromDishes(r.matchedDishes),
     isOpenNow: evaluatedHours.isOpenNow,
     todayHours: evaluatedHours.todayHours,
+    utcOffsetMinutes: hydratedUtcOffset,
+    weekdayDescriptions: hydrated?.weekdayDescriptions ?? null,
+    openingPeriods: hydrated?.openingPeriods ?? null,
     websiteUri: hydrated?.websiteUri ?? r.websiteUrl,
     googleMapsUri: hydrated?.googleMapsUri ?? fallbackMapsUri,
     cuisineLabel: hydrated?.cuisineLabel ?? 'Restaurant',

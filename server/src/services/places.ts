@@ -2,6 +2,7 @@ import {
   evaluateOpeningHours,
   mergeGoogleOpeningHours,
   parseHoursDaySchedule,
+  sanitizeUtcOffsetMinutes,
   type OpeningPeriod,
 } from '../../../shared/hours.js';
 import type { DishExpansion, PriceLevel } from '../../../shared/types.js';
@@ -30,7 +31,7 @@ export function isOpenLateHours(todayHours: string | null): boolean {
     if (iv.endMin >= 22 * 60) {
       return true;
     }
-    if (iv.startMin === 0 && iv.endMin <= 5 * 60) {
+    if (iv.startMin < 5 * 60 && iv.endMin <= 5 * 60 && iv.endMin > iv.startMin) {
       return true;
     }
   }
@@ -133,11 +134,7 @@ function toCachedPlace(
     item.currentOpeningHours,
     item.regularOpeningHours,
   );
-  const utcOffsetMinutes =
-    typeof item.utcOffsetMinutes === 'number' &&
-    Number.isFinite(item.utcOffsetMinutes)
-      ? item.utcOffsetMinutes
-      : null;
+  const utcOffsetMinutes = sanitizeUtcOffsetMinutes(item.utcOffsetMinutes);
   const evaluatedHours = evaluateOpeningHours({
     periods: hours.periods,
     weekdayDescriptions: hours.weekdayDescriptions,
@@ -369,10 +366,13 @@ export async function discoverCandidatesFromPlaces(params: {
     const cachedPool = await cache.getCandidatePool<CandidatePlace>(poolKey);
     if (cachedPool) {
       const refreshedCandidates = cachedPool.map((candidate) => {
+        const utcOffsetMinutes = sanitizeUtcOffsetMinutes(
+          candidate.utcOffsetMinutes,
+        );
         const evaluatedHours = evaluateOpeningHours({
           periods: candidate.openingPeriods,
           weekdayDescriptions: candidate.weekdayDescriptions,
-          utcOffsetMinutes: candidate.utcOffsetMinutes,
+          utcOffsetMinutes,
           lat: candidate.lat,
           lng: candidate.lng,
           fallbackOpenNow: candidate.isOpenNow,
@@ -381,6 +381,7 @@ export async function discoverCandidatesFromPlaces(params: {
         });
         return {
           ...candidate,
+          utcOffsetMinutes,
           isOpenNow: evaluatedHours.isOpenNow,
           todayHours: evaluatedHours.todayHours,
         };

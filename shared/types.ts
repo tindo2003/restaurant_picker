@@ -1,3 +1,5 @@
+import type { OpeningPeriod } from './hours.js';
+
 export type QueryType = 'dish' | 'cuisine' | 'vibe' | 'non_food';
 
 export type EvidenceTier =
@@ -131,6 +133,9 @@ export interface VerifiedRestaurant {
   priceLevel: PriceLevel;
   isOpenNow: boolean | null;
   todayHours: string | null;
+  utcOffsetMinutes?: number | null;
+  weekdayDescriptions?: string[] | null;
+  openingPeriods?: OpeningPeriod[] | null;
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;

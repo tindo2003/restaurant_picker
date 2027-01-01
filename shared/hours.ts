@@ -84,6 +84,14 @@ export interface ResolvedRestaurantOpenState {
 
 const MINUTES_PER_DAY = 24 * 60;
 const DEFAULT_FALLBACK_TIMEZONE = 'America/Los_Angeles';
+export const MIN_UTC_OFFSET_MINUTES = -720; // UTC-12:00
+export const MAX_UTC_OFFSET_MINUTES = 840; // UTC+14:00
+
+const WEEKDAY_PREFIX_RE =
+  /^(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thur|thurs|fri|sat|sun)\.?\s*:\s*/i;
+
+const UNTIL_SEGMENT_RE =
+  /^(?:open\s+)?until\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i;
 
 const WEEKDAY_SHORT_TO_INDEX: Record<string, number> = {
   sun: 0,
@@ -123,29 +131,57 @@ function getFormatterForTimeZone(timeZone: string): Intl.DateTimeFormat {
 }
 
 /**
- * Field-level merge of Google Places `currentOpeningHours` and `regularOpeningHours`
- * so a partial `currentOpeningHours` object never discards `periods` or `weekdayDescriptions`
- * available on `regularOpeningHours`.
+ * Validates that a UTC offset is a finite number within valid Earth bounds
+ * (UTC-12:00 to UTC+14:00, i.e. [-720, 840] minutes). Returns `null` otherwise.
+ */
+export function sanitizeUtcOffsetMinutes(
+  utcOffsetMinutes: number | null | undefined,
+): number | null {
+  if (
+    typeof utcOffsetMinutes !== 'number' ||
+    !Number.isFinite(utcOffsetMinutes) ||
+    utcOffsetMinutes < MIN_UTC_OFFSET_MINUTES ||
+    utcOffsetMinutes > MAX_UTC_OFFSET_MINUTES
+  ) {
+    return null;
+  }
+  return utcOffsetMinutes;
+}
+
+/**
+ * Coherent merge of Google Places `currentOpeningHours` and `regularOpeningHours`.
+ * When `currentOpeningHours` provides any non-empty schedule (`periods` or `weekdayDescriptions`),
+ * it is kept intact without backfilling the absent partner field from `regularOpeningHours`
+ * (preventing holiday overrides from colliding with regular schedules).
+ * Only falls back to `regularOpeningHours` schedule fields when `currentOpeningHours` has neither.
  */
 export function mergeGoogleOpeningHours(
   current?: GoogleOpeningHoursLike | null,
   regular?: GoogleOpeningHoursLike | null,
 ): MergedGoogleOpeningHours {
-  const periods =
-    Array.isArray(current?.periods) && current.periods.length > 0
-      ? current.periods
-      : Array.isArray(regular?.periods) && regular.periods.length > 0
-        ? regular.periods
-        : undefined;
-
-  const weekdayDescriptions =
+  const currentHasPeriods =
+    Array.isArray(current?.periods) && current.periods.length > 0;
+  const currentHasDescriptions =
     Array.isArray(current?.weekdayDescriptions) &&
-    current.weekdayDescriptions.length > 0
-      ? current.weekdayDescriptions
-      : Array.isArray(regular?.weekdayDescriptions) &&
-          regular.weekdayDescriptions.length > 0
-        ? regular.weekdayDescriptions
-        : undefined;
+    current.weekdayDescriptions.length > 0;
+  const currentHasSchedule = currentHasPeriods || currentHasDescriptions;
+
+  const periods = currentHasSchedule
+    ? currentHasPeriods
+      ? current!.periods
+      : undefined
+    : Array.isArray(regular?.periods) && regular.periods.length > 0
+      ? regular.periods
+      : undefined;
+
+  const weekdayDescriptions = currentHasSchedule
+    ? currentHasDescriptions
+      ? current!.weekdayDescriptions
+      : undefined
+    : Array.isArray(regular?.weekdayDescriptions) &&
+        regular.weekdayDescriptions.length > 0
+      ? regular.weekdayDescriptions
+      : undefined;
 
   const openNow =
     typeof current?.openNow === 'boolean'
@@ -184,6 +220,10 @@ export function inferFallbackTimeZone(
   }
   // Contiguous US / North America bands
   if (lat >= 24 && lat <= 50 && lng >= -126 && lng <= -65) {
+    // Arizona (no DST, MST year-round)
+    if (lat >= 31.3 && lat <= 37.0 && lng >= -114.8 && lng <= -109.05) {
+      return 'America/Phoenix';
+    }
     if (lng < -114.5) return 'America/Los_Angeles';
     if (lng < -102) return 'America/Denver';
     if (lng < -87.5) return 'America/Chicago';
@@ -208,11 +248,9 @@ export function getVenueLocalClock(params: {
       ? params.nowMs
       : Date.now();
 
-  if (
-    typeof params.utcOffsetMinutes === 'number' &&
-    Number.isFinite(params.utcOffsetMinutes)
-  ) {
-    const shifted = new Date(nowMs + params.utcOffsetMinutes * 60_000);
+  const validUtcOffset = sanitizeUtcOffsetMinutes(params.utcOffsetMinutes);
+  if (validUtcOffset !== null) {
+    const shifted = new Date(nowMs + validUtcOffset * 60_000);
     const dayOfWeek = shifted.getUTCDay();
     const hour = shifted.getUTCHours();
     const minute = shifted.getUTCMinutes();
@@ -266,8 +304,7 @@ export function normalizeHoursWhitespace(text: string): string {
 
 function stripWeekdayPrefix(line: string): string {
   const cleaned = normalizeHoursWhitespace(line);
-  const stripped = cleaned.replace(/^[^0-9:]{2,20}:\s*/, '');
-  return stripped.trim();
+  return cleaned.replace(WEEKDAY_PREFIX_RE, '').trim();
 }
 
 function extractDescriptionForDay(
@@ -303,7 +340,7 @@ export function formatMinutes12h(totalMinutes: number): string {
 
 function isClosedText(text: string): boolean {
   const cleaned = normalizeHoursWhitespace(text);
-  return /^closed(?:\s+today)?(?:\s*\([^)]*\))?$/i.test(cleaned);
+  return /^closed(?:\s+today)?(?:\s*(?:\([^)]*\)|:\s*[^0-9]*))?$/i.test(cleaned);
 }
 
 function isOpen24HoursText(text: string): boolean {
@@ -338,28 +375,29 @@ function normalizeMeridiem(raw: string | undefined): 'am' | 'pm' | undefined {
   return undefined;
 }
 
-/**
- * Parses a single-day hours string (e.g. `"11:00 AM – 2:30 PM, 5:00 – 9:30 PM"`,
- * `"5:00 PM – 2:00 AM"`, `"Open 24 hours"`, `"Closed"`, `"Until 2:00 AM"`).
- */
-export function parseHoursDaySchedule(
+interface InternalParsedDaySchedule {
+  schedule: ParsedDaySchedule;
+  allSegmentsParsed: boolean;
+}
+
+function parseHoursDayScheduleInternal(
   hoursText: string | null | undefined,
-): ParsedDaySchedule {
+): InternalParsedDaySchedule {
   if (!hoursText) {
-    return { kind: 'unparseable', intervals: [] };
+    return { schedule: { kind: 'unparseable', intervals: [] }, allSegmentsParsed: false };
   }
 
   const cleaned = stripWeekdayPrefix(hoursText);
   if (!cleaned) {
-    return { kind: 'unparseable', intervals: [] };
+    return { schedule: { kind: 'unparseable', intervals: [] }, allSegmentsParsed: false };
   }
 
   if (isOpen24HoursText(cleaned)) {
-    return { kind: 'open_24h', intervals: [] };
+    return { schedule: { kind: 'open_24h', intervals: [] }, allSegmentsParsed: true };
   }
 
   if (isClosedText(cleaned)) {
-    return { kind: 'closed', intervals: [] };
+    return { schedule: { kind: 'closed', intervals: [] }, allSegmentsParsed: true };
   }
 
   const segments = cleaned
@@ -368,12 +406,11 @@ export function parseHoursDaySchedule(
     .filter(Boolean);
 
   const intervals: ParsedHoursInterval[] = [];
+  let parsedSegmentCount = 0;
 
   for (const segment of segments) {
     // Handle formatted overnight-tail segments like "Until 2:00 AM" / "Open until 2:00 AM"
-    const untilMatch = segment.match(
-      /^(?:open\s+)?until\s+(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)\b/i,
-    );
+    const untilMatch = segment.match(UNTIL_SEGMENT_RE);
     if (untilMatch) {
       const endHourRaw = Number.parseInt(untilMatch[1], 10);
       const endMin = Number.parseInt(untilMatch[2] ?? '0', 10);
@@ -386,6 +423,7 @@ export function parseHoursDaySchedule(
             endMin: endMinutes === 0 ? MINUTES_PER_DAY : endMinutes,
             overnight: false,
           });
+          parsedSegmentCount++;
           continue;
         }
       }
@@ -393,7 +431,7 @@ export function parseHoursDaySchedule(
 
     // Standard 12-hour range with optional minutes and optional start AM/PM
     const rangeMatch = segment.match(
-      /(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\s*[–—-]\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i,
+      /(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)?\s*[–—−-]\s*(\d{1,2})(?::(\d{2}))?\s*(a\.?m\.?|p\.?m\.?)/i,
     );
     if (rangeMatch) {
       const startHourRaw = Number.parseInt(rangeMatch[1], 10);
@@ -439,7 +477,7 @@ export function parseHoursDaySchedule(
 
       if (startMinutes === endMinutesRaw) {
         // e.g. "12:00 AM – 12:00 AM"
-        return { kind: 'open_24h', intervals: [] };
+        return { schedule: { kind: 'open_24h', intervals: [] }, allSegmentsParsed: true };
       }
 
       if (endMinutesRaw === 0) {
@@ -463,23 +501,29 @@ export function parseHoursDaySchedule(
           overnight: false,
         });
       }
+      parsedSegmentCount++;
       continue;
     }
 
     // Fallback 24-hour range (e.g. "11:00 – 22:00")
     const range24Match = segment.match(
-      /^(\d{1,2}):(\d{2})\s*[–—-]\s*(\d{1,2}):(\d{2})$/,
+      /^(\d{1,2}):(\d{2})\s*[–—−-]\s*(\d{1,2}):(\d{2})$/,
     );
     if (range24Match) {
       const sh = Number.parseInt(range24Match[1], 10);
       const sm = Number.parseInt(range24Match[2], 10);
       const eh = Number.parseInt(range24Match[3], 10);
       const em = Number.parseInt(range24Match[4], 10);
-      if (sh <= 23 && sm <= 59 && eh <= 24 && em <= 59) {
+      if (
+        sh <= 23 &&
+        sm <= 59 &&
+        em <= 59 &&
+        (eh < 24 || (eh === 24 && em === 0))
+      ) {
         const startMinutes = sh * 60 + sm;
         const endMinutesRaw = eh === 24 && em === 0 ? MINUTES_PER_DAY : eh * 60 + em;
         if (startMinutes === endMinutesRaw) {
-          return { kind: 'open_24h', intervals: [] };
+          return { schedule: { kind: 'open_24h', intervals: [] }, allSegmentsParsed: true };
         }
         if (endMinutesRaw === 0) {
           intervals.push({
@@ -500,15 +544,29 @@ export function parseHoursDaySchedule(
             overnight: false,
           });
         }
+        parsedSegmentCount++;
       }
     }
   }
 
   if (intervals.length === 0) {
-    return { kind: 'unparseable', intervals: [] };
+    return { schedule: { kind: 'unparseable', intervals: [] }, allSegmentsParsed: false };
   }
 
-  return { kind: 'intervals', intervals };
+  return {
+    schedule: { kind: 'intervals', intervals },
+    allSegmentsParsed: parsedSegmentCount === segments.length,
+  };
+}
+
+/**
+ * Parses a single-day hours string (e.g. `"11:00 AM – 2:30 PM, 5:00 – 9:30 PM"`,
+ * `"5:00 PM – 2:00 AM"`, `"Open 24 hours"`, `"Closed"`, `"Until 2:00 AM"`).
+ */
+export function parseHoursDaySchedule(
+  hoursText: string | null | undefined,
+): ParsedDaySchedule {
+  return parseHoursDayScheduleInternal(hoursText).schedule;
 }
 
 function isValidPeriodPoint(point: OpeningPeriodPoint | undefined): point is OpeningPeriodPoint {
@@ -546,7 +604,13 @@ function evaluateStructuredPeriods(
   if (validPeriods.length === 0) return null;
 
   // Google Places API 24/7 convention: single period with day=0, hour=0, minute=0 and no close
-  if (validPeriods.length === 1 && !validPeriods[0].close) {
+  if (
+    validPeriods.length === 1 &&
+    !validPeriods[0].close &&
+    validPeriods[0].open.day === 0 &&
+    validPeriods[0].open.hour === 0 &&
+    validPeriods[0].open.minute === 0
+  ) {
     return {
       isOpenNow: true,
       isOvernightTail: false,
@@ -641,6 +705,9 @@ function evaluateStructuredPeriods(
     synthesizedTodayHours = parts.includes('Open 24 hours')
       ? 'Open 24 hours'
       : parts.join(', ');
+  } else if (isOpenNow && !isOpenFromToday && tailCloseMin === null) {
+    // A continuous multi-day period (e.g. Fri 17:00 -> Sun 02:00) spans across the entire current day.
+    synthesizedTodayHours = 'Open 24 hours';
   }
 
   return {
@@ -758,11 +825,12 @@ export function evaluateOpeningHours(
   if (Array.isArray(input.periods) && input.periods.length > 0) {
     const periodEval = evaluateStructuredPeriods(input.periods, local);
     if (periodEval) {
-      if (!todayHours) {
-        todayHours = periodEval.synthesizedTodayHours;
-      }
+      // Prefer weekdayDescriptions for display when available; otherwise synthesize
+      // directly from today's structured periods (never reusing a stale fallbackTodayHours).
+      const periodTodayHours =
+        rawTodayFromDescriptions ?? periodEval.synthesizedTodayHours;
 
-      if (todayHours && isOpen24HoursText(todayHours)) {
+      if (periodTodayHours && isOpen24HoursText(periodTodayHours)) {
         return {
           isOpenNow: true,
           todayHours: 'Open 24 hours',
@@ -774,7 +842,7 @@ export function evaluateOpeningHours(
         return {
           isOpenNow: true,
           todayHours: formatTodayHoursWithOvernightTail(
-            todayHours,
+            periodTodayHours,
             periodEval.tailCloseMin,
             local.minutesOfDay,
           ),
@@ -784,7 +852,7 @@ export function evaluateOpeningHours(
 
       // Zero-contradiction guard: if today's hours explicitly say "Closed"
       // and we are NOT in yesterday's overnight tail, status MUST be false.
-      if (todayHours && isClosedText(todayHours)) {
+      if (periodTodayHours && isClosedText(periodTodayHours)) {
         return {
           isOpenNow: false,
           todayHours: 'Closed',
@@ -792,9 +860,47 @@ export function evaluateOpeningHours(
         };
       }
 
+      // Defense-in-depth zero-contradiction guard: if rawTodayFromDescriptions parses
+      // completely to concrete intervals and disagrees with periodEval.isOpenNow
+      // (e.g. mismatched holiday descriptions paired with regular periods directly),
+      // reconcile status to match the displayed hours string.
+      if (rawTodayFromDescriptions) {
+        const descParsed = parseHoursDayScheduleInternal(rawTodayFromDescriptions);
+        if (
+          descParsed.allSegmentsParsed &&
+          descParsed.schedule.kind === 'intervals'
+        ) {
+          const descOpen = isOpenInScheduleToday(
+            descParsed.schedule,
+            local.minutesOfDay,
+            false,
+          );
+          const is2359InclusiveEdge =
+            periodEval.isOpenNow &&
+            local.hour === 23 &&
+            local.minute === 59 &&
+            descParsed.schedule.intervals.some(
+              (iv) => iv.endMin === MINUTES_PER_DAY - 1,
+            );
+          if (
+            descOpen !== null &&
+            !is2359InclusiveEdge &&
+            descOpen !== periodEval.isOpenNow
+          ) {
+            return {
+              isOpenNow: descOpen,
+              todayHours: normalizeHoursWhitespace(rawTodayFromDescriptions),
+              isOvernightTail: false,
+            };
+          }
+        }
+      }
+
       return {
         isOpenNow: periodEval.isOpenNow,
-        todayHours: todayHours ? normalizeHoursWhitespace(todayHours) : null,
+        todayHours: periodTodayHours
+          ? normalizeHoursWhitespace(periodTodayHours)
+          : null,
         isOvernightTail: false,
       };
     }
@@ -876,7 +982,7 @@ export function evaluateOpeningHours(
     const openFromFallback = isOpenInScheduleToday(
       fallbackSchedule,
       local.minutesOfDay,
-      true,
+      input.fallbackOpenNow !== false,
     );
     if (openFromFallback !== null) {
       return {
@@ -919,9 +1025,22 @@ export function parseTodayHoursStatus(
   return isOpenInScheduleToday(schedule, local.minutesOfDay, true);
 }
 
+function stripExpiredUntilSegments(hoursText: string): string | null {
+  const segments = hoursText
+    .split(/\s*[,;]\s*/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!segments.some((s) => UNTIL_SEGMENT_RE.test(s))) {
+    return hoursText;
+  }
+  const remaining = segments.filter((s) => !UNTIL_SEGMENT_RE.test(s));
+  return remaining.length > 0 ? remaining.join(', ') : null;
+}
+
 /**
  * Frontend-friendly resolver returning consistent open status, badge label, and hours text.
- * Eliminates `"Closed Closed"` duplication and reconciles stale cached payloads live.
+ * Eliminates `"Closed Closed"` duplication, strips expired `"Until ..."` tails on stale tabs,
+ * and reconciles stale cached payloads live.
  */
 export function resolveRestaurantOpenState(
   restaurant: RestaurantHoursLike,
@@ -938,9 +1057,13 @@ export function resolveRestaurantOpenState(
     nowMs,
   });
 
-  const hoursText = evaluated.todayHours
+  let hoursText = evaluated.todayHours
     ? normalizeHoursWhitespace(evaluated.todayHours)
     : null;
+
+  if (evaluated.isOpenNow === false && hoursText) {
+    hoursText = stripExpiredUntilSegments(hoursText);
+  }
 
   if (hoursText && isClosedText(hoursText) && !evaluated.isOvernightTail) {
     return {
