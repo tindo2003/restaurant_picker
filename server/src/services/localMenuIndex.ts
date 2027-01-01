@@ -17,10 +17,12 @@ import {
 } from '../config.js';
 import {
   formatPlaceLinkKey,
+  isHoursOnlyModifier,
   type DishCacheStore,
   type StageBMode,
   type StageBVerdict,
 } from '../db/cache.js';
+import type { HydratableLocalRestaurant } from './localHydrationTypes.js';
 import {
   circleToBoundingBox,
   haversineMiles,
@@ -111,6 +113,75 @@ function nameTokenOverlap(a: string, b: string): number {
     return 0;
   }
   return jaccard;
+}
+
+const GENERIC_SINGLE_TOKEN_NAMES = new Set([
+  'cafe',
+  'pho',
+  'grill',
+  'bar',
+  'kitchen',
+  'bistro',
+  'diner',
+  'deli',
+  'bakery',
+  'pizza',
+  'sushi',
+  'tacos',
+  'taco',
+  'noodle',
+  'noodles',
+  'ramen',
+  'thai',
+  'chinese',
+  'vietnamese',
+  'mexican',
+  'indian',
+  'restaurant',
+  'house',
+  'express',
+  'market',
+  'shop',
+  'lounge',
+  'pub',
+  'tea',
+  'coffee',
+  'bbq',
+  'steakhouse',
+  'seafood',
+  'buffet',
+  'eatery',
+  'cantina',
+  'taqueria',
+  'pizzeria',
+  'trattoria',
+  'osteria',
+]);
+
+function jaccardNameOverlapForGeoMatch(a: string, b: string): number {
+  const normA = normalizeText(a);
+  const normB = normalizeText(b);
+  if (!normA || !normB) return 0;
+  const toSet = (s: string) =>
+    new Set(s.split(' ').filter((t) => t.length >= 2));
+  const sa = toSet(normA);
+  const sb = toSet(normB);
+  if (sa.size === 0 || sb.size === 0) return 0;
+  // Guard 1-token generic names (e.g. "Cafe", "Pho", "Grill") against false-positive geo matches
+  if (sa.size === 1 && GENERIC_SINGLE_TOKEN_NAMES.has(Array.from(sa)[0])) {
+    return 0;
+  }
+  if (sb.size === 1 && GENERIC_SINGLE_TOKEN_NAMES.has(Array.from(sb)[0])) {
+    return 0;
+  }
+  if (normA === normB) return 1;
+  let inter = 0;
+  for (const t of sa) {
+    if (sb.has(t)) inter++;
+  }
+  const union = sa.size + sb.size - inter;
+  if (union === 0) return 0;
+  return inter / union;
 }
 
 /**
@@ -289,6 +360,56 @@ export interface LocalMatchedRestaurant {
   clusterLabels: Map<string, string>;
 }
 
+export interface VectorRankedDish {
+  dishKey: string;
+  shardId: string;
+  dishId: number;
+  score: number;
+  distMiles: number;
+}
+
+export interface LocalWideningScanState {
+  scannedRestaurantKeys: Set<string>;
+  scannedCountByShard: Map<string, number>;
+  priorVectorRanked: VectorRankedDish[];
+  vectorCacheKey: string | null;
+  queryVector: Int8Array | Float32Array | null;
+  hydeText: string | null;
+  canonicalTitle: string | null;
+  vectorScanCapped: boolean;
+}
+
+export function createLocalWideningScanState(): LocalWideningScanState {
+  return {
+    scannedRestaurantKeys: new Set(),
+    scannedCountByShard: new Map(),
+    priorVectorRanked: [],
+    vectorCacheKey: null,
+    queryVector: null,
+    hydeText: null,
+    canonicalTitle: null,
+    vectorScanCapped: false,
+  };
+}
+
+export interface LocalSearchOptions {
+  query: string;
+  dishes?: string[];
+  literal?: boolean;
+  lat: number;
+  lng: number;
+  radiusMiles: number;
+  cache: DishCacheStore;
+  refresh?: boolean;
+  skipLlm?: boolean;
+  signal?: AbortSignal;
+  maxDishes?: number;
+  maxRestaurants?: number;
+  scanState?: LocalWideningScanState;
+  radiusBucketSteps?: number[];
+  minMatchesForBucket?: number;
+}
+
 export interface LocalSearchResult {
   restaurants: LocalMatchedRestaurant[];
   chips: GroundedDishChip[];
@@ -307,6 +428,11 @@ export interface LocalSearchResult {
   stageBUsed: boolean;
   stageBOmissions: number;
   elapsedMs: number;
+  effectiveRadiusMiles?: number;
+  ftsShortCircuited?: boolean;
+  vectorScanCapped?: boolean;
+  scannedRestaurantKeys?: Set<string>;
+  rawFtsMatchCount?: number;
 }
 
 export type QueryEmbedFn = (
@@ -393,6 +519,7 @@ interface ShardHandle {
   hasEmbeddingsTable: boolean;
   hasCjkTable: boolean;
   hasExternalId: boolean;
+  hasCuisine: boolean;
   idAnchors: Map<number, string>;
   ftsBm25Expr: string;
   ftsVariantColumns: string;
@@ -567,13 +694,16 @@ export class LocalMenuIndex {
       const hasCjkTable = tableSet.has('dishes_fts_cjk');
 
       let hasExternalId = false;
+      let hasCuisine = false;
       try {
         const restCols = db
           .prepare('PRAGMA table_info(restaurants)')
           .all() as Array<{ name: string }>;
         hasExternalId = restCols.some((c) => c.name === 'external_id');
+        hasCuisine = restCols.some((c) => c.name === 'cuisine');
       } catch {
         hasExternalId = false;
+        hasCuisine = false;
       }
 
       // Sample deterministic (id -> external_id) anchors so reloadShard() can detect
@@ -719,6 +849,7 @@ export class LocalMenuIndex {
         hasEmbeddingsTable,
         hasCjkTable,
         hasExternalId,
+        hasCuisine,
         idAnchors,
         ftsBm25Expr,
         ftsVariantColumns,
@@ -1275,21 +1406,11 @@ export class LocalMenuIndex {
     return { rankedDishKeys, exactMatchDishKeys };
   }
 
-  public async searchLocalIndex(params: {
-    query: string;
-    dishes?: string[];
-    literal?: boolean;
-    lat: number;
-    lng: number;
-    radiusMiles: number;
-    cache: DishCacheStore;
-    refresh?: boolean;
-    skipLlm?: boolean;
-    signal?: AbortSignal;
-    maxDishes?: number;
-    maxRestaurants?: number;
-  }): Promise<LocalSearchResult> {
+  public async searchLocalIndex(
+    params: LocalSearchOptions,
+  ): Promise<LocalSearchResult> {
     const start = performance.now();
+    const scanState = params.scanState;
     const emptyResult = (): LocalSearchResult => ({
       restaurants: [],
       chips: [],
@@ -1307,6 +1428,13 @@ export class LocalMenuIndex {
       stageBUsed: false,
       stageBOmissions: 0,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
+      effectiveRadiusMiles: params.radiusMiles,
+      ftsShortCircuited: false,
+      vectorScanCapped: Boolean(scanState?.vectorScanCapped),
+      scannedRestaurantKeys: scanState
+        ? scanState.scannedRestaurantKeys
+        : new Set<string>(),
+      rawFtsMatchCount: 0,
     });
 
     if (!this.statusCache.enabled) {
@@ -1356,13 +1484,8 @@ export class LocalMenuIndex {
     const hydrated = new Map<string, HydratedDishEntry>();
     const perShardFtsRanked: Array<Array<[string, number]>> = [];
     const exactMatchDishKeys = new Set<string>();
-    const vectorRanked: Array<{
-      dishKey: string;
-      shardId: string;
-      dishId: number;
-      score: number;
-      distMiles: number;
-    }> = [];
+    const localScannedRestaurantKeys = new Set<string>();
+    let vectorRanked: VectorRankedDish[] = [];
 
     let hydeText: string | null = null;
     let canonicalTitle: string | null = null;
@@ -1371,6 +1494,12 @@ export class LocalMenuIndex {
     let needsHyde = false;
     let usedBedrock = false;
     let usedVector = false;
+    let ftsShortCircuited = false;
+    let vectorScanCapped = Boolean(scanState?.vectorScanCapped);
+    let totalFtsCount = 0;
+    let canUseVectors = false;
+    let singlePinnedLabel: string | null = null;
+    let initialPinnedCount = 0;
 
     const ftsQueries = hasSelectedDishes
       ? params.dishes!.map((d) => extractModifiersFromQuery(d).baseQuery)
@@ -1382,224 +1511,216 @@ export class LocalMenuIndex {
           new Set(ftsQueries.flatMap((q) => getCuratedDishVariants(q))),
         )
       : [];
-    // Pin all target shard handles across Step 1 (FTS5), Step 2 (await HyDE/Cohere),
-    // and Step 3 (vector scan + hydration) so concurrent reloadShard() never closes
-    // an in-use DatabaseSync handle mid-query. Acquire inside try/finally so no
-    // synchronous throw can ever leak ShardHandle.inFlight.
-    const pinned: Array<{ slot: ShardSlot; handle: ShardHandle }> = [];
-    try {
-      for (const slot of candidateSlots) {
-        const handle = this.acquireHandle(slot);
-        if (handle) {
-          pinned.push({ slot, handle });
-        }
-      }
-      if (pinned.length === 0) {
-        return emptyResult();
-      }
-      // 1. Stage A FTS5 across all intersecting shards
-      const ftsStart = performance.now();
-      const ftsWallStart = Date.now();
-      let totalFtsCount = 0;
-      for (const { handle } of pinned) {
-        const leg = this.runFtsLegForHandle(
-          handle,
-          {
-            queries: ftsQueries,
-            strictOnlyVariants: curatedVariants,
-            lat: params.lat,
-            lng: params.lng,
-            radiusMiles: params.radiusMiles,
-            poolSize,
-          },
-          hydrated,
-        );
-        perShardFtsRanked.push(leg.rankedDishKeys);
-        totalFtsCount += leg.rankedDishKeys.length;
-        for (const k of leg.exactMatchDishKeys) {
-          exactMatchDishKeys.add(k);
-        }
-      }
-      recordSpan(
-        'tier0.fts',
-        performance.now() - ftsStart,
-        'ok',
-        {
-          radiusMiles: params.radiusMiles,
-          shards: pinned.length,
-          hits: totalFtsCount,
-          exactHits: exactMatchDishKeys.size,
-        },
-        ftsWallStart,
-      );
 
-      // 2. Shared HyDE + Cohere query embedding (computed ONCE across all intersecting shards)
-      const embedQueryText = hasSelectedDishes
-        ? ftsQueries.join(' ')
-        : isVibe
-          ? hoursStrippedQuery
-          : extracted.baseQuery;
-      const normEmbedQuery = normalizeText(embedQueryText);
+    const embedQueryText = hasSelectedDishes
+      ? ftsQueries.join(' ')
+      : isVibe
+        ? hoursStrippedQuery
+        : extracted.baseQuery;
+    const normEmbedQuery = normalizeText(embedQueryText);
 
-      const canUseVectors = pinned.some(
-        ({ handle }) =>
-          handle.hasEmbeddingsTable && handle.status.embeddedDishCount > 0,
-      );
+    const effectiveModifiers = hasSelectedDishes
+      ? Array.from(
+          new Set(
+            params.dishes!.flatMap((d) => extractModifiersFromQuery(d).modifiers),
+          ),
+        )
+      : extracted.modifiers;
+    const hasNonHoursModifiers = effectiveModifiers.some(
+      (m) => !isHoursOnlyModifier(m),
+    );
+
+    const runVectorAndHydrationLeg = async (
+      activePinned: Array<{ slot: ShardSlot; handle: ShardHandle }>,
+    ): Promise<LocalSearchResult | null> => {
       needsHyde = isVibe || totalFtsCount < 5;
       const literalPrefix = params.literal ? 'literal::' : '';
-      const cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
+      let cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
 
       if (canUseVectors && embedQueryText && !params.signal?.aborted) {
-        if (!params.refresh) {
-          const lruHit = this.getFromLru(cacheKey);
-          if (lruHit) {
-            if (lruHit.isNonFood || lruHit.hydeText === NON_FOOD_HYDE_SENTINEL) {
-              if (!params.literal && !hasSelectedDishes) {
+        // L4 vector-space consistency: reuse prior queryVector across widening steps
+        // even if totalFtsCount crossed the needsHyde threshold (5) between rings.
+        if (scanState?.queryVector && scanState.vectorCacheKey) {
+          queryVector =
+            scanState.queryVector instanceof Int8Array
+              ? scanState.queryVector
+              : Int8Array.from(scanState.queryVector);
+          cacheKey = scanState.vectorCacheKey;
+          hydeText = scanState.hydeText;
+          canonicalTitle = scanState.canonicalTitle;
+          hydeCacheHit = true;
+          needsHyde = cacheKey.includes('::hyde::');
+        } else {
+          if (
+            scanState &&
+            scanState.vectorCacheKey !== null &&
+            scanState.vectorCacheKey !== cacheKey
+          ) {
+            scanState.priorVectorRanked = [];
+            scanState.scannedRestaurantKeys.clear();
+            scanState.scannedCountByShard.clear();
+            scanState.vectorScanCapped = false;
+            vectorScanCapped = false;
+          }
+
+          if (!params.refresh) {
+            const lruHit = this.getFromLru(cacheKey);
+            if (lruHit) {
+              if (lruHit.isNonFood || lruHit.hydeText === NON_FOOD_HYDE_SENTINEL) {
+                if (!params.literal && !hasSelectedDishes) {
+                  recordCacheLookup('hyde_cache', true);
+                  recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                    layer: 'lru',
+                    needsHyde,
+                  });
+                  return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
+                }
+              } else {
+                hydeText = needsHyde ? (lruHit.hydeText.trim() || null) : null;
+                canonicalTitle = lruHit.canonicalTitle;
+                queryVector = lruHit.queryVector;
+                hydeCacheHit = true;
                 recordCacheLookup('hyde_cache', true);
                 recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
                   layer: 'lru',
                   needsHyde,
                 });
-                return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
               }
             } else {
-              hydeText = needsHyde ? (lruHit.hydeText.trim() || null) : null;
-              canonicalTitle = lruHit.canonicalTitle;
-              queryVector = lruHit.queryVector;
-              hydeCacheHit = true;
-              recordCacheLookup('hyde_cache', true);
-              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
-                layer: 'lru',
-                needsHyde,
-              });
-            }
-          } else {
-            const dbHit = await params.cache.getHydeEntry(
-              cacheKey,
-              config.hydeCacheTtlMs,
-            );
-            if (
-              dbHit &&
-              dbHit.hydeText === NON_FOOD_HYDE_SENTINEL &&
-              !params.literal &&
-              !hasSelectedDishes
-            ) {
-              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
-                layer: 'sqlite',
-                needsHyde,
-              });
-              this.setInLru(cacheKey, {
-                hydeText: NON_FOOD_HYDE_SENTINEL,
-                canonicalTitle: null,
-                modelId: dbHit.modelId,
-                queryVector: null,
-                isNonFood: true,
-                createdAt: dbHit.createdAt,
-              });
-              return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
-            }
-            if (dbHit && dbHit.queryVector) {
-              hydeText = needsHyde ? (dbHit.hydeText.trim() || null) : null;
-              canonicalTitle = dbHit.canonicalTitle;
-              queryVector = dbHit.queryVector;
-              hydeCacheHit = true;
-              recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
-                layer: 'sqlite',
-                needsHyde,
-              });
-              this.setInLru(cacheKey, {
-                hydeText: hydeText ?? '',
-                canonicalTitle: dbHit.canonicalTitle,
-                modelId: dbHit.modelId,
-                queryVector: dbHit.queryVector,
-                createdAt: dbHit.createdAt,
-              });
-            }
-          }
-        }
-
-        if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
-          let textToEmbed = embedQueryText;
-          let hydeFlaggedNonFood = false;
-          if (needsHyde) {
-            const hydeStart = performance.now();
-            const hydeWallStart = Date.now();
-            const hydeRes = await this.hydeFn(embedQueryText, params.signal);
-            const generatedHydeText = hydeRes?.hydeText?.trim() || null;
-            recordSpan(
-              'tier0.hyde',
-              performance.now() - hydeStart,
-              params.signal?.aborted
-                ? 'aborted'
-                : hydeRes?.isNonFood || generatedHydeText
-                  ? 'ok'
-                  : 'error',
-              { layer: 'bedrock', isVibe },
-              hydeWallStart,
-            );
-            if (hydeRes?.isNonFood) {
-              if (!params.literal && !hasSelectedDishes) {
+              const dbHit = await params.cache.getHydeEntry(
+                cacheKey,
+                config.hydeCacheTtlMs,
+              );
+              if (
+                dbHit &&
+                dbHit.hydeText === NON_FOOD_HYDE_SENTINEL &&
+                !params.literal &&
+                !hasSelectedDishes
+              ) {
+                recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                  layer: 'sqlite',
+                  needsHyde,
+                });
                 this.setInLru(cacheKey, {
                   hydeText: NON_FOOD_HYDE_SENTINEL,
                   canonicalTitle: null,
-                  modelId: hydeRes.modelId,
+                  modelId: dbHit.modelId,
                   queryVector: null,
                   isNonFood: true,
-                  createdAt: Date.now(),
+                  createdAt: dbHit.createdAt,
                 });
-                await params.cache.setHydeEntry(cacheKey, {
-                  hydeText: NON_FOOD_HYDE_SENTINEL,
-                  canonicalTitle: null,
-                  modelId: hydeRes.modelId,
-                  queryVector: null,
-                });
-                return { ...emptyResult(), isNonFood: true, usedBedrock: true };
+                return { ...emptyResult(), isNonFood: true, hydeCacheHit: true };
               }
-              hydeFlaggedNonFood = true;
-            }
-            if (generatedHydeText) {
-              hydeText = generatedHydeText;
-              canonicalTitle = hydeRes?.canonicalTitle ?? null;
-              textToEmbed = `${embedQueryText}. ${generatedHydeText}`;
-              usedBedrock = true;
+              if (dbHit && dbHit.queryVector) {
+                hydeText = needsHyde ? (dbHit.hydeText.trim() || null) : null;
+                canonicalTitle = dbHit.canonicalTitle;
+                queryVector = dbHit.queryVector;
+                hydeCacheHit = true;
+                recordSpan(needsHyde ? 'tier0.hyde' : 'tier0.embed', 0, 'cache_hit', {
+                  layer: 'sqlite',
+                  needsHyde,
+                });
+                this.setInLru(cacheKey, {
+                  hydeText: hydeText ?? '',
+                  canonicalTitle: dbHit.canonicalTitle,
+                  modelId: dbHit.modelId,
+                  queryVector: dbHit.queryVector,
+                  createdAt: dbHit.createdAt,
+                });
+              }
             }
           }
 
-          if (!params.signal?.aborted) {
-            const embedStart = performance.now();
-            const embedWallStart = Date.now();
-            const emb = await this.embedQueryFn(textToEmbed, params.signal);
-            recordSpan(
-              'tier0.embed',
-              performance.now() - embedStart,
-              params.signal?.aborted
-                ? 'aborted'
-                : emb && emb.vector.length > 0
-                  ? 'ok'
-                  : 'error',
-              { textLen: textToEmbed.length },
-              embedWallStart,
-            );
-            if (emb && emb.vector.length > 0) {
-              queryVector = emb.vector;
-              usedBedrock = true;
-              if (!hydeFlaggedNonFood) {
-                const storedText = needsHyde && hydeText ? hydeText : '';
-                this.setInLru(cacheKey, {
-                  hydeText: storedText,
-                  canonicalTitle,
-                  modelId: this.cohereModelId,
-                  queryVector,
-                  createdAt: Date.now(),
-                });
-                await params.cache.setHydeEntry(cacheKey, {
-                  hydeText: storedText,
-                  canonicalTitle,
-                  modelId: this.cohereModelId,
-                  queryVector,
-                });
+          if (!queryVector && !params.skipLlm && !params.signal?.aborted) {
+            let textToEmbed = embedQueryText;
+            let hydeFlaggedNonFood = false;
+            if (needsHyde) {
+              const hydeStart = performance.now();
+              const hydeWallStart = Date.now();
+              const hydeRes = await this.hydeFn(embedQueryText, params.signal);
+              const generatedHydeText = hydeRes?.hydeText?.trim() || null;
+              recordSpan(
+                'tier0.hyde',
+                performance.now() - hydeStart,
+                params.signal?.aborted
+                  ? 'aborted'
+                  : hydeRes?.isNonFood || generatedHydeText
+                    ? 'ok'
+                    : 'error',
+                { layer: 'bedrock', isVibe },
+                hydeWallStart,
+              );
+              if (hydeRes?.isNonFood) {
+                if (!params.literal && !hasSelectedDishes) {
+                  this.setInLru(cacheKey, {
+                    hydeText: NON_FOOD_HYDE_SENTINEL,
+                    canonicalTitle: null,
+                    modelId: hydeRes.modelId,
+                    queryVector: null,
+                    isNonFood: true,
+                    createdAt: Date.now(),
+                  });
+                  await params.cache.setHydeEntry(cacheKey, {
+                    hydeText: NON_FOOD_HYDE_SENTINEL,
+                    canonicalTitle: null,
+                    modelId: hydeRes.modelId,
+                    queryVector: null,
+                  });
+                  return { ...emptyResult(), isNonFood: true, usedBedrock: true };
+                }
+                hydeFlaggedNonFood = true;
+              }
+              if (generatedHydeText) {
+                hydeText = generatedHydeText;
+                canonicalTitle = hydeRes?.canonicalTitle ?? null;
+                textToEmbed = `${embedQueryText}. ${generatedHydeText}`;
+                usedBedrock = true;
               }
             }
+
+            if (!params.signal?.aborted) {
+              const embedStart = performance.now();
+              const embedWallStart = Date.now();
+              const emb = await this.embedQueryFn(textToEmbed, params.signal);
+              recordSpan(
+                'tier0.embed',
+                performance.now() - embedStart,
+                params.signal?.aborted
+                  ? 'aborted'
+                  : emb && emb.vector.length > 0
+                    ? 'ok'
+                    : 'error',
+                { textLen: textToEmbed.length },
+                embedWallStart,
+              );
+              if (emb && emb.vector.length > 0) {
+                queryVector = emb.vector;
+                usedBedrock = true;
+                if (!hydeFlaggedNonFood) {
+                  const storedText = needsHyde && hydeText ? hydeText : '';
+                  this.setInLru(cacheKey, {
+                    hydeText: storedText,
+                    canonicalTitle,
+                    modelId: this.cohereModelId,
+                    queryVector,
+                    createdAt: Date.now(),
+                  });
+                  await params.cache.setHydeEntry(cacheKey, {
+                    hydeText: storedText,
+                    canonicalTitle,
+                    modelId: this.cohereModelId,
+                    queryVector,
+                  });
+                }
+              }
+            }
+          }
+
+          if (scanState && queryVector) {
+            scanState.vectorCacheKey = cacheKey;
+            scanState.queryVector = queryVector;
+            scanState.hydeText = hydeText;
+            scanState.canonicalTitle = canonicalTitle;
           }
         }
       }
@@ -1612,9 +1733,21 @@ export class LocalMenuIndex {
         const qNorm = computeL2NormInt8(queryVector);
         if (qNorm > 0) {
           const CHUNK_SIZE = 500;
-          let minTopScore = 0.05;
+          vectorRanked = scanState
+            ? scanState.priorVectorRanked
+                .filter((v) => v.distMiles <= params.radiusMiles)
+                .map((v) => ({ ...v }))
+            : [];
 
-          for (const { handle } of pinned) {
+          // Seed minTopScore from carried 50th entry when priorVectorRanked is already full
+          let minTopScore = 0.05;
+          if (vectorRanked.length >= poolSize) {
+            vectorRanked.sort((a, b) => b.score - a.score);
+            vectorRanked.length = poolSize;
+            minTopScore = Math.max(0.05, vectorRanked[poolSize - 1].score);
+          }
+
+          for (const { handle } of activePinned) {
             if (params.signal?.aborted) break;
             if (!handle.hasEmbeddingsTable || handle.status.embeddedDishCount <= 0) {
               continue;
@@ -1649,19 +1782,41 @@ export class LocalMenuIndex {
               }
             }
 
-            // Cap dense metros (e.g. LA / Midtown Manhattan) to nearest N restaurants
-            if (inCircleRests.length > this.maxVectorScanRestaurants) {
-              inCircleRests.sort((a, b) => a.distMiles - b.distMiles);
-              inCircleRests.length = this.maxVectorScanRestaurants;
+            // Sort nearest-first so per-shard remaining-budget annulus scans preserve exact equivalence
+            inCircleRests.sort((a, b) => a.distMiles - b.distMiles);
+
+            const unscannedRests = scanState
+              ? inCircleRests.filter(
+                  (r) =>
+                    !scanState.scannedRestaurantKeys.has(
+                      formatPlaceLinkKey(handle.shardId, r.id),
+                    ),
+                )
+              : inCircleRests;
+
+            const priorShardScanned =
+              scanState?.scannedCountByShard.get(handle.shardId) ?? 0;
+            const remainingBudget = Math.max(
+              0,
+              this.maxVectorScanRestaurants - priorShardScanned,
+            );
+
+            if (unscannedRests.length > remainingBudget) {
+              vectorScanCapped = true;
+              if (scanState) {
+                scanState.vectorScanCapped = true;
+              }
+              unscannedRests.length = remainingBudget;
             }
 
             const distByRestId = new Map<number, number>();
             const inCircleIds: number[] = [];
-            for (const item of inCircleRests) {
+            for (const item of unscannedRests) {
               distByRestId.set(item.id, item.distMiles);
               inCircleIds.push(item.id);
             }
 
+            let scannedInThisShard = 0;
             for (let offset = 0; offset < inCircleIds.length; offset += CHUNK_SIZE) {
               if (params.signal?.aborted) break;
               const chunk = inCircleIds.slice(offset, offset + CHUNK_SIZE);
@@ -1712,19 +1867,48 @@ export class LocalMenuIndex {
                 }
               }
 
+              for (const restId of chunk) {
+                const restKey = formatPlaceLinkKey(handle.shardId, restId);
+                localScannedRestaurantKeys.add(restKey);
+                if (scanState) {
+                  scanState.scannedRestaurantKeys.add(restKey);
+                }
+              }
+              scannedInThisShard += chunk.length;
+
               // Yield between chunks so /api/health and concurrent SSE streams never stall
               if (offset + CHUNK_SIZE < inCircleIds.length) {
                 await yieldToEventLoop();
               }
             }
+
+            if (scanState && scannedInThisShard > 0) {
+              scanState.scannedCountByShard.set(
+                handle.shardId,
+                priorShardScanned + scannedInThisShard,
+              );
+            }
           }
 
-          vectorRanked.sort((a, b) => b.score - a.score);
+          // Dedupe by dishKey keeping highest score before slicing to poolSize
+          const bestByDishKey = new Map<string, VectorRankedDish>();
+          for (const v of vectorRanked) {
+            const prev = bestByDishKey.get(v.dishKey);
+            if (!prev || v.score > prev.score) {
+              bestByDishKey.set(v.dishKey, v);
+            }
+          }
+          vectorRanked = Array.from(bestByDishKey.values()).sort(
+            (a, b) => b.score - a.score,
+          );
           if (vectorRanked.length > poolSize) {
             vectorRanked.length = poolSize;
           }
+          if (scanState) {
+            scanState.priorVectorRanked = vectorRanked.map((v) => ({ ...v }));
+          }
 
-          // Hydrate any vector-only dish rows grouped by shardId
+          // Hydrate any vector-only dish rows grouped by shardId (ALWAYS runs even when remainingBudget === 0)
           const missingByShard = new Map<string, number[]>();
           for (const v of vectorRanked) {
             if (!hydrated.has(v.dishKey)) {
@@ -1734,7 +1918,7 @@ export class LocalMenuIndex {
             }
           }
 
-          for (const { handle } of pinned) {
+          for (const { handle } of activePinned) {
             const missingIds = missingByShard.get(handle.shardId);
             if (!missingIds || missingIds.length === 0) continue;
             const externalIdCol = handle.hasExternalId
@@ -1778,125 +1962,124 @@ export class LocalMenuIndex {
           vecWallStart,
         );
       }
+
+      return null;
+    };
+
+    // Pin all target shard handles across Step 1 (FTS5), Step 2 (await HyDE/Cohere),
+    // and Step 3 (vector scan + hydration) so concurrent reloadShard() never closes
+    // an in-use DatabaseSync handle mid-query. Acquire inside try/finally so no
+    // synchronous throw can ever leak ShardHandle.inFlight.
+    let unifiedFtsRanked: Array<[string, number]> = [];
+    const pinned: Array<{ slot: ShardSlot; handle: ShardHandle }> = [];
+    try {
+      for (const slot of candidateSlots) {
+        const handle = this.acquireHandle(slot);
+        if (handle) {
+          pinned.push({ slot, handle });
+        }
+      }
+      if (pinned.length === 0) {
+        return emptyResult();
+      }
+      initialPinnedCount = pinned.length;
+      if (pinned.length === 1) {
+        singlePinnedLabel = pinned[0].handle.label;
+      }
+
+      // 1. Stage A FTS5 across all intersecting shards
+      const ftsStart = performance.now();
+      const ftsWallStart = Date.now();
+      for (const { handle } of pinned) {
+        const leg = this.runFtsLegForHandle(
+          handle,
+          {
+            queries: ftsQueries,
+            strictOnlyVariants: curatedVariants,
+            lat: params.lat,
+            lng: params.lng,
+            radiusMiles: params.radiusMiles,
+            poolSize,
+          },
+          hydrated,
+        );
+        perShardFtsRanked.push(leg.rankedDishKeys);
+        totalFtsCount += leg.rankedDishKeys.length;
+        for (const k of leg.exactMatchDishKeys) {
+          exactMatchDishKeys.add(k);
+        }
+      }
+      recordSpan(
+        'tier0.fts',
+        performance.now() - ftsStart,
+        'ok',
+        {
+          radiusMiles: params.radiusMiles,
+          shards: pinned.length,
+          hits: totalFtsCount,
+          exactHits: exactMatchDishKeys.size,
+        },
+        ftsWallStart,
+      );
+
+      // Merge FTS hits across intersecting shards BEFORE deciding L1 short-circuit
+      // so we count distinct exact-match restaurants surviving into the poolSize=50 slice.
+      const unifiedFtsByDish = new Map<string, number>();
+      for (const shardFts of perShardFtsRanked) {
+        for (const [dishKey, bm25Rank] of shardFts) {
+          const prev = unifiedFtsByDish.get(dishKey);
+          if (prev === undefined || bm25Rank < prev) {
+            unifiedFtsByDish.set(dishKey, bm25Rank);
+          }
+        }
+      }
+      unifiedFtsRanked = Array.from(unifiedFtsByDish.entries())
+        .sort((a, b) => {
+          const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
+          const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
+          if (aExact !== bExact) return aExact - bExact;
+          return a[1] - b[1];
+        })
+        .slice(0, poolSize);
+
+      canUseVectors = pinned.some(
+        ({ handle }) =>
+          handle.hasEmbeddingsTable && handle.status.embeddedDishCount > 0,
+      );
+
+      // L1: FTS5 short-circuit gate for dense, non-vibe, hours-only-or-unmodified queries
+      const exactFtsRestaurants = new Set<string>();
+      for (const [dishKey] of unifiedFtsRanked) {
+        if (!exactMatchDishKeys.has(dishKey)) continue;
+        const entry = hydrated.get(dishKey);
+        if (entry) {
+          exactFtsRestaurants.add(
+            formatPlaceLinkKey(entry.shardId, entry.row.restaurant_id),
+          );
+        }
+      }
+      const ftsShortCircuitMin = config.localIndexFtsShortCircuitMin;
+      const shouldShortCircuitVector =
+        ftsShortCircuitMin > 0 &&
+        !isVibe &&
+        !hasNonHoursModifiers &&
+        exactFtsRestaurants.size >= ftsShortCircuitMin;
+
+      if (shouldShortCircuitVector) {
+        ftsShortCircuited = true;
+      } else {
+        const earlyNonFood = await runVectorAndHydrationLeg(pinned);
+        if (earlyNonFood) {
+          return earlyNonFood;
+        }
+      }
     } finally {
       for (const { slot, handle } of pinned) {
         this.releaseHandle(slot, handle);
       }
     }
 
-    // 4. Stage A Reciprocal Rank Fusion (k = 60) -> dedupe top-40 unique dish signatures
-    // Merge FTS hits across intersecting shards by exact-match tier + BM25 rank BEFORE
-    // computing RRF so a lone weak border-shard hit never receives rank #1 (1/61) over
-    // stronger primary-shard matches.
-    const unifiedFtsByDish = new Map<string, number>();
-    for (const shardFts of perShardFtsRanked) {
-      for (const [dishKey, bm25Rank] of shardFts) {
-        const prev = unifiedFtsByDish.get(dishKey);
-        if (prev === undefined || bm25Rank < prev) {
-          unifiedFtsByDish.set(dishKey, bm25Rank);
-        }
-      }
-    }
-    const unifiedFtsRanked = Array.from(unifiedFtsByDish.entries())
-      .sort((a, b) => {
-        const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
-        const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
-        if (aExact !== bExact) return aExact - bExact;
-        return a[1] - b[1];
-      })
-      .slice(0, poolSize);
-
-    const rrfByDish = new Map<
-      string,
-      { rrf: number; vecScore: number | null }
-    >();
-    const exactMatchBonus = !isVibe ? 1 / (rrfK + 1) : 0;
-    for (let i = 0; i < unifiedFtsRanked.length; i++) {
-      const [dishKey] = unifiedFtsRanked[i];
-      const bonus = exactMatchDishKeys.has(dishKey) ? exactMatchBonus : 0;
-      rrfByDish.set(dishKey, {
-        rrf: 1 / (rrfK + i + 1) + bonus,
-        vecScore: null,
-      });
-    }
-    for (let i = 0; i < vectorRanked.length; i++) {
-      const v = vectorRanked[i];
-      const contrib = 1 / (rrfK + i + 1);
-      const existing = rrfByDish.get(v.dishKey);
-      if (existing) {
-        existing.rrf += contrib;
-        existing.vecScore = v.score;
-      } else {
-        rrfByDish.set(v.dishKey, { rrf: contrib, vecScore: v.score });
-      }
-    }
-
-    const rrfCandidates = Array.from(rrfByDish.entries())
-      .map(([dishKey, scores]) => ({
-        dishKey,
-        isStrictAnd: exactMatchDishKeys.has(dishKey),
-        rrf: scores.rrf,
-        vecScore: scores.vecScore,
-        entry: hydrated.get(dishKey),
-      }))
-      .filter(
-        (
-          item,
-        ): item is {
-          dishKey: string;
-          isStrictAnd: boolean;
-          rrf: number;
-          vecScore: number | null;
-          entry: HydratedDishEntry;
-        } => Boolean(item.entry),
-      )
-      .sort((a, b) => {
-        if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
-        const vecDiff = (b.vecScore ?? -1) - (a.vecScore ?? -1);
-        if (Math.abs(vecDiff) > 1e-9) return vecDiff;
-        return a.entry.distMiles - b.entry.distMiles;
-      });
-
-    // Deduplicate Stage A candidates by normalized content signature hash (cap 40 unique signatures)
-    const signatureCandidates = new Map<string, StageBCandidateInput>();
-    const stageARows: Array<{
-      dishKey: string;
-      isStrictAnd: boolean;
-      rrf: number;
-      vecScore: number | null;
-      signatureHash: string;
-      entry: HydratedDishEntry;
-    }> = [];
-
-    for (const item of rrfCandidates) {
-      if (stageARows.length >= maxStageARows) break;
-      const { row } = item.entry;
-      const sigHash = computeDishSignatureHash({
-        rawName: row.raw_name,
-        canonicalName: row.canonical_name,
-        category: row.category,
-        description: row.description,
-      });
-
-      if (!signatureCandidates.has(sigHash)) {
-        if (signatureCandidates.size >= STAGE_B_MAX_SIGNATURES) {
-          continue;
-        }
-        signatureCandidates.set(sigHash, {
-          id: String(signatureCandidates.size + 1),
-          signatureHash: sigHash,
-          rawName: row.raw_name,
-          canonicalName: row.canonical_name,
-          nativeName: row.native_name,
-          category: row.category,
-          description: row.description,
-        });
-      }
-
-      stageARows.push({ ...item, signatureHash: sigHash });
-    }
-
-    // 5. Stage B Listwise LLM Classifier (ONE unified pass across all shards, FAIL-CLOSED)
+    // 4 & 5 & 6. Stage A RRF -> Stage B Listwise LLM Classifier -> Per-restaurant grouping
     const stageBMode: StageBMode = isVibe ? 'vibe' : 'dish';
     const stageBRawQuery = hasSelectedDishes
       ? params.dishes!.join(' or ')
@@ -1930,171 +2113,467 @@ export class LocalMenuIndex {
     let stageBCacheHits = 0;
     let stageBUsed = false;
     let stageBOmissions = 0;
-    let stageBFailedClosed = false;
 
-    const allSigHashes = Array.from(signatureCandidates.keys());
-    if (allSigHashes.length > 0 && stageBQueryKey) {
-      const stageBStart = performance.now();
-      const stageBWallStart = Date.now();
-      const missingAfterLru: string[] = [];
-
-      if (!params.refresh) {
-        for (const sigHash of allSigHashes) {
-          const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
-          const hit = this.getStageBFromLru(lruKey);
-          if (hit) {
-            verdictBySig.set(sigHash, hit);
-            stageBCacheHits += 1;
-            recordCacheLookup('stage_b_verdicts', true);
-          } else {
-            missingAfterLru.push(sigHash);
-          }
-        }
-
-        if (missingAfterLru.length > 0) {
-          const dbHits = await params.cache.getStageBVerdicts(
-            stageBQueryKey,
-            stageBMode,
-            missingAfterLru,
-            STAGE_B_CACHE_TTL_MS,
-          );
-          for (const [sigHash, cached] of dbHits.entries()) {
-            verdictBySig.set(sigHash, cached.verdict);
-            stageBCacheHits += 1;
-            const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
-            this.setStageBInLru(lruKey, {
-              verdict: cached.verdict,
-              createdAt: cached.createdAt,
-            });
-          }
+    const runFusionStageBAndGroup = async (
+      queriedShardCount: number,
+    ): Promise<{
+      dedupedPool: LocalMatchedRestaurant[];
+      totalDishesMatched: number;
+    }> => {
+      const rrfByDish = new Map<
+        string,
+        { rrf: number; vecScore: number | null }
+      >();
+      const exactMatchBonus = !isVibe ? 1 / (rrfK + 1) : 0;
+      for (let i = 0; i < unifiedFtsRanked.length; i++) {
+        const [dishKey] = unifiedFtsRanked[i];
+        const bonus = exactMatchDishKeys.has(dishKey) ? exactMatchBonus : 0;
+        rrfByDish.set(dishKey, {
+          rrf: 1 / (rrfK + i + 1) + bonus,
+          vecScore: null,
+        });
+      }
+      for (let i = 0; i < vectorRanked.length; i++) {
+        const v = vectorRanked[i];
+        const contrib = 1 / (rrfK + i + 1);
+        const existing = rrfByDish.get(v.dishKey);
+        if (existing) {
+          existing.rrf += contrib;
+          existing.vecScore = v.score;
+        } else {
+          rrfByDish.set(v.dishKey, { rrf: contrib, vecScore: v.score });
         }
       }
 
-      const uncachedCandidates: StageBCandidateInput[] = [];
-      for (const [sigHash, cand] of signatureCandidates.entries()) {
-        if (!verdictBySig.has(sigHash)) {
-          uncachedCandidates.push({
-            ...cand,
-            id: String(uncachedCandidates.length + 1),
+      const rrfCandidates = Array.from(rrfByDish.entries())
+        .map(([dishKey, scores]) => ({
+          dishKey,
+          isStrictAnd: exactMatchDishKeys.has(dishKey),
+          rrf: scores.rrf,
+          vecScore: scores.vecScore,
+          entry: hydrated.get(dishKey),
+        }))
+        .filter(
+          (
+            item,
+          ): item is {
+            dishKey: string;
+            isStrictAnd: boolean;
+            rrf: number;
+            vecScore: number | null;
+            entry: HydratedDishEntry;
+          } => Boolean(item.entry),
+        )
+        .sort((a, b) => {
+          if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
+          const vecDiff = (b.vecScore ?? -1) - (a.vecScore ?? -1);
+          if (Math.abs(vecDiff) > 1e-9) return vecDiff;
+          return a.entry.distMiles - b.entry.distMiles;
+        });
+
+      // Deduplicate Stage A candidates by normalized content signature hash (cap 40 unique signatures)
+      const signatureCandidates = new Map<string, StageBCandidateInput>();
+      const stageARows: Array<{
+        dishKey: string;
+        isStrictAnd: boolean;
+        rrf: number;
+        vecScore: number | null;
+        signatureHash: string;
+        entry: HydratedDishEntry;
+      }> = [];
+
+      for (const item of rrfCandidates) {
+        if (stageARows.length >= maxStageARows) break;
+        const { row } = item.entry;
+        const sigHash = computeDishSignatureHash({
+          rawName: row.raw_name,
+          canonicalName: row.canonical_name,
+          category: row.category,
+          description: row.description,
+        });
+
+        if (!signatureCandidates.has(sigHash)) {
+          if (signatureCandidates.size >= STAGE_B_MAX_SIGNATURES) {
+            continue;
+          }
+          signatureCandidates.set(sigHash, {
+            id: String(signatureCandidates.size + 1),
+            signatureHash: sigHash,
+            rawName: row.raw_name,
+            canonicalName: row.canonical_name,
+            nativeName: row.native_name,
+            category: row.category,
+            description: row.description,
           });
         }
+
+        stageARows.push({ ...item, signatureHash: sigHash });
       }
 
-      if (uncachedCandidates.length === 0) {
-        stageBUsed = true;
-        recordSpan(
-          'tier0.stage_b',
-          performance.now() - stageBStart,
-          'cache_hit',
-          { candidates: allSigHashes.length, cacheHits: stageBCacheHits },
-          stageBWallStart,
-        );
-      } else if (!params.skipLlm && !params.signal?.aborted) {
-        let stageBRes: StageBClassifyResult | null = null;
-        try {
-          stageBRes = await this.stageBClassifyFn({
-            rawQuery: stageBRawQuery,
-            baseQuery: stageBBaseQuery,
-            modifiers: stageBModifiers,
-            mode: stageBMode,
-            candidates: uncachedCandidates,
-            signal: params.signal,
-          });
-        } catch (err) {
-          if (!params.signal?.aborted) {
-            console.warn(
-              '[local-menu-index] Stage B classifier threw; failing closed:',
-              err instanceof Error ? err.message : String(err),
-            );
-          }
-          stageBRes = null;
-        }
+      // Stage B Listwise LLM Classifier (ONE unified pass across all shards, FAIL-CLOSED)
+      let stageBFailedClosed = false;
+      const allSigHashes = Array.from(signatureCandidates.keys());
+      if (allSigHashes.length > 0 && stageBQueryKey) {
+        const stageBStart = performance.now();
+        const stageBWallStart = Date.now();
+        const missingAfterLru: string[] = [];
 
-        if (stageBRes && stageBRes.verdicts.size > 0) {
-          usedBedrock = true;
-          stageBUsed = true;
-          const nowMs = Date.now();
-          let appliedCount = 0;
-          const toPersist: Array<{
-            dishSignatureHash: string;
-            verdict: StageBVerdict;
-            modelId: string;
-          }> = [];
-          for (const [sigHash, verdict] of stageBRes.verdicts.entries()) {
-            if (!signatureCandidates.has(sigHash)) continue;
-            verdictBySig.set(sigHash, verdict);
-            appliedCount += 1;
+        if (!params.refresh) {
+          for (const sigHash of allSigHashes) {
+            if (verdictBySig.has(sigHash)) continue;
             const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
-            this.setStageBInLru(lruKey, { verdict, createdAt: nowMs });
-            toPersist.push({
-              dishSignatureHash: sigHash,
-              verdict,
-              modelId: stageBRes.modelId,
-            });
+            const hit = this.getStageBFromLru(lruKey);
+            if (hit) {
+              verdictBySig.set(sigHash, hit);
+              stageBCacheHits += 1;
+              recordCacheLookup('stage_b_verdicts', true);
+            } else {
+              missingAfterLru.push(sigHash);
+            }
           }
-          if (appliedCount < uncachedCandidates.length) {
-            stageBOmissions = uncachedCandidates.length - appliedCount;
-            console.warn(
-              `[local-menu-index] Stage B omitted ${stageBOmissions}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
-            );
-          }
-          if (toPersist.length > 0) {
-            await params.cache.setStageBVerdicts(
+
+          if (missingAfterLru.length > 0) {
+            const dbHits = await params.cache.getStageBVerdicts(
               stageBQueryKey,
               stageBMode,
-              toPersist,
+              missingAfterLru,
+              STAGE_B_CACHE_TTL_MS,
+            );
+            for (const [sigHash, cached] of dbHits.entries()) {
+              verdictBySig.set(sigHash, cached.verdict);
+              stageBCacheHits += 1;
+              const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
+              this.setStageBInLru(lruKey, {
+                verdict: cached.verdict,
+                createdAt: cached.createdAt,
+              });
+            }
+          }
+        }
+
+        const uncachedCandidates: StageBCandidateInput[] = [];
+        for (const [sigHash, cand] of signatureCandidates.entries()) {
+          if (!verdictBySig.has(sigHash)) {
+            uncachedCandidates.push({
+              ...cand,
+              id: String(uncachedCandidates.length + 1),
+            });
+          }
+        }
+
+        if (uncachedCandidates.length === 0) {
+          stageBUsed = true;
+          recordSpan(
+            'tier0.stage_b',
+            performance.now() - stageBStart,
+            'cache_hit',
+            { candidates: allSigHashes.length, cacheHits: stageBCacheHits },
+            stageBWallStart,
+          );
+        } else if (!params.skipLlm && !params.signal?.aborted) {
+          let stageBRes: StageBClassifyResult | null = null;
+          try {
+            stageBRes = await this.stageBClassifyFn({
+              rawQuery: stageBRawQuery,
+              baseQuery: stageBBaseQuery,
+              modifiers: stageBModifiers,
+              mode: stageBMode,
+              candidates: uncachedCandidates,
+              signal: params.signal,
+            });
+          } catch (err) {
+            if (!params.signal?.aborted) {
+              console.warn(
+                '[local-menu-index] Stage B classifier threw; failing closed:',
+                err instanceof Error ? err.message : String(err),
+              );
+            }
+            stageBRes = null;
+          }
+
+          if (stageBRes && stageBRes.verdicts.size > 0) {
+            usedBedrock = true;
+            stageBUsed = true;
+            const nowMs = Date.now();
+            let appliedCount = 0;
+            const toPersist: Array<{
+              dishSignatureHash: string;
+              verdict: StageBVerdict;
+              modelId: string;
+            }> = [];
+            for (const [sigHash, verdict] of stageBRes.verdicts.entries()) {
+              if (!signatureCandidates.has(sigHash)) continue;
+              verdictBySig.set(sigHash, verdict);
+              appliedCount += 1;
+              const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
+              this.setStageBInLru(lruKey, { verdict, createdAt: nowMs });
+              toPersist.push({
+                dishSignatureHash: sigHash,
+                verdict,
+                modelId: stageBRes.modelId,
+              });
+            }
+            if (appliedCount < uncachedCandidates.length) {
+              stageBOmissions += uncachedCandidates.length - appliedCount;
+              console.warn(
+                `[local-menu-index] Stage B omitted ${uncachedCandidates.length - appliedCount}/${uncachedCandidates.length} candidates; applying strict-AND rescue`,
+              );
+            }
+            if (toPersist.length > 0) {
+              await params.cache.setStageBVerdicts(
+                stageBQueryKey,
+                stageBMode,
+                toPersist,
+              );
+            }
+            recordSpan(
+              'tier0.stage_b',
+              performance.now() - stageBStart,
+              'ok',
+              {
+                candidates: allSigHashes.length,
+                uncached: uncachedCandidates.length,
+                omitted: stageBOmissions,
+                modelId: stageBRes.modelId,
+              },
+              stageBWallStart,
+            );
+          } else {
+            stageBUsed = false;
+            stageBFailedClosed = !params.signal?.aborted;
+            recordSpan(
+              'tier0.stage_b',
+              performance.now() - stageBStart,
+              params.signal?.aborted ? 'aborted' : 'error',
+              {
+                candidates: allSigHashes.length,
+                uncached: uncachedCandidates.length,
+                failedClosed: stageBFailedClosed,
+              },
+              stageBWallStart,
             );
           }
-          recordSpan(
-            'tier0.stage_b',
-            performance.now() - stageBStart,
-            'ok',
-            {
-              candidates: allSigHashes.length,
-              uncached: uncachedCandidates.length,
-              omitted: stageBOmissions,
-              modelId: stageBRes.modelId,
-            },
-            stageBWallStart,
-          );
         } else {
+          // skipLlm: true or aborted with uncached candidates -> fail closed
           stageBUsed = false;
           stageBFailedClosed = !params.signal?.aborted;
-          recordSpan(
-            'tier0.stage_b',
-            performance.now() - stageBStart,
-            params.signal?.aborted ? 'aborted' : 'error',
-            {
-              candidates: allSigHashes.length,
-              uncached: uncachedCandidates.length,
-              failedClosed: stageBFailedClosed,
-            },
-            stageBWallStart,
-          );
         }
-      } else {
-        // skipLlm: true or aborted with uncached candidates -> fail closed
-        stageBUsed = false;
-        stageBFailedClosed = !params.signal?.aborted;
+
+        let exactVerdicts = 0;
+        let similarVerdicts = 0;
+        let rejectVerdicts = 0;
+        for (const v of verdictBySig.values()) {
+          if (v === 'exact') exactVerdicts += 1;
+          else if (v === 'similar') similarVerdicts += 1;
+          else rejectVerdicts += 1;
+        }
+        recordStageBMetrics({
+          candidates: allSigHashes.length,
+          cacheHits: stageBCacheHits,
+          exact: exactVerdicts,
+          similar: similarVerdicts,
+          reject: rejectVerdicts,
+          omitted: stageBOmissions,
+          failedClosed: stageBFailedClosed,
+        });
       }
 
-      let exactVerdicts = 0;
-      let similarVerdicts = 0;
-      let rejectVerdicts = 0;
-      for (const v of verdictBySig.values()) {
-        if (v === 'exact') exactVerdicts += 1;
-        else if (v === 'similar') similarVerdicts += 1;
-        else rejectVerdicts += 1;
+      // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
+      // while rescuing unjudged Pass 1A/1B strict-AND matches on full or partial Stage B misses)
+      type ClassifiedDishRow = (typeof stageARows)[number] & {
+        verdict: 'exact' | 'similar';
+      };
+      const classifiedDishes: ClassifiedDishRow[] = [];
+      for (const item of stageARows) {
+        const known = verdictBySig.get(item.signatureHash);
+        const verdict: StageBVerdict = known
+          ? known
+          : !isVibe && item.isStrictAnd
+            ? 'exact'
+            : 'reject';
+        if (verdict === 'exact' || verdict === 'similar') {
+          classifiedDishes.push({ ...item, verdict });
+        }
       }
-      recordStageBMetrics({
-        candidates: allSigHashes.length,
-        cacheHits: stageBCacheHits,
-        exact: exactVerdicts,
-        similar: similarVerdicts,
-        reject: rejectVerdicts,
-        omitted: stageBOmissions,
-        failedClosed: stageBFailedClosed,
+
+      // Per-restaurant grouping keyed by composite `${shardId}:${restaurant_id}`
+      interface RestaurantBucket {
+        shardId: string;
+        baseRow: RawJoinedDishRow;
+        distMiles: number;
+        exactItems: ClassifiedDishRow[];
+        similarItems: ClassifiedDishRow[];
+      }
+      const buckets = new Map<string, RestaurantBucket>();
+
+      for (const item of classifiedDishes) {
+        const { shardId, row, distMiles } = item.entry;
+        if (row.lat === null || row.lng === null) continue;
+        const restKey = formatPlaceLinkKey(shardId, row.restaurant_id);
+        let bucket = buckets.get(restKey);
+        if (!bucket) {
+          bucket = {
+            shardId,
+            baseRow: row,
+            distMiles,
+            exactItems: [],
+            similarItems: [],
+          };
+          buckets.set(restKey, bucket);
+        }
+        if (item.verdict === 'exact') {
+          bucket.exactItems.push(item);
+        } else {
+          bucket.similarItems.push(item);
+        }
+      }
+
+      const restaurantPool: LocalMatchedRestaurant[] = [];
+      for (const bucket of buckets.values()) {
+        const hasExact = bucket.exactItems.length > 0;
+        const winningItems = hasExact ? bucket.exactItems : bucket.similarItems;
+        if (winningItems.length === 0) continue;
+
+        const matchTier: 'confirmed_menu' | 'similar_dish' = hasExact
+          ? 'confirmed_menu'
+          : 'similar_dish';
+        const seenDishKeys = new Set<string>();
+        const matchedDishes: MatchedMenuDish[] = [];
+        const clusterLabels = new Map<string, string>();
+        let bestRrfScore = -Infinity;
+        let bestVectorScore: number | null = null;
+
+        for (const item of winningItems) {
+          if (item.rrf > bestRrfScore) bestRrfScore = item.rrf;
+          if (
+            item.vecScore !== null &&
+            (bestVectorScore === null || item.vecScore > bestVectorScore)
+          ) {
+            bestVectorScore = item.vecScore;
+          }
+          const { row } = item.entry;
+          const { clusterKey, displayLabel } = buildDishCluster(row);
+          const dishKeys = Array.from(
+            new Set(
+              [
+                canonicalKey(row.raw_name),
+                canonicalKey(row.canonical_name),
+                row.native_name ? canonicalKey(row.native_name) : '',
+              ].filter(Boolean),
+            ),
+          );
+          const isDuplicate = dishKeys.some((k) => seenDishKeys.has(k));
+          if (matchedDishes.length < 3 && !isDuplicate) {
+            for (const k of dishKeys) seenDishKeys.add(k);
+            matchedDishes.push({
+              dishId: row.dish_id,
+              name: row.raw_name,
+              canonicalName: row.canonical_name,
+              nativeName: row.native_name,
+              price: row.price_raw,
+              description: row.description,
+              sourceUrl: row.source_url,
+              clusterKey,
+            });
+            if (!clusterLabels.has(clusterKey)) {
+              clusterLabels.set(clusterKey, displayLabel);
+            }
+          }
+        }
+
+        if (matchedDishes.length === 0) continue;
+        const { shardId, baseRow, distMiles } = bucket;
+        const restaurantKey = formatPlaceLinkKey(shardId, baseRow.restaurant_id);
+        restaurantPool.push({
+          shardId,
+          restaurantKey,
+          externalId: baseRow.external_id ?? null,
+          restaurantId: baseRow.restaurant_id,
+          placeId: `local:${shardId}:${baseRow.restaurant_id}`,
+          matchTier,
+          name: baseRow.restaurant_name,
+          address: baseRow.address,
+          city: formatCityTitle(baseRow.city),
+          postalCode: baseRow.postal_code,
+          lat: baseRow.lat!,
+          lng: baseRow.lng!,
+          phone: baseRow.phone,
+          websiteUrl: baseRow.website_url,
+          sourceType: baseRow.source_type,
+          distanceMiles: distMiles,
+          bestRrfScore,
+          bestVectorScore,
+          matchedDishes,
+          clusterLabels,
+        });
+      }
+
+      // Order `confirmed_menu` restaurants strictly ahead of `similar_dish` restaurants
+      restaurantPool.sort((a, b) => {
+        if (a.matchTier !== b.matchTier) {
+          return a.matchTier === 'confirmed_menu' ? -1 : 1;
+        }
+        const scoreA =
+          a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
+        const scoreB =
+          b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
+        if (Math.abs(scoreB - scoreA) > 1e-6) return scoreB - scoreA;
+        return a.distanceMiles - b.distanceMiles;
       });
+
+      // Deduplicate cross-shard border duplicates (when >= 2 shards were queried)
+      const dedupedPool: LocalMatchedRestaurant[] =
+        queriedShardCount >= 2
+          ? deduplicateCrossShardRestaurants(restaurantPool)
+          : restaurantPool;
+
+      return { dedupedPool, totalDishesMatched: classifiedDishes.length };
+    };
+
+    let grouped = await runFusionStageBAndGroup(initialPinnedCount);
+
+    // L1 Stage B fallback: if FTS short-circuit skipped vector search and Stage B rejected
+    // enough candidates to drop confirmed matches below minMatches, re-acquire handles cleanly
+    // and fall back to vector search.
+    const fallbackMinMatches =
+      params.minMatchesForBucket ?? config.localIndexMinMatches;
+    const preBucketConfirmedCount = grouped.dedupedPool.filter(
+      (r) => r.matchTier === 'confirmed_menu',
+    ).length;
+
+    if (
+      ftsShortCircuited &&
+      preBucketConfirmedCount < fallbackMinMatches &&
+      canUseVectors &&
+      embedQueryText &&
+      !params.signal?.aborted
+    ) {
+      const fallbackPinned: Array<{ slot: ShardSlot; handle: ShardHandle }> = [];
+      let earlyNonFood: LocalSearchResult | null = null;
+      try {
+        for (const slot of candidateSlots) {
+          const handle = this.acquireHandle(slot);
+          if (handle) {
+            fallbackPinned.push({ slot, handle });
+          }
+        }
+        if (fallbackPinned.length > 0) {
+          ftsShortCircuited = false;
+          earlyNonFood = await runVectorAndHydrationLeg(fallbackPinned);
+        }
+      } finally {
+        for (const { slot, handle } of fallbackPinned) {
+          this.releaseHandle(slot, handle);
+        }
+      }
+      if (earlyNonFood) {
+        return earlyNonFood;
+      }
+      if (fallbackPinned.length > 0) {
+        grouped = await runFusionStageBAndGroup(
+          Math.max(initialPinnedCount, fallbackPinned.length),
+        );
+      }
     }
 
     recordTier0Signals({
@@ -2104,156 +2583,35 @@ export class LocalMenuIndex {
       localIndexMs: performance.now() - start,
     });
 
-    // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
-    // while rescuing unjudged Pass 1A/1B strict-AND matches on full or partial Stage B misses)
-    type ClassifiedDishRow = (typeof stageARows)[number] & {
-      verdict: 'exact' | 'similar';
-    };
-    const classifiedDishes: ClassifiedDishRow[] = [];
-    for (const item of stageARows) {
-      const known = verdictBySig.get(item.signatureHash);
-      const verdict: StageBVerdict = known
-        ? known
-        : !isVibe && item.isStrictAnd
-          ? 'exact'
-          : 'reject';
-      if (verdict === 'exact' || verdict === 'similar') {
-        classifiedDishes.push({ ...item, verdict });
-      }
-    }
-
-    // 6. Per-restaurant grouping keyed by composite `${shardId}:${restaurant_id}`
-    interface RestaurantBucket {
-      shardId: string;
-      baseRow: RawJoinedDishRow;
-      distMiles: number;
-      exactItems: ClassifiedDishRow[];
-      similarItems: ClassifiedDishRow[];
-    }
-    const buckets = new Map<string, RestaurantBucket>();
-
-    for (const item of classifiedDishes) {
-      const { shardId, row, distMiles } = item.entry;
-      if (row.lat === null || row.lng === null) continue;
-      const restKey = formatPlaceLinkKey(shardId, row.restaurant_id);
-      let bucket = buckets.get(restKey);
-      if (!bucket) {
-        bucket = {
-          shardId,
-          baseRow: row,
-          distMiles,
-          exactItems: [],
-          similarItems: [],
-        };
-        buckets.set(restKey, bucket);
-      }
-      if (item.verdict === 'exact') {
-        bucket.exactItems.push(item);
-      } else {
-        bucket.similarItems.push(item);
-      }
-    }
-
-    const restaurantPool: LocalMatchedRestaurant[] = [];
-    for (const bucket of buckets.values()) {
-      const hasExact = bucket.exactItems.length > 0;
-      const winningItems = hasExact ? bucket.exactItems : bucket.similarItems;
-      if (winningItems.length === 0) continue;
-
-      const matchTier: 'confirmed_menu' | 'similar_dish' = hasExact
-        ? 'confirmed_menu'
-        : 'similar_dish';
-      const seenDishKeys = new Set<string>();
-      const matchedDishes: MatchedMenuDish[] = [];
-      const clusterLabels = new Map<string, string>();
-      let bestRrfScore = -Infinity;
-      let bestVectorScore: number | null = null;
-
-      for (const item of winningItems) {
-        if (item.rrf > bestRrfScore) bestRrfScore = item.rrf;
-        if (
-          item.vecScore !== null &&
-          (bestVectorScore === null || item.vecScore > bestVectorScore)
-        ) {
-          bestVectorScore = item.vecScore;
-        }
-        const { row } = item.entry;
-        const { clusterKey, displayLabel } = buildDishCluster(row);
-        const dishKeys = Array.from(
-          new Set(
-            [
-              canonicalKey(row.raw_name),
-              canonicalKey(row.canonical_name),
-              row.native_name ? canonicalKey(row.native_name) : '',
-            ].filter(Boolean),
+    // L7a: Pre-slice radius bucketing on dedupedPool BEFORE .slice(0, maxRestaurants)
+    let effectiveRadiusMiles = params.radiusMiles;
+    let bucketedPool = grouped.dedupedPool;
+    if (params.radiusBucketSteps && params.radiusBucketSteps.length > 0) {
+      const minMatchesForBucket =
+        params.minMatchesForBucket ?? config.localIndexMinMatches;
+      const sortedSteps = Array.from(
+        new Set(
+          params.radiusBucketSteps.filter(
+            (s) => Number.isFinite(s) && s > 0 && s <= params.radiusMiles,
           ),
-        );
-        const isDuplicate = dishKeys.some((k) => seenDishKeys.has(k));
-        if (matchedDishes.length < 3 && !isDuplicate) {
-          for (const k of dishKeys) seenDishKeys.add(k);
-          matchedDishes.push({
-            dishId: row.dish_id,
-            name: row.raw_name,
-            canonicalName: row.canonical_name,
-            nativeName: row.native_name,
-            price: row.price_raw,
-            description: row.description,
-            sourceUrl: row.source_url,
-            clusterKey,
-          });
-          if (!clusterLabels.has(clusterKey)) {
-            clusterLabels.set(clusterKey, displayLabel);
-          }
+        ),
+      ).sort((a, b) => a - b);
+
+      for (const stepRadius of sortedSteps) {
+        const confirmedInStep = grouped.dedupedPool.filter(
+          (r) => r.matchTier === 'confirmed_menu' && r.distanceMiles <= stepRadius,
+        ).length;
+        if (confirmedInStep >= minMatchesForBucket) {
+          effectiveRadiusMiles = stepRadius;
+          bucketedPool = grouped.dedupedPool.filter(
+            (r) => r.distanceMiles <= stepRadius,
+          );
+          break;
         }
       }
-
-      if (matchedDishes.length === 0) continue;
-      const { shardId, baseRow, distMiles } = bucket;
-      const restaurantKey = formatPlaceLinkKey(shardId, baseRow.restaurant_id);
-      restaurantPool.push({
-        shardId,
-        restaurantKey,
-        externalId: baseRow.external_id ?? null,
-        restaurantId: baseRow.restaurant_id,
-        placeId: `local:${shardId}:${baseRow.restaurant_id}`,
-        matchTier,
-        name: baseRow.restaurant_name,
-        address: baseRow.address,
-        city: formatCityTitle(baseRow.city),
-        postalCode: baseRow.postal_code,
-        lat: baseRow.lat!,
-        lng: baseRow.lng!,
-        phone: baseRow.phone,
-        websiteUrl: baseRow.website_url,
-        sourceType: baseRow.source_type,
-        distanceMiles: distMiles,
-        bestRrfScore,
-        bestVectorScore,
-        matchedDishes,
-        clusterLabels,
-      });
     }
 
-    // Order `confirmed_menu` restaurants strictly ahead of `similar_dish` restaurants
-    restaurantPool.sort((a, b) => {
-      if (a.matchTier !== b.matchTier) {
-        return a.matchTier === 'confirmed_menu' ? -1 : 1;
-      }
-      const scoreA =
-        a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
-      const scoreB =
-        b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
-      if (Math.abs(scoreB - scoreA) > 1e-6) return scoreB - scoreA;
-      return a.distanceMiles - b.distanceMiles;
-    });
-
-    // Deduplicate cross-shard border duplicates (when >= 2 shards were queried)
-    const dedupedPool: LocalMatchedRestaurant[] =
-      pinned.length >= 2
-        ? deduplicateCrossShardRestaurants(restaurantPool)
-        : restaurantPool;
-
-    const rankedRestaurants = dedupedPool.slice(0, maxRestaurants);
+    const rankedRestaurants = bucketedPool.slice(0, maxRestaurants);
 
     const confirmedRestaurantCount = rankedRestaurants.filter(
       (r) => r.matchTier === 'confirmed_menu',
@@ -2262,6 +2620,7 @@ export class LocalMenuIndex {
       (r) => r.matchTier === 'similar_dish',
     ).length;
 
+    // Rebuild grounded dish chips strictly from the trimmed & sliced rankedRestaurants
     const chips = buildGroundedDishChips(rankedRestaurants);
 
     const contributingShardIds = Array.from(
@@ -2276,8 +2635,8 @@ export class LocalMenuIndex {
       indexLabel =
         this.shards.get(contributingShardIds[0])?.config.label ??
         inferShardLabel(contributingShardIds[0]);
-    } else if (contributingShardIds.length === 0 && pinned.length === 1) {
-      indexLabel = pinned[0].handle.label;
+    } else if (contributingShardIds.length === 0 && singlePinnedLabel) {
+      indexLabel = singlePinnedLabel;
     }
 
     return {
@@ -2290,14 +2649,236 @@ export class LocalMenuIndex {
       hydeCacheHit,
       usedVector,
       usedBedrock,
-      totalDishesMatched: classifiedDishes.length,
+      totalDishesMatched: grouped.totalDishesMatched,
       confirmedRestaurantCount,
       similarRestaurantCount,
       stageBCacheHits,
       stageBUsed,
       stageBOmissions,
       elapsedMs: Math.round((performance.now() - start) * 100) / 100,
+      effectiveRadiusMiles,
+      ftsShortCircuited,
+      vectorScanCapped,
+      scannedRestaurantKeys: scanState
+        ? scanState.scannedRestaurantKeys
+        : localScannedRestaurantKeys,
+      rawFtsMatchCount: totalFtsCount,
     };
+  }
+
+  /**
+   * Authoritative restaurant metadata lookup by `<shardId>:<restaurantId>` keys
+   * for on-demand Google Places hydration (`POST /api/places/hydrate`).
+   */
+  public getRestaurantsByKeys(keys: string[]): HydratableLocalRestaurant[] {
+    if (!this.statusCache.enabled || keys.length === 0) return [];
+
+    const parsedOrder: Array<{
+      key: string;
+      shardId: string;
+      restaurantId: number;
+    }> = [];
+    const seenKeys = new Set<string>();
+    const idsByShard = new Map<string, number[]>();
+
+    for (const rawKey of keys) {
+      const m = /^([a-z0-9_-]+):(\d+)$/i.exec(rawKey.trim());
+      if (!m) continue;
+      const shardId = m[1].toLowerCase();
+      const restaurantId = Number.parseInt(m[2], 10);
+      if (!Number.isSafeInteger(restaurantId) || restaurantId <= 0) continue;
+      const canonical = formatPlaceLinkKey(shardId, restaurantId);
+      if (seenKeys.has(canonical)) continue;
+      seenKeys.add(canonical);
+      parsedOrder.push({ key: canonical, shardId, restaurantId });
+      const list = idsByShard.get(shardId) ?? [];
+      list.push(restaurantId);
+      idsByShard.set(shardId, list);
+    }
+
+    const foundByKey = new Map<string, HydratableLocalRestaurant>();
+    for (const [shardId, ids] of idsByShard.entries()) {
+      const slot = this.shards.get(shardId);
+      if (!slot) continue;
+      const handle = this.acquireHandle(slot);
+      if (!handle) continue;
+      try {
+        const cuisineCol = handle.hasCuisine
+          ? 'cuisine'
+          : 'NULL AS cuisine';
+        const rows = handle.db
+          .prepare(
+            `SELECT id, name, address, city, lat, lng, phone, website_url, ${cuisineCol}
+             FROM restaurants
+             WHERE id IN (${ids.map(() => '?').join(',')})`,
+          )
+          .all(...ids) as Array<{
+          id: number;
+          name: string;
+          address: string;
+          city: string;
+          lat: number | null;
+          lng: number | null;
+          phone: string | null;
+          website_url: string | null;
+          cuisine: string | null;
+        }>;
+
+        for (const row of rows) {
+          if (
+            row.lat === null ||
+            row.lng === null ||
+            !Number.isFinite(row.lat) ||
+            !Number.isFinite(row.lng)
+          ) {
+            continue;
+          }
+          const restaurantKey = formatPlaceLinkKey(shardId, row.id);
+          foundByKey.set(restaurantKey, {
+            restaurantKey,
+            shardId,
+            restaurantId: row.id,
+            placeId: `local:${shardId}:${row.id}`,
+            name: row.name,
+            address: row.address ?? '',
+            city: formatCityTitle(row.city ?? ''),
+            lat: row.lat,
+            lng: row.lng,
+            phone: row.phone ?? null,
+            website: row.website_url ?? null,
+            cuisine: row.cuisine ?? null,
+          });
+        }
+      } finally {
+        this.releaseHandle(slot, handle);
+      }
+    }
+
+    const ordered: HydratableLocalRestaurant[] = [];
+    for (const item of parsedOrder) {
+      const hit = foundByKey.get(item.key);
+      if (hit) ordered.push(hit);
+    }
+    return ordered;
+  }
+
+  /**
+   * Returns main-dish counts (`is_addon = 0`) keyed by `<shardId>:<restaurantId>`
+   * for L7c live-fallback skip checks.
+   */
+  public getIndexedDishCountsByKeys(keys: string[]): Map<string, number> {
+    const counts = new Map<string, number>();
+    if (!this.statusCache.enabled || keys.length === 0) return counts;
+
+    const idsByShard = new Map<string, Set<number>>();
+    for (const rawKey of keys) {
+      const m = /^([a-z0-9_-]+):(\d+)$/i.exec(rawKey.trim());
+      if (!m) continue;
+      const shardId = m[1].toLowerCase();
+      const restaurantId = Number.parseInt(m[2], 10);
+      if (!Number.isSafeInteger(restaurantId) || restaurantId <= 0) continue;
+      const set = idsByShard.get(shardId) ?? new Set<number>();
+      set.add(restaurantId);
+      idsByShard.set(shardId, set);
+    }
+
+    for (const [shardId, idSet] of idsByShard.entries()) {
+      const ids = Array.from(idSet);
+      const slot = this.shards.get(shardId);
+      if (!slot || ids.length === 0) continue;
+      const handle = this.acquireHandle(slot);
+      if (!handle) continue;
+      try {
+        const rows = handle.db
+          .prepare(
+            `SELECT restaurant_id, COUNT(*) AS cnt
+             FROM dishes
+             WHERE restaurant_id IN (${ids.map(() => '?').join(',')})
+               AND is_addon = 0
+             GROUP BY restaurant_id`,
+          )
+          .all(...ids) as Array<{ restaurant_id: number; cnt: number }>;
+        for (const row of rows) {
+          counts.set(formatPlaceLinkKey(shardId, row.restaurant_id), row.cnt);
+        }
+      } finally {
+        this.releaseHandle(slot, handle);
+      }
+    }
+
+    return counts;
+  }
+
+  /**
+   * Finds indexed restaurant keys within `radiusMiles` of `(lat, lng)` whose name
+   * matches `name` via Jaccard token overlap (with 1-token generic stop-name guard)
+   * and whose indexed menu contains at least `minDishes` main dishes (`is_addon = 0`).
+   */
+  public findIndexedRestaurantKeysNear(
+    lat: number,
+    lng: number,
+    name: string,
+    radiusMiles = 0.05,
+    minDishes = 1,
+  ): string[] {
+    if (
+      !this.statusCache.enabled ||
+      !Number.isFinite(lat) ||
+      !Number.isFinite(lng) ||
+      !name.trim()
+    ) {
+      return [];
+    }
+
+    const effectiveRadius = Math.max(0.005, radiusMiles);
+    const effectiveMinDishes = Math.max(1, Math.floor(minDishes));
+    const box = circleToBoundingBox(lat, lng, effectiveRadius, 1.05, 0.005);
+    const matchedKeys: string[] = [];
+
+    for (const slot of this.shards.values()) {
+      const bounds = slot.active?.status.bounds;
+      if (!slot.active || !bounds || !boxIntersectsBounds(box, bounds)) {
+        continue;
+      }
+      const handle = this.acquireHandle(slot);
+      if (!handle) continue;
+      try {
+        const rows = handle.db
+          .prepare(
+            `SELECT r.id, r.name, r.lat, r.lng,
+                    (SELECT COUNT(*) FROM dishes d WHERE d.restaurant_id = r.id AND +d.is_addon = 0) AS dish_cnt
+             FROM restaurants r
+             WHERE r.lat IS NOT NULL AND r.lng IS NOT NULL
+               AND r.lat BETWEEN ? AND ?
+               AND r.lng BETWEEN ? AND ?`,
+          )
+          .all(
+            box.low.latitude,
+            box.high.latitude,
+            box.low.longitude,
+            box.high.longitude,
+          ) as Array<{
+          id: number;
+          name: string;
+          lat: number;
+          lng: number;
+          dish_cnt: number;
+        }>;
+
+        for (const row of rows) {
+          if (row.dish_cnt < effectiveMinDishes) continue;
+          const dist = haversineMiles(lat, lng, row.lat, row.lng);
+          if (dist > effectiveRadius) continue;
+          if (jaccardNameOverlapForGeoMatch(name, row.name) >= 0.5) {
+            matchedKeys.push(formatPlaceLinkKey(handle.shardId, row.id));
+          }
+        }
+      } finally {
+        this.releaseHandle(slot, handle);
+      }
+    }
+
+    return matchedKeys;
   }
 
   public close(): void {

@@ -1,5 +1,10 @@
+import { useCallback, useEffect, useRef } from 'react';
 import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
 import type { DishExpansion, VerifiedRestaurant } from '../../../shared/types';
+import {
+  createScrollArmedHydrationObserver,
+  type ScrollArmedHydrationController,
+} from '../utils/placesHydration';
 import { RestaurantCard } from './RestaurantCard';
 
 interface ResultListProps {
@@ -10,6 +15,8 @@ interface ResultListProps {
   selectedPlaceId: string | null;
   activeDishChipId?: string | null;
   searchId?: string | null;
+  hydratingKeys?: ReadonlySet<string>;
+  onHydrateKeys?: (keys: string[]) => void;
   onSelectPlace: (placeId: string) => void;
   showUnverified: boolean;
   onToggleUnverified: () => void;
@@ -29,6 +36,8 @@ export function ResultList({
   selectedPlaceId,
   activeDishChipId = null,
   searchId = null,
+  hydratingKeys,
+  onHydrateKeys,
   onSelectPlace,
   showUnverified,
   onToggleUnverified,
@@ -41,6 +50,48 @@ export function ResultList({
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
   const showSimilarSection = similar.length > 0;
+
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<ScrollArmedHydrationController | null>(null);
+  const observedElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const onHydrateKeysRef = useRef(onHydrateKeys);
+  onHydrateKeysRef.current = onHydrateKeys;
+
+  // StrictMode-safe scroll-armed IntersectionObserver (rootMargin: '0px', 150ms debounce, max 6 keys/batch)
+  useEffect(() => {
+    const scrollHost =
+      (containerRef.current?.closest('.clippings-side') as HTMLElement | null) ??
+      null;
+    const controller = createScrollArmedHydrationObserver({
+      onHydrateKeys: (keys) => onHydrateKeysRef.current?.(keys),
+      scrollHost,
+    });
+    controllerRef.current = controller;
+
+    for (const [key, el] of observedElsRef.current.entries()) {
+      controller.observe(key, el);
+    }
+
+    return () => {
+      controller.destroy();
+      controllerRef.current = null;
+    };
+  }, [searchId]);
+
+  const makeCardRef = useCallback(
+    (restaurant: VerifiedRestaurant) => (el: HTMLElement | null) => {
+      const key = restaurant.indexerRestaurantKey;
+      if (!key) return;
+      if (el && restaurant.placesHydrated === false) {
+        observedElsRef.current.set(key, el);
+        controllerRef.current?.observe(key, el);
+      } else {
+        observedElsRef.current.delete(key);
+        controllerRef.current?.unobserve(key);
+      }
+    },
+    [],
+  );
 
   if (!hasSearched) {
     return (
@@ -70,7 +121,7 @@ export function ResultList({
 
   if (!loading && verified.length === 0 && similar.length === 0) {
     return (
-      <div className="status-stack">
+      <div className="status-stack" ref={containerRef}>
         <div className="empty-state">
           <h2>No verified matches inside this circle</h2>
           <p>
@@ -95,13 +146,18 @@ export function ResultList({
               <div className="clippings-grid">
                 {unverified.map((r, idx) => (
                   <RestaurantCard
-                    key={r.placeId}
+                    key={r.indexerRestaurantKey ?? r.placeId}
                     restaurant={r}
                     rank={idx + 1}
                     searchId={searchId}
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
+                    isHydrating={Boolean(
+                      r.indexerRestaurantKey &&
+                        hydratingKeys?.has(r.indexerRestaurantKey),
+                    )}
+                    cardRef={makeCardRef(r)}
                     onSelect={onSelectPlace}
                   />
                 ))}
@@ -114,18 +170,23 @@ export function ResultList({
   }
 
   return (
-    <div className="status-stack">
+    <div className="status-stack" ref={containerRef}>
       {verified.length > 0 && (
         <div className="clippings-grid">
           {verified.map((r, idx) => (
             <RestaurantCard
-              key={r.placeId}
+              key={r.indexerRestaurantKey ?? r.placeId}
               restaurant={r}
               rank={idx + 1}
               searchId={searchId}
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
+              isHydrating={Boolean(
+                r.indexerRestaurantKey &&
+                  hydratingKeys?.has(r.indexerRestaurantKey),
+              )}
+              cardRef={makeCardRef(r)}
               onSelect={onSelectPlace}
             />
           ))}
@@ -141,13 +202,18 @@ export function ResultList({
           <div className="clippings-grid">
             {similar.map((r, idx) => (
               <RestaurantCard
-                key={r.placeId}
+                key={r.indexerRestaurantKey ?? r.placeId}
                 restaurant={r}
                 rank={verified.length + idx + 1}
                 searchId={searchId}
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
+                isHydrating={Boolean(
+                  r.indexerRestaurantKey &&
+                    hydratingKeys?.has(r.indexerRestaurantKey),
+                )}
+                cardRef={makeCardRef(r)}
                 onSelect={onSelectPlace}
               />
             ))}
@@ -191,12 +257,18 @@ export function ResultList({
             <div className="clippings-grid">
               {unverified.map((r, idx) => (
                 <RestaurantCard
-                  key={r.placeId}
+                  key={r.indexerRestaurantKey ?? r.placeId}
                   restaurant={r}
                   rank={verified.length + similar.length + idx + 1}
                   searchId={searchId}
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
+                  activeDishChipId={activeDishChipId}
+                  isHydrating={Boolean(
+                    r.indexerRestaurantKey &&
+                      hydratingKeys?.has(r.indexerRestaurantKey),
+                  )}
+                  cardRef={makeCardRef(r)}
                   onSelect={onSelectPlace}
                 />
               ))}
