@@ -25,6 +25,7 @@ import {
   detectVegetarianContext,
   evaluateDietaryMismatch,
   parseDietaryTags,
+  queryImpliesAnimalProtein,
   queryRequestsVegetarianOrVegan,
   type DietaryAlignment,
   type DietaryMismatchEvaluation,
@@ -1506,6 +1507,9 @@ export class LocalMenuIndex {
           ? hoursStrippedQuery
           : extracted.baseQuery;
       const normEmbedQuery = normalizeText(embedQueryText);
+      const embedVegSuffix = queryRequestsVegetarianOrVegan(embedQueryText)
+        ? '::vegintent1'
+        : '';
 
       const canUseVectors = pinned.some(
         ({ handle }) =>
@@ -1513,7 +1517,7 @@ export class LocalMenuIndex {
       );
       needsHyde = isVibe || totalFtsCount < 5;
       const literalPrefix = params.literal ? 'literal::' : '';
-      const cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
+      const cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}${embedVegSuffix}`;
 
       if (canUseVectors && embedQueryText && !params.signal?.aborted) {
         if (!params.refresh) {
@@ -2055,22 +2059,27 @@ export class LocalMenuIndex {
                   .filter((t) => t.length >= 2),
               ),
             );
-            const tokens = Array.from(
-              new Set(
-                phrases
-                  .flatMap((p) => p.split(/\s+/))
-                  .filter(
-                    (tok) => tok.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(tok),
+            const phraseTokenSets = phrases
+              .map((ph) =>
+                Array.from(
+                  new Set(
+                    ph
+                      .split(/\s+/)
+                      .filter(
+                        (tok) =>
+                          tok.length >= 2 && !LOCAL_FTS_STOP_WORDS.has(tok),
+                      ),
                   ),
-              ),
-            );
+                ),
+              )
+              .filter((toks) => toks.length > 0);
             return {
               rawQuery: dishQuery,
               baseQuery: baseQ,
               modifiers: mod.modifiers,
               variants,
               phrases,
-              tokens,
+              phraseTokenSets,
             };
           })
         : null;
@@ -2100,15 +2109,44 @@ export class LocalMenuIndex {
           .join(' '),
       );
       const candTokenSet = new Set(candText.split(/\s+/).filter(Boolean));
+      const matchesPhrase = (ph: string): boolean =>
+        ph.includes(' ') ? candText.includes(ph) : candTokenSet.has(ph);
 
-      const matchedProfiles = selectedDishProfiles.filter((p) => {
-        if (p.phrases.some((ph) => candText.includes(ph))) return true;
-        const overlap = p.tokens.filter((tok) => candTokenSet.has(tok)).length;
-        return p.tokens.length > 0 && overlap * 2 >= p.tokens.length;
+      const scoredProfiles = selectedDishProfiles.map((p) => {
+        if (p.phrases.some(matchesPhrase)) {
+          return { profile: p, score: 2 };
+        }
+        let bestRatio = 0;
+        let bestHits = 0;
+        for (const phraseToks of p.phraseTokenSets) {
+          const hits = phraseToks.filter((tok) => candTokenSet.has(tok)).length;
+          if (hits === 0) continue;
+          const ratio = hits / phraseToks.length;
+          if (ratio > bestRatio || (ratio === bestRatio && hits > bestHits)) {
+            bestRatio = ratio;
+            bestHits = hits;
+          }
+        }
+        const score = bestRatio >= 0.5 && bestHits >= 1 ? bestRatio : 0;
+        return { profile: p, score };
       });
 
-      const profilesToEval =
-        matchedProfiles.length > 0 ? matchedProfiles : selectedDishProfiles;
+      const maxScore = Math.max(0, ...scoredProfiles.map((s) => s.score));
+      let profilesToEval =
+        maxScore > 0
+          ? scoredProfiles
+              .filter((s) => s.score >= maxScore - 1e-9)
+              .map((s) => s.profile)
+          : selectedDishProfiles;
+
+      if (maxScore === 0 && queryImpliesAnimalProtein(candText)) {
+        const proteinProfiles = selectedDishProfiles.filter((p) =>
+          queryImpliesAnimalProtein(p.rawQuery, p.baseQuery, p.variants),
+        );
+        if (proteinProfiles.length > 0) {
+          profilesToEval = proteinProfiles;
+        }
+      }
 
       let bestEval: DietaryMismatchEvaluation | null = null;
       for (const p of profilesToEval) {

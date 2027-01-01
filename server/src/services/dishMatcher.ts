@@ -39,10 +39,15 @@ function buildLineMatch(
   matchedLineIndices?: ReadonlySet<number>,
 ): TextVariantMatch {
   const nextLine = lines[idx + 1];
+  const lineAfterNext = lines[idx + 2];
   const nextIsSeparateItem =
     Boolean(nextLine) &&
     (Boolean(matchedLineIndices?.has(idx + 1)) ||
-      (PRICE_REGEX.test(lines[idx]) && PRICE_REGEX.test(nextLine)));
+      (PRICE_REGEX.test(lines[idx]) &&
+        (PRICE_REGEX.test(nextLine) ||
+          (Boolean(lineAfterNext) &&
+            PRICE_REGEX.test(lineAfterNext) &&
+            nextLine.trim().length < 60))));
   const combined =
     lines[idx].length < 90 && nextLine && !nextIsSeparateItem
       ? `${lines[idx]} ${nextLine}`
@@ -181,6 +186,7 @@ export function classifyGroundedDishMatch(params: {
   canonicalQueryName?: string | null;
   modifiers?: string[];
   isVibe?: boolean;
+  isCuisine?: boolean;
   dietaryTags?: string[] | string | null;
   description?: string | null;
 }): EvidenceTier {
@@ -212,15 +218,18 @@ export function classifyGroundedDishMatch(params: {
         ? 'similar_dish'
         : tier;
     }
-    if (dietary.alignment === 'non_veg_for_veg_query') {
+    if (
+      dietary.alignment === 'non_veg_for_veg_query' ||
+      (dietary.queryWantsVegetarian && !dietary.candidateContext.isVegetarian)
+    ) {
       return 'cuisine_only';
     }
     return tier;
   };
 
-  const targetAllowsNoodles = variants.some((v) =>
-    NOODLE_DISH_MARKERS.test(normalizeText(v)),
-  );
+  const targetAllowsNoodles =
+    Boolean(params.isCuisine) ||
+    variants.some((v) => NOODLE_DISH_MARKERS.test(normalizeText(v)));
   if (!targetAllowsNoodles && normItem && NOODLE_DISH_MARKERS.test(normItem)) {
     const matchesCousin =
       relatedCousins.length > 0 &&
@@ -430,6 +439,7 @@ export function finalizeGroundedEvidence(params: {
   canonicalQueryName?: string | null;
   modifiers?: string[];
   isVibe?: boolean;
+  isCuisine?: boolean;
 }): FinalizedGroundedMatch {
   const { item, candidateName, variants, relatedCousins, citations } = params;
   const validCitations = citations
@@ -461,6 +471,7 @@ export function finalizeGroundedEvidence(params: {
     canonicalQueryName: params.canonicalQueryName,
     modifiers: params.modifiers,
     isVibe: params.isVibe,
+    isCuisine: params.isCuisine,
   });
 
   if (tier === 'cuisine_only') {

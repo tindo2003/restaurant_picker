@@ -343,7 +343,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   }
 
   const leadingModRegex =
-    /^(spicy|crispy|vegetarian|vegan|veggie|plant[\s-]based|meatless|gluten[\s-]free|halal|authentic)\s+/i;
+    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|\b(?:and|with|w\/?)\b))|plant[\s-]based|meatless|gluten[\s-]free|halal|authentic)\s+/i;
   for (let pass = 0; pass < 2; pass++) {
     const leadingMatch = working.match(leadingModRegex);
     if (leadingMatch && leadingMatch[1]) {

@@ -261,6 +261,18 @@ export async function verifyCandidateWave(params: {
   }
 
   const isVibe = expansion.queryType === 'vibe';
+  const isCuisine = expansion.queryType === 'cuisine';
+  const queryWantsVeg =
+    !isVibe &&
+    queryRequestsVegetarianOrVegan(expansion.rawQuery, expansion.modifiers);
+  const verificationCacheModifiers =
+    queryWantsVeg &&
+    !queryRequestsVegetarianOrVegan(
+      expansion.canonicalName,
+      expansion.modifiers,
+    )
+      ? [...expansion.modifiers, 'vegintent1']
+      : expansion.modifiers;
   const hasGroundingProvider =
     Boolean(verifyGroundingBatchFn) ||
     isBedrockConfigured() ||
@@ -308,6 +320,7 @@ export async function verifyCandidateWave(params: {
       modifiers: expansion.modifiers,
       relatedCousins: expansion.relatedCousins,
       isVibe,
+      isCuisine,
       signal,
     };
 
@@ -365,8 +378,8 @@ export async function verifyCandidateWave(params: {
       // Defense-in-depth: never emit an uncited live web-grounding claim as confirmed_menu
       const isUncitedConfirmed =
         hit?.tier === 'confirmed_menu' && !hit.sourceUrl?.trim();
-      const failsCuisineVegCheck =
-        cuisineWantsVeg &&
+      const failsVegCheck =
+        queryWantsVeg &&
         hit &&
         hit.tier !== 'cuisine_only' &&
         !detectVegetarianContext({
@@ -379,7 +392,7 @@ export async function verifyCandidateWave(params: {
         hit &&
         hit.tier !== 'cuisine_only' &&
         !isUncitedConfirmed &&
-        !failsCuisineVegCheck
+        !failsVegCheck
       ) {
         finalEvidence = {
           tier: hit.tier,
@@ -407,7 +420,7 @@ export async function verifyCandidateWave(params: {
           candidate.placeId,
           expansion.canonicalName,
           finalEvidence,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
       }
 
@@ -457,7 +470,7 @@ export async function verifyCandidateWave(params: {
         const cachedEvidence = await cache.getVerification(
           candidate.placeId,
           expansion.canonicalName,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         if (cachedEvidence) {
           counters.cacheHits += 1;
@@ -477,7 +490,8 @@ export async function verifyCandidateWave(params: {
             });
             if (
               cachedDietary.alignment === 'non_veg_for_veg_query' ||
-              (cuisineWantsVeg && !cachedDietary.candidateContext.isVegetarian)
+              (cachedDietary.queryWantsVegetarian &&
+                !cachedDietary.candidateContext.isVegetarian)
             ) {
               guardedCached = makeCuisineOnlyEvidence(true);
             } else if (
@@ -532,7 +546,7 @@ export async function verifyCandidateWave(params: {
             }
             const preTier = classifyGroundedDishMatch({
               proposedTier: 'confirmed_menu',
-              matchedItemName: cuisineWantsVeg ? null : hit.variant,
+              matchedItemName: null,
               snippet: hit.snippet,
               variants: expansion.variants,
               relatedCousins: expansion.relatedCousins,
@@ -541,6 +555,7 @@ export async function verifyCandidateWave(params: {
               canonicalQueryName: expansion.canonicalName,
               modifiers: expansion.modifiers,
               isVibe,
+              isCuisine,
             });
             if (preTier === 'confirmed_menu') {
               bestHit = hit;
@@ -555,13 +570,14 @@ export async function verifyCandidateWave(params: {
             let matchedItemName = cuisineWantsVeg
               ? `Vegetarian ${expansion.canonicalName} Menu`
               : exactHit.variant;
+            let llmExtractedItemName: string | null = null;
             let price = exactHit.price;
             let snippet = exactHit.snippet;
             let modifierMatch = hasModifierInText(
               exactHit.snippet,
               expansion.modifiers,
               candidate.name,
-              matchedItemName,
+              null,
             );
 
             // Only run LLM snippet cleanup if price is missing, excerpt is noisy/long, or modifier isn't matched yet
@@ -579,8 +595,12 @@ export async function verifyCandidateWave(params: {
               });
               if (refined.usedBedrock) counters.bedrockCalls += 1;
               if (refined.result) {
-                matchedItemName =
-                  refined.result.matchedItemName || matchedItemName;
+                const cleanedLlmName =
+                  refined.result.matchedItemName?.trim() || null;
+                if (cleanedLlmName) {
+                  llmExtractedItemName = cleanedLlmName;
+                  matchedItemName = cleanedLlmName;
+                }
                 price = refined.result.price || price;
                 if (
                   refined.result.snippet &&
@@ -595,7 +615,7 @@ export async function verifyCandidateWave(params: {
                     snippet,
                     expansion.modifiers,
                     candidate.name,
-                    matchedItemName,
+                    llmExtractedItemName,
                   );
               }
             }
@@ -604,7 +624,7 @@ export async function verifyCandidateWave(params: {
             // (e.g. "Bánh Canh Cua" or vegetarian "Súp Măng Cua Chay" for non-veg "Súp Cua")
             const validatedTier = classifyGroundedDishMatch({
               proposedTier: 'confirmed_menu',
-              matchedItemName,
+              matchedItemName: llmExtractedItemName,
               snippet,
               variants: expansion.variants,
               relatedCousins: expansion.relatedCousins,
@@ -613,6 +633,7 @@ export async function verifyCandidateWave(params: {
               canonicalQueryName: expansion.canonicalName,
               modifiers: expansion.modifiers,
               isVibe,
+              isCuisine,
             });
             if (validatedTier === 'confirmed_menu') {
               exactEvidence = {
@@ -677,7 +698,8 @@ export async function verifyCandidateWave(params: {
               ocrWallStart,
             );
             if (ocr?.found) {
-              const ocrItemName = ocr.matchedItemName ?? expansion.canonicalName;
+              const ocrExtractedName = ocr.matchedItemName?.trim() || null;
+              const ocrItemName = ocrExtractedName ?? expansion.canonicalName;
               const ocrDietary = evaluateDietaryMismatch({
                 rawQuery: expansion.rawQuery,
                 canonicalQueryName: expansion.canonicalName,
@@ -685,12 +707,18 @@ export async function verifyCandidateWave(params: {
                 modifiers: expansion.modifiers,
                 isVibe: expansion.queryType === 'vibe',
                 candidate: {
-                  dishName: ocrItemName,
+                  dishName: ocrExtractedName,
                   description: ocr.snippet,
                   restaurantName: candidate.name,
                 },
               });
-              if (ocrDietary.alignment !== 'non_veg_for_veg_query') {
+              if (
+                ocrDietary.alignment !== 'non_veg_for_veg_query' &&
+                !(
+                  ocrDietary.queryWantsVegetarian &&
+                  !ocrDietary.candidateContext.isVegetarian
+                )
+              ) {
                 const ocrTier =
                   ocr.isSimilarCousin ||
                   ocrDietary.alignment === 'veg_substitute_for_meat_query'
@@ -735,7 +763,7 @@ export async function verifyCandidateWave(params: {
                 modifiers: expansion.modifiers,
                 isVibe,
                 candidate: {
-                  dishName: cousinHit.variant,
+                  dishName: null,
                   description: cousinHit.snippet,
                   restaurantName: candidate.name,
                 },
@@ -759,7 +787,7 @@ export async function verifyCandidateWave(params: {
                   cousinHit.snippet,
                   expansion.modifiers,
                   candidate.name,
-                  cousinHit.variant,
+                  null,
                 ),
                 verifiedAt: Date.now(),
                 fromCache: false,
@@ -800,7 +828,7 @@ export async function verifyCandidateWave(params: {
               : expansion.canonicalName;
           const validatedReviewTier = classifyGroundedDishMatch({
             proposedTier: 'mentioned',
-            matchedItemName: cuisineWantsVeg ? null : reviewHit.variant,
+            matchedItemName: null,
             snippet: reviewHit.snippet,
             variants: expansion.variants,
             relatedCousins: expansion.relatedCousins,
@@ -809,6 +837,7 @@ export async function verifyCandidateWave(params: {
             canonicalQueryName: expansion.canonicalName,
             modifiers: expansion.modifiers,
             isVibe,
+            isCuisine,
           });
           if (validatedReviewTier === 'mentioned') {
             exactEvidence = {
@@ -823,7 +852,7 @@ export async function verifyCandidateWave(params: {
                 reviewHit.snippet,
                 expansion.modifiers,
                 candidate.name,
-                reviewHit.variant,
+                null,
               ),
               verifiedAt: Date.now(),
               fromCache: false,
@@ -845,7 +874,7 @@ export async function verifyCandidateWave(params: {
                 reviewHit.snippet,
                 expansion.modifiers,
                 candidate.name,
-                reviewHit.variant,
+                null,
               ),
               verifiedAt: Date.now(),
               fromCache: false,
@@ -859,7 +888,7 @@ export async function verifyCandidateWave(params: {
           candidate.placeId,
           expansion.canonicalName,
           exactEvidence,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         const verified = toVerifiedRestaurant(candidate, exactEvidence);
         emitted.push(verified);
@@ -874,7 +903,7 @@ export async function verifyCandidateWave(params: {
           candidate.placeId,
           expansion.canonicalName,
           finalEvidence,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         const verified = toVerifiedRestaurant(candidate, finalEvidence);
         emitted.push(verified);

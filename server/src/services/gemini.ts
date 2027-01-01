@@ -104,6 +104,7 @@ export async function verifyBatchWithGeminiGrounding(params: {
   modifiers: string[];
   relatedCousins: string[];
   isVibe?: boolean;
+  isCuisine?: boolean;
   signal?: AbortSignal;
 }): Promise<GroundedBatchResult> {
   const matches = new Map<string, GroundedVerificationMatch>();
@@ -215,6 +216,7 @@ export async function verifyBatchWithGeminiGrounding(params: {
           canonicalQueryName: params.canonicalDish,
           modifiers: params.modifiers,
           isVibe: params.isVibe,
+          isCuisine: params.isCuisine,
         }),
       );
     }
