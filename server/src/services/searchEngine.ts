@@ -252,7 +252,10 @@ export async function runDishSearchStream(
         bestLocal.restaurants,
         cache,
         {
-          refresh: req.refresh,
+          // When explicit live refresh augments a full Tier 0 result set (>= minMatches),
+          // reuse fresh 6h-cached Places ratings/hours for Tier 0 rows so live Places budget
+          // goes toward discovering unindexed spots rather than re-fetching up to 18 Place Details.
+          refresh: req.refresh && bestLocal.confirmedRestaurantCount < minMatches,
           openLateRequested,
           modifiers: tier0Modifiers,
           signal,
@@ -274,7 +277,7 @@ export async function runDishSearchStream(
         hydrated.excludedLocalPlaceIds,
       );
 
-      if (hydratedConfirmedCount >= minMatches) {
+      if (hydratedConfirmedCount >= minMatches && !req.refresh) {
         stats.searchSource = 'local_index';
         stats.totalCandidatesInRadius = hydrated.restaurants.length;
         stats.checkedCount = hydrated.restaurants.length;
@@ -361,8 +364,10 @@ export async function runDishSearchStream(
       }
 
       // Keep & Backfill: when surviving post-hydration confirmed_menu hits are 1..(minMatches-1)
-      // (either natively or after CLOSED_PERMANENTLY / cross-shard placeId dedupe), stream surviving
-      // hits immediately, seed seenPlaceIds to prevent duplicates, and continue into the live pipeline.
+      // (either natively or after CLOSED_PERMANENTLY / cross-shard placeId dedupe), OR when the
+      // user explicitly clicked "Check again live" (req.refresh === true), stream surviving Tier 0
+      // hits immediately, seed seenPlaceIds to prevent duplicates, and continue into one bounded
+      // live Places + web-grounding wave to discover unindexed spots.
       if (hydratedConfirmedCount >= 1) {
         if (telemetryCtx) {
           telemetryCtx.usedHybridBackfill = true;
@@ -380,9 +385,13 @@ export async function runDishSearchStream(
           });
         }
 
+        const isExplicitLiveAugment =
+          req.refresh && hydratedConfirmedCount >= minMatches;
         emit({
           type: 'status',
-          message: `Matched ${hydratedConfirmedCount} confirmed local menu${hydratedConfirmedCount === 1 ? '' : 's'} — backfilling from live sources…`,
+          message: isExplicitLiveAugment
+            ? `Loaded ${hydratedConfirmedCount} local menu${hydratedConfirmedCount === 1 ? '' : 's'} — checking live web & reviews for more…`
+            : `Matched ${hydratedConfirmedCount} confirmed local menu${hydratedConfirmedCount === 1 ? '' : 's'} — backfilling from live sources…`,
           checked: hydrated.restaurants.length,
           total: hydrated.restaurants.length,
           currentRadiusMiles: bestRadius,

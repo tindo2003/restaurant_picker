@@ -2882,5 +2882,233 @@ describe('RAG Pipeline Bug Audit regressions (P1–P4)', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('Issue #21: explicit refresh=true ("Check again live") augments full Tier 0 (>=3 confirmed) via Keep-and-Backfill without duplicating or re-hydrating cached Tier 0 rows', async () => {
+    const fixture = createFixtureMenuIndexDb();
+    cache = new DishCacheDb(':memory:', 60_000);
+
+    const index = new LocalMenuIndex({
+      dbPath: fixture.dbPath,
+      minCoverageRestaurants: 3,
+      hydeFn: async () => null,
+      embedQueryFn: async () => {
+        const vec = new Int8Array([100, 20, 0, 0]);
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [c.signatureHash, 'exact' as const]),
+        ),
+        modelId: 'test-haiku-4.5',
+      }),
+    });
+
+    // Pre-seed cached place link & fresh Places hydration for Pho Ha Noi
+    const initialLocal = await index.searchLocalIndex({
+      query: 'spicy noodle broth',
+      lat: 37.3382,
+      lng: -121.8863,
+      radiusMiles: 5,
+      cache,
+    });
+    expect(initialLocal.confirmedRestaurantCount).toBe(3);
+
+    const phoLocal = initialLocal.restaurants.find((r) => r.name === 'Pho Ha Noi')!;
+    await cache.setPlaceLink(phoLocal.restaurantId, 'ChIJ-PHO-HA-NOI');
+    await cache.upsertPlace({
+      placeId: 'ChIJ-PHO-HA-NOI',
+      name: 'Pho Ha Noi',
+      address: '969 Story Rd, San Jose, CA 95122',
+      city: 'San Jose',
+      lat: 37.3316,
+      lng: -121.8568,
+      rating: 4.6,
+      ratingCount: 1500,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '9:00 AM – 9:00 PM',
+      websiteUri: 'https://phohanoi.example.com',
+      googleMapsUri: 'https://maps.google.com/?q=place_id:ChIJ-PHO-HA-NOI',
+      cuisineLabel: 'Vietnamese Restaurant',
+      reviews: [],
+      updatedAt: Date.now(),
+    });
+
+    // Pre-seed links for the other 2 Tier 0 spots too so hydrator needs 0 network calls
+    for (const r of initialLocal.restaurants) {
+      if (r.name === 'Pho Ha Noi') continue;
+      const pid = `ChIJ-LOCAL-${r.restaurantId}`;
+      await cache.setPlaceLink(r.restaurantId, pid);
+      await cache.upsertPlace({
+        placeId: pid,
+        name: r.name,
+        address: r.address,
+        city: r.city,
+        lat: r.lat,
+        lng: r.lng,
+        rating: 4.5,
+        ratingCount: 300,
+        priceLevel: '$$',
+        isOpenNow: true,
+        todayHours: '10:00 AM – 9:00 PM',
+        websiteUri: null,
+        googleMapsUri: `https://maps.google.com/?q=place_id:${pid}`,
+        cuisineLabel: 'Restaurant',
+        reviews: [],
+        updatedAt: Date.now(),
+      });
+    }
+
+    let hydratorNetworkCalls = 0;
+    const discoverRadii: number[] = [];
+    const verifiedLivePlaceIds: string[] = [];
+    const events: SearchSSEEvent[] = [];
+
+    try {
+      await runDishSearchStream(
+        {
+          query: 'spicy noodle broth',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 5,
+          refresh: true,
+          offset: 0,
+          forceMock: false,
+        },
+        cache,
+        (ev) => events.push(ev),
+        () => false,
+        undefined,
+        {
+          localIndex: index,
+          hydrateOptions: {
+            apiKey: 'test-places-key',
+            fetchImpl: async () => {
+              hydratorNetworkCalls++;
+              return new Response('{}', { status: 500 });
+            },
+          },
+          expandDishFn: async (q, c, opts) =>
+            expandDishQuery(q, c, { ...opts, skipLlm: true }),
+          discoverCandidatesFn: async (p) => {
+            discoverRadii.push(p.radiusMiles);
+            return {
+              placesApiCalls: 1,
+              candidates: [
+                // Duplicate of already-emitted Tier 0 place -> must be deduped!
+                {
+                  placeId: 'ChIJ-PHO-HA-NOI',
+                  name: 'Pho Ha Noi',
+                  address: '969 Story Rd, San Jose, CA 95122',
+                  city: 'San Jose',
+                  lat: 37.3316,
+                  lng: -121.8568,
+                  distanceMiles: 1.7,
+                  rating: 4.6,
+                  ratingCount: 1500,
+                  priceLevel: '$$',
+                  isOpenNow: true,
+                  todayHours: '9:00 AM – 9:00 PM',
+                  websiteUri: null,
+                  googleMapsUri: 'https://maps.google.com',
+                  cuisineLabel: 'Vietnamese Restaurant',
+                  reviews: [],
+                  updatedAt: Date.now(),
+                  isDirectDishHit: true,
+                },
+                // Iconic unindexed spot discovered via live wave!
+                {
+                  placeId: 'ChIJ-DUC-HUONG',
+                  name: 'Duc Huong Sandwiches',
+                  address: '1020 Story Rd, San Jose, CA 95122',
+                  city: 'San Jose',
+                  lat: 37.331,
+                  lng: -121.855,
+                  distanceMiles: 1.8,
+                  rating: 4.7,
+                  ratingCount: 2800,
+                  priceLevel: '$',
+                  isOpenNow: true,
+                  todayHours: '7:00 AM – 7:00 PM',
+                  websiteUri: 'https://duchuongsandwiches.com/',
+                  googleMapsUri: 'https://maps.google.com',
+                  cuisineLabel: 'Sandwich Shop',
+                  reviews: [],
+                  updatedAt: Date.now(),
+                  isDirectDishHit: true,
+                },
+              ],
+            };
+          },
+          verifyCandidateWaveFn: async ({ candidates, onResult, onProgress }) => {
+            for (const c of candidates) {
+              verifiedLivePlaceIds.push(c.placeId);
+              onProgress(1, `Checked ${c.name}`);
+              onResult({
+                placeId: c.placeId,
+                name: c.name,
+                address: c.address,
+                city: c.city,
+                lat: c.lat,
+                lng: c.lng,
+                distanceMiles: c.distanceMiles,
+                rating: c.rating,
+                ratingCount: c.ratingCount,
+                priceLevel: c.priceLevel,
+                isOpenNow: c.isOpenNow,
+                todayHours: c.todayHours,
+                websiteUri: c.websiteUri,
+                googleMapsUri: c.googleMapsUri,
+                cuisineLabel: c.cuisineLabel,
+                evidence: {
+                  tier: 'confirmed_menu',
+                  matchedItemName: 'Bánh Mì Đặc Biệt',
+                  price: '$8.50',
+                  snippet: 'House special Vietnamese sandwich',
+                  sourceUrl: 'https://duchuongsandwiches.com/',
+                  sourceLabel: 'Live Web Grounding',
+                  sourceType: 'web_grounding',
+                  modifierMatch: false,
+                  verifiedAt: Date.now(),
+                  fromCache: false,
+                },
+              });
+            }
+          },
+        },
+      );
+
+      // Zero redundant Place Details calls for already-cached Tier 0 spots
+      expect(hydratorNetworkCalls).toBe(0);
+      // Exactly 1 live wave at requested 5 mi (no wasteful auto-widening since Tier 0 already had >=3)
+      expect(discoverRadii).toEqual([5]);
+      // Only the unindexed spot is verified; Tier 0 duplicate ChIJ-PHO-HA-NOI is skipped
+      expect(verifiedLivePlaceIds).toEqual(['ChIJ-DUC-HUONG']);
+
+      const emittedIds = events
+        .filter((e): e is Extract<SearchSSEEvent, { type: 'restaurant' }> => e.type === 'restaurant')
+        .map((e) => e.restaurant.placeId);
+      expect(new Set(emittedIds).size).toBe(4);
+      expect(emittedIds).toContain('ChIJ-PHO-HA-NOI');
+      expect(emittedIds).toContain('ChIJ-DUC-HUONG');
+
+      const refreshStatus = events.find(
+        (e) => e.type === 'status' && e.message.includes('checking live web & reviews for more'),
+      );
+      expect(refreshStatus).toBeDefined();
+
+      const doneEv = events.find((e) => e.type === 'done');
+      expect(doneEv?.type).toBe('done');
+      if (doneEv?.type === 'done') {
+        expect(doneEv.widened).toBe(false);
+        expect(doneEv.effectiveRadiusMiles).toBe(5);
+        expect(doneEv.stats.confirmedCount).toBe(4);
+        expect(doneEv.stats.searchSource).toBe('live_pipeline');
+      }
+    } finally {
+      index.close();
+      fixture.cleanup();
+    }
+  });
 });
 

@@ -286,9 +286,10 @@ export async function fetchWithPlaywright(
     await page.waitForTimeout(1200);
 
     const status = navRes?.status() ?? 200;
+    const navHeaders = navRes?.headers();
     let html = await page.content();
 
-    if (looksLikeWafChallenge(status, html)) {
+    if (looksLikeWafChallenge(status, html, navHeaders)) {
       throw new CrawlBlockedError(
         'blocked_waf',
         `WAF / bot challenge detected in Playwright (HTTP ${status}) at ${finalUrl}`,

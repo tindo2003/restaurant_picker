@@ -268,6 +268,27 @@ describe('Stage 3 — SSRF, WAF detection, magic-byte sniffing, and HTML/JSON-LD
       looksLikeWafChallenge(403, '<html><title>Just a moment...</title></html>'),
       true,
     );
+    // SiteGround CAPTCHA returns HTTP 202 with sg-captcha header and/or /.well-known/sgcaptcha meta refresh
+    assert.equal(
+      looksLikeWafChallenge(
+        202,
+        '<html><head><meta http-equiv="refresh" content="0;/.well-known/sgcaptcha/?r=%2F"></head></html>',
+      ),
+      true,
+    );
+    assert.equal(
+      looksLikeWafChallenge(202, '<html><body></body></html>', {
+        'sg-captcha': 'challenge',
+      }),
+      true,
+    );
+    assert.equal(
+      looksLikeWafChallenge(
+        202,
+        '<html><body><h1>Order Accepted</h1></body></html>',
+      ),
+      false,
+    );
     assert.equal(
       looksLikeWafChallenge(200, '<html><body><h1>Pho Menu</h1><p>Pho Tai $14.95</p></body></html>'),
       false,

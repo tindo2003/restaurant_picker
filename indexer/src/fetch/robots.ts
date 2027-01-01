@@ -88,14 +88,42 @@ const WAF_SIGNATURES = [
   /g-recaptcha/i,
   /hcaptcha/i,
   /challenges\.cloudflare\.com/i,
+  /\.well-known\/sgcaptcha/i,
+  /\bsgcaptcha\b/i,
 ];
+
+function getHeaderCaseInsensitive(
+  headers: Headers | Record<string, string | undefined> | undefined,
+  name: string,
+): string | null {
+  if (!headers) return null;
+  if (typeof (headers as Headers).get === 'function') {
+    const val = (headers as Headers).get(name);
+    return val ? val.trim() : null;
+  }
+  const target = name.toLowerCase();
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === target && typeof v === 'string' && v.trim()) {
+      return v.trim();
+    }
+  }
+  return null;
+}
 
 export function looksLikeWafChallenge(
   status: number,
   bodyText: string,
+  headers?: Headers | Record<string, string | undefined>,
 ): boolean {
+  // SiteGround CAPTCHA returns HTTP 202 with header `sg-captcha: challenge`
+  if (getHeaderCaseInsensitive(headers, 'sg-captcha')) {
+    return true;
+  }
   const sample = bodyText.slice(0, 8000);
-  if (status === 403 || status === 429 || status === 503) {
+  if (/\.well-known\/sgcaptcha/i.test(sample)) {
+    return true;
+  }
+  if (status === 202 || status === 403 || status === 429 || status === 503) {
     if (WAF_SIGNATURES.some((re) => re.test(sample))) return true;
     if (status === 403 && sample.length < 4000) return true;
   }
@@ -221,13 +249,17 @@ export async function safeFetchBuffer(
 
     const buffer = Buffer.concat(chunks);
     const contentType = (res.headers.get('content-type') ?? '').toLowerCase();
-
-    if (
+    const headText =
+      contentType.includes('text/html') ||
+      res.status === 202 ||
       res.status >= 400 ||
-      (contentType.includes('text/html') &&
-        looksLikeWafChallenge(res.status, buffer.toString('utf8', 0, 8192)))
-    ) {
-      if (looksLikeWafChallenge(res.status, buffer.toString('utf8', 0, 8192))) {
+      Boolean(res.headers.get('sg-captcha'))
+        ? buffer.toString('utf8', 0, 8192)
+        : '';
+    const isWaf = looksLikeWafChallenge(res.status, headText, res.headers);
+
+    if (res.status >= 400 || isWaf) {
+      if (isWaf) {
         throw new CrawlBlockedError(
           'blocked_waf',
           `WAF / bot challenge (HTTP ${res.status}) at ${currentUrl}`,
