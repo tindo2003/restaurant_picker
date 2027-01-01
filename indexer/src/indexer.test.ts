@@ -351,11 +351,24 @@ describe('Stage 3 — SSRF, WAF detection, magic-byte sniffing, and HTML/JSON-LD
         error_reason: 'probe_blocked: HTTP 503',
       });
 
+      const crawlTimeoutId = store.upsertRestaurant({
+        external_id: 'serp-prio-crawl-timeout',
+        name: 'THANH HUONG',
+        postal_code: '95122',
+      });
+      store.updateRestaurantResolution(crawlTimeoutId, {
+        website_url: 'https://thanhhuong.example.com/',
+        website_source: 'nova_grounding',
+        source_type: 'official_site',
+        crawl_status: 'failed',
+        error_reason: 'timeout: Timeout fetching https://thanhhuong.example.com/',
+      });
+
       const verified = store.getRestaurantsForStage('serpapi_backfill', {
         verifiedOnly: true,
       });
       const ids = verified.map((r) => r.id);
-      assert.deepEqual(ids, [probeTimeoutId, probeBlockedId, mktId]);
+      assert.deepEqual(ids, [probeTimeoutId, probeBlockedId, crawlTimeoutId, mktId]);
       assert.ok(!ids.includes(noWebId));
     } finally {
       store.close();

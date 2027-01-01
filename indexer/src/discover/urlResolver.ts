@@ -115,7 +115,10 @@ function classifyProbeNetworkError(err: unknown): {
   errorMessage: string;
 } {
   if (err instanceof CrawlBlockedError) {
-    return { failureKind: 'http_4xx', errorMessage: err.message };
+    return {
+      failureKind: err.taxonomy === 'dead_domain' ? 'dns_not_found' : 'http_4xx',
+      errorMessage: err.message,
+    };
   }
   const msg = err instanceof Error ? err.message : String(err);
   const cause =
@@ -389,106 +392,143 @@ export async function pickBestLiveCandidate(
     return crawlable;
   };
 
-  // Probe explicit official/ordering/link_hub URLs first; only fall back to raw citations if none are live
+  // Probe explicit official/ordering/link_hub URLs first; then fall back to raw citations.
+  // When an explicit candidate is WAF-challenged or hits a preservable probe failure,
+  // only allow verified first_party_ordering/link_hub citations (e.g. order.online, clover.com,
+  // toasttab.com, square.site, linktr.ee) to displace it—never arbitrary third-party blogs/news
+  // articles that classifyHostSourceType defaults to 'official_site'.
   const explicitCrawlable = collectGroup(explicitUrls);
   const citationCrawlable = collectGroup(citationUrls);
-  const ordered = [...explicitCrawlable, ...citationCrawlable].slice(0, 4);
 
-  let bestWafReachable: { url: string; type: HostSourceType } | null = null;
-  let bestProbeFailed: ProbeFailedCandidate | null = null;
+  const state: {
+    bestWafReachable: { url: string; type: HostSourceType } | null;
+    bestProbeFailed: ProbeFailedCandidate | null;
+    probedCount: number;
+  } = {
+    bestWafReachable: null,
+    bestProbeFailed: null,
+    probedCount: 0,
+  };
+  const maxProbes = 4;
 
-  // Pick the highest-priority LIVE & geo-valid crawlable URL (capped at 4 probes to avoid sequential stalls).
-  // If an official site returns a WAF/CAPTCHA challenge (403/406/202 sg-captcha), keep checking remaining
-  // candidates (e.g. a clean first-party ordering URL) before falling back to the WAF-challenged host.
-  for (const cand of ordered) {
-    const probe = await probeCandidateUrl(cand.url, options.target, {
-      fetchFn: options.fetchFn,
-      skipSsrfCheck: options.skipSsrfCheck,
-    });
-    if (probe.geoRejected) {
-      geoRejectedCount++;
-      if (probe.geoAssessment) {
-        options.onGeoReject?.(cand.url, probe.geoAssessment);
+  const probeCandidateList = async (
+    candidates: Array<{ url: string; type: HostSourceType; prio: number }>,
+  ): Promise<{
+    primaryUrl: string;
+    primaryType: HostSourceType;
+    fallbackUrl: string | null;
+    geoRejectedCount: number;
+    probeFailedCandidate: null;
+  } | null> => {
+    for (const cand of candidates) {
+      if (state.probedCount >= maxProbes) break;
+      state.probedCount++;
+
+      const probe = await probeCandidateUrl(cand.url, options.target, {
+        fetchFn: options.fetchFn,
+        skipSsrfCheck: options.skipSsrfCheck,
+      });
+      if (probe.geoRejected) {
+        geoRejectedCount++;
+        if (probe.geoAssessment) {
+          options.onGeoReject?.(cand.url, probe.geoAssessment);
+        }
+        continue;
       }
-      continue;
-    }
-    if (probe.reachable) {
-      if (!probe.wafChallenged) {
-        return {
-          primaryUrl: cand.url,
-          primaryType: cand.type,
-          fallbackUrl: marketplaces[0] ?? null,
-          geoRejectedCount,
-          probeFailedCandidate: null,
+      if (probe.reachable) {
+        if (!probe.wafChallenged) {
+          return {
+            primaryUrl: cand.url,
+            primaryType: cand.type,
+            fallbackUrl: marketplaces[0] ?? null,
+            geoRejectedCount,
+            probeFailedCandidate: null,
+          };
+        }
+        if (!state.bestWafReachable) {
+          state.bestWafReachable = { url: cand.url, type: cand.type };
+        }
+        continue;
+      }
+      if (!state.bestProbeFailed && isPreservableProbeFailure(probe.failureKind)) {
+        state.bestProbeFailed = {
+          url: cand.url,
+          type: cand.type,
+          failureKind: probe.failureKind!,
+          httpStatus: probe.httpStatus,
+          errorMessage: probe.errorMessage,
         };
       }
-      if (!bestWafReachable) {
-        bestWafReachable = { url: cand.url, type: cand.type };
-      }
-      continue;
-    }
-    if (!bestProbeFailed && isPreservableProbeFailure(probe.failureKind)) {
-      bestProbeFailed = {
-        url: cand.url,
-        type: cand.type,
-        failureKind: probe.failureKind!,
-        httpStatus: probe.httpStatus,
-        errorMessage: probe.errorMessage,
-      };
-    }
-    // If a deep path failed (e.g. /sanjose/index.html), test the root origin too (with geo-guard)
-    try {
-      const u = new URL(cand.url);
-      if (u.pathname !== '/' && cand.type === 'official_site') {
-        const rootUrl = `${u.origin}/`;
-        if (!seen.has(rootUrl)) {
-          seen.add(rootUrl);
-          const rootProbe = await probeCandidateUrl(rootUrl, options.target, {
-            fetchFn: options.fetchFn,
-            skipSsrfCheck: options.skipSsrfCheck,
-          });
-          if (rootProbe.geoRejected) {
-            geoRejectedCount++;
-            if (rootProbe.geoAssessment) {
-              options.onGeoReject?.(rootUrl, rootProbe.geoAssessment);
+      // If a deep path failed (e.g. /sanjose/index.html), test the root origin too (with geo-guard)
+      try {
+        const u = new URL(cand.url);
+        if (u.pathname !== '/' && cand.type === 'official_site') {
+          const rootUrl = `${u.origin}/`;
+          if (!seen.has(rootUrl)) {
+            seen.add(rootUrl);
+            const rootProbe = await probeCandidateUrl(rootUrl, options.target, {
+              fetchFn: options.fetchFn,
+              skipSsrfCheck: options.skipSsrfCheck,
+            });
+            if (rootProbe.geoRejected) {
+              geoRejectedCount++;
+              if (rootProbe.geoAssessment) {
+                options.onGeoReject?.(rootUrl, rootProbe.geoAssessment);
+              }
+              continue;
             }
-            continue;
-          }
-          if (rootProbe.reachable) {
-            if (!rootProbe.wafChallenged) {
-              return {
-                primaryUrl: rootUrl,
-                primaryType: cand.type,
-                fallbackUrl: marketplaces[0] ?? null,
-                geoRejectedCount,
-                probeFailedCandidate: null,
+            if (rootProbe.reachable) {
+              if (!rootProbe.wafChallenged) {
+                return {
+                  primaryUrl: rootUrl,
+                  primaryType: cand.type,
+                  fallbackUrl: marketplaces[0] ?? null,
+                  geoRejectedCount,
+                  probeFailedCandidate: null,
+                };
+              }
+              if (!state.bestWafReachable) {
+                state.bestWafReachable = { url: rootUrl, type: cand.type };
+              }
+              continue;
+            }
+            if (!state.bestProbeFailed && isPreservableProbeFailure(rootProbe.failureKind)) {
+              state.bestProbeFailed = {
+                url: rootUrl,
+                type: cand.type,
+                failureKind: rootProbe.failureKind!,
+                httpStatus: rootProbe.httpStatus,
+                errorMessage: rootProbe.errorMessage,
               };
             }
-            if (!bestWafReachable) {
-              bestWafReachable = { url: rootUrl, type: cand.type };
-            }
-            continue;
-          }
-          if (!bestProbeFailed && isPreservableProbeFailure(rootProbe.failureKind)) {
-            bestProbeFailed = {
-              url: rootUrl,
-              type: cand.type,
-              failureKind: rootProbe.failureKind!,
-              httpStatus: rootProbe.httpStatus,
-              errorMessage: rootProbe.errorMessage,
-            };
           }
         }
+      } catch {
+        // ignore
       }
-    } catch {
-      // ignore
     }
-  }
+    return null;
+  };
 
-  if (bestWafReachable) {
+  const explicitHit = await probeCandidateList(explicitCrawlable);
+  if (explicitHit) return explicitHit;
+
+  const hasExplicitPreserved = Boolean(
+    state.bestWafReachable || state.bestProbeFailed,
+  );
+  const eligibleCitations = hasExplicitPreserved
+    ? citationCrawlable.filter(
+        (c) => c.type === 'first_party_ordering' || c.type === 'link_hub',
+      )
+    : citationCrawlable;
+
+  const citationHit = await probeCandidateList(eligibleCitations);
+  if (citationHit) return citationHit;
+
+  if (state.bestWafReachable) {
     return {
-      primaryUrl: bestWafReachable.url,
-      primaryType: bestWafReachable.type,
+      primaryUrl: state.bestWafReachable.url,
+      primaryType: state.bestWafReachable.type,
       fallbackUrl: marketplaces[0] ?? null,
       geoRejectedCount,
       probeFailedCandidate: null,
@@ -500,7 +540,7 @@ export async function pickBestLiveCandidate(
     primaryType: marketplaces.length > 0 ? 'third_party_marketplace' : null,
     fallbackUrl: marketplaces[0] ?? null,
     geoRejectedCount,
-    probeFailedCandidate: bestProbeFailed,
+    probeFailedCandidate: state.bestProbeFailed,
   };
 }
 
@@ -839,7 +879,7 @@ export async function runResolveStage(
               grounded.ordering_url,
               grounded.link_hub_url,
               grounded.fallback_url,
-              ovGeoRejected ? null : (ovMatch?.website_url ?? null),
+              ovGeoRejected || ovProbeFailed ? null : (ovMatch?.website_url ?? null),
               ovGeoRejected ? null : (ovMatch?.fallback_url ?? r.fallback_url ?? null),
             ],
             grounded.citation_urls,

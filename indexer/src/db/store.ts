@@ -498,6 +498,7 @@ export class MenuStore {
           OR COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
           OR COALESCE(r.error_reason, '') LIKE 'probe_blocked%'
           OR COALESCE(r.error_reason, '') LIKE 'probe_timeout%'
+          OR (r.website_url IS NOT NULL AND COALESCE(r.error_reason, '') LIKE 'timeout%')
           OR COALESCE(r.error_reason, '') LIKE 'blocked_robots%'
           OR COALESCE(r.error_reason, '') LIKE 'marketplace_only%')`,
       );
@@ -528,7 +529,8 @@ export class MenuStore {
         CASE
           WHEN COALESCE(r.error_reason, '') LIKE 'blocked_waf%'
             OR COALESCE(r.error_reason, '') LIKE 'probe_blocked%'
-            OR COALESCE(r.error_reason, '') LIKE 'probe_timeout%' THEN 1
+            OR COALESCE(r.error_reason, '') LIKE 'probe_timeout%'
+            OR (r.website_url IS NOT NULL AND COALESCE(r.error_reason, '') LIKE 'timeout%') THEN 1
           WHEN COALESCE(r.error_reason, '') LIKE 'blocked_robots%' THEN 2
           WHEN COALESCE(r.error_reason, '') LIKE 'marketplace_only%' THEN 3
           WHEN r.crawl_status = 'no_website' AND r.overture_id IS NOT NULL THEN 4

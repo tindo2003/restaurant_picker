@@ -191,12 +191,31 @@ export async function safeFetchBuffer(
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      if (/timeout|abort/i.test(msg)) {
+      const cause =
+        err && typeof err === 'object' && 'cause' in err
+          ? (err as { cause?: { code?: unknown; message?: unknown } }).cause
+          : undefined;
+      const code =
+        typeof cause?.code === 'string'
+          ? cause.code
+          : err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
+            ? ((err as { code?: string }).code ?? '')
+            : '';
+      const combined = `${msg} ${code} ${typeof cause?.message === 'string' ? cause.message : ''}`;
+      if (/timeout|abort|ETIMEDOUT|UND_ERR_CONNECT_TIMEOUT|UND_ERR_HEADERS_TIMEOUT/i.test(combined)) {
         throw new CrawlBlockedError('timeout', `Timeout fetching ${currentUrl}`);
       }
+      if (/ENOTFOUND|EAI_NONAME|NXDOMAIN/i.test(combined)) {
+        throw new CrawlBlockedError(
+          'dead_domain',
+          `DNS error fetching ${currentUrl}: ${msg}`,
+        );
+      }
+      // DNS already resolved via assertSafeUrl; TCP resets / closed connections (e.g. SiteGround/EC2 blocks)
+      // should remain probe_blocked rather than dead_domain so SerpApi backfill still prioritizes them.
       throw new CrawlBlockedError(
-        'dead_domain',
-        `Network error fetching ${currentUrl}: ${msg}`,
+        'probe_blocked',
+        `Network error fetching ${currentUrl}: ${code || msg}`,
       );
     }
 
@@ -265,9 +284,15 @@ export async function safeFetchBuffer(
           `WAF / bot challenge (HTTP ${res.status}) at ${currentUrl}`,
         );
       }
-      if (res.status === 404 || res.status === 410 || res.status >= 500) {
+      if (res.status === 404 || res.status === 410) {
         throw new CrawlBlockedError(
           'dead_domain',
+          `HTTP ${res.status} at ${currentUrl}`,
+        );
+      }
+      if (res.status >= 500) {
+        throw new CrawlBlockedError(
+          'probe_blocked',
           `HTTP ${res.status} at ${currentUrl}`,
         );
       }
