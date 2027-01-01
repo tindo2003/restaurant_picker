@@ -13,6 +13,10 @@ import { ResultList } from './components/ResultList';
 import { SearchBar } from './components/SearchBar';
 import { useDishSearch } from './hooks/useDishSearch';
 import { createClientSearchId, trackClientEvent } from './telemetry/telemetry';
+import {
+  bindHealthRefreshLifecycle,
+  createHealthRefresher,
+} from './utils/healthRefresh';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -69,18 +73,20 @@ export function App() {
         if (data?.presets && data.presets.length > 0) setPresets(data.presets);
       })
       .catch(() => {});
+  }, []);
 
-    fetch('/api/health')
-      .then((r) => (r.ok ? r.json() : null))
-      .then(
-        (
-          data: { mockMode?: boolean; localIndex?: LocalIndexStatus } | null,
-        ) => {
-          if (typeof data?.mockMode === 'boolean') setServerMockMode(data.mockMode);
-          if (data?.localIndex) setLocalIndexStatus(data.localIndex);
-        },
-      )
-      .catch(() => {});
+  useEffect(() => {
+    const refresher = createHealthRefresher({
+      onUpdate: (update) => {
+        if (typeof update.mockMode === 'boolean') {
+          setServerMockMode(update.mockMode);
+        }
+        if (update.localIndex) {
+          setLocalIndexStatus(update.localIndex);
+        }
+      },
+    });
+    return bindHealthRefreshLifecycle(refresher);
   }, []);
 
   const executeSearch = useCallback(
