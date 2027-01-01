@@ -584,6 +584,12 @@ a:focus-visible {
   gap: 4px 8px;
 }
 
+.map-popup-dish > span {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: break-word;
+}
+
 .map-popup-dish.mentioned {
   background: var(--mention-band);
 }
@@ -595,12 +601,16 @@ a:focus-visible {
 
 .map-popup-price {
   font-variant-numeric: tabular-nums;
-  white-space: nowrap;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  white-space: normal;
+  overflow-wrap: break-word;
 }
 
 .map-popup-body {
   padding: 8px 10px 9px;
+  overflow-wrap: break-word;
 }
 
 .map-popup-title {
@@ -608,6 +618,7 @@ a:focus-visible {
   font-weight: 800;
   line-height: 1.25;
   color: var(--ink);
+  overflow-wrap: break-word;
 }
 
 .map-popup-meta {

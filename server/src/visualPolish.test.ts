@@ -314,6 +314,27 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
     expect(css).toMatch(/\.leaflet-bar[\s\S]*?border-radius:\s*0;[\s\S]*?box-shadow:\s*var\(--shadow-md\);/);
     expect(css).toMatch(/\.leaflet-bar a:focus-visible:not\(\.leaflet-disabled\)/);
     expect(css).toMatch(/\.map-popup-dish\s*\{[\s\S]*?flex-wrap:\s*wrap;/);
+
+    const popupDishSpanMatch = css.match(/\.map-popup-dish\s*>\s*span\s*\{([^}]+)\}/);
+    expect(popupDishSpanMatch).not.toBeNull();
+    expect(popupDishSpanMatch![1]).toContain('min-width: 0;');
+    expect(popupDishSpanMatch![1]).toContain('max-width: 100%;');
+    expect(popupDishSpanMatch![1]).toContain('overflow-wrap: break-word;');
+
+    const popupPriceMatch = css.match(/\.map-popup-price\s*\{([^}]+)\}/);
+    expect(popupPriceMatch).not.toBeNull();
+    expect(popupPriceMatch![1]).toContain('flex: 0 1 auto;');
+    expect(popupPriceMatch![1]).toContain('min-width: 0;');
+    expect(popupPriceMatch![1]).toContain('max-width: 100%;');
+    expect(popupPriceMatch![1]).toContain('white-space: normal;');
+    expect(popupPriceMatch![1]).toContain('overflow-wrap: break-word;');
+    expect(popupPriceMatch![1]).not.toMatch(/white-space:\s*nowrap/);
+    expect(popupPriceMatch![1]).not.toMatch(/flex-shrink:\s*0/);
+
+    const popupTitleMatch = css.match(/\.map-popup-title\s*\{([^}]+)\}/);
+    expect(popupTitleMatch).not.toBeNull();
+    expect(popupTitleMatch![1]).toContain('overflow-wrap: break-word;');
+
     expect(css).toMatch(/\.dot\.unverified\s*\{/);
 
     expect(mapView).toContain('buildMapPopupHtml(r)');
