@@ -5,11 +5,14 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { assessUrlGeoFit } from '../discover/geoValidator.js';
-import { GOLDEN_SEED_RESTAURANTS } from '../seed/golden.js';
+import { GOLDEN_SEED_RESTAURANTS, SF_GOLDEN_SEED_RESTAURANTS } from '../seed/golden.js';
 import { normalizeText } from '../utils/text.js';
+
+export type IndexGateRegion = 'scc' | 'sf' | 'bay_area';
 
 export interface IndexStructuralMetrics {
   quickCheckOk: boolean;
+  region: IndexGateRegion;
   restaurantCount: number;
   dishCount: number;
   mainDishCount: number;
@@ -64,6 +67,8 @@ export interface IndexGateReport {
 export interface RunIndexGateOptions {
   candidatePath: string;
   prodPath?: string | null;
+  /** Geographic region preset for coordinate bounds and golden benchmark list (default 'scc') */
+  region?: IndexGateRegion;
   /** When true, runs structural invariants + offline (--skip-llm) Tier 0 retrieval check ($0) */
   offline?: boolean;
   /** Skip subprocess Tier 0 retrieval check entirely (structural checks only) */
@@ -74,7 +79,7 @@ export interface RunIndexGateOptions {
   minVibeCueCoveragePct?: number;
   /** Min embedding coverage % on main dishes (default 99) */
   minEmbeddingCoveragePct?: number;
-  /** Min golden restaurants with >= 1 dish (defaults to 14 for full DBs with >= 100 spots, 0 for tiny synthetic fixtures) */
+  /** Min golden restaurants with >= 1 dish (defaults by region for full DBs with >= 100 spots, 0 for tiny synthetic fixtures) */
   minGoldenWithDishes?: number;
   /** Budget cap passed through to server Tier 0 eval in live counterfactual mode */
   maxBudgetUsd?: number;
@@ -84,12 +89,55 @@ export interface RunIndexGateOptions {
   runTier0Fn?: (dbPath: string, offline: boolean, maxBudgetUsd?: number) => Tier0EvalSubprocessRecord;
 }
 
-const SCC_BOUNDS = {
-  minLat: 36.85,
-  maxLat: 37.55,
-  minLng: -122.25,
-  maxLng: -121.15,
+export const INDEX_GATE_REGIONS: Record<
+  IndexGateRegion,
+  {
+    bounds: { minLat: number; maxLat: number; minLng: number; maxLng: number };
+    golden: ReadonlyArray<{ name: string }>;
+    defaultMinGolden: number;
+  }
+> = {
+  scc: {
+    bounds: {
+      minLat: 36.85,
+      maxLat: 37.55,
+      minLng: -122.25,
+      maxLng: -121.15,
+    },
+    golden: GOLDEN_SEED_RESTAURANTS,
+    defaultMinGolden: 14,
+  },
+  sf: {
+    bounds: {
+      minLat: 37.68,
+      maxLat: 37.84,
+      minLng: -122.55,
+      maxLng: -122.34,
+    },
+    golden: SF_GOLDEN_SEED_RESTAURANTS,
+    defaultMinGolden: 10,
+  },
+  bay_area: {
+    bounds: {
+      minLat: 36.85,
+      maxLat: 38.05,
+      minLng: -122.55,
+      maxLng: -121.15,
+    },
+    golden: [...GOLDEN_SEED_RESTAURANTS, ...SF_GOLDEN_SEED_RESTAURANTS],
+    defaultMinGolden: 24,
+  },
 };
+
+export function parseIndexGateRegion(raw?: string | null): IndexGateRegion {
+  const normalized = (raw ?? 'scc').trim().toLowerCase().replace(/-/g, '_');
+  if (normalized === 'scc' || normalized === 'sf' || normalized === 'bay_area') {
+    return normalized;
+  }
+  throw new Error(
+    `Invalid gate region "${raw}". Expected one of: scc, sf, bay_area.`,
+  );
+}
 
 function resolveDefaultRepoRoot(): string {
   // Works from both indexer/src/eval/indexGate.ts and indexer/dist/eval/indexGate.js
@@ -116,7 +164,14 @@ function tableExists(db: DatabaseSync, table: string): boolean {
  * Inspects a candidate SQLite menu index DB for all structural quality invariants
  * ($0, < 5s on a 250 MB compacted DB).
  */
-export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructuralMetrics {
+export function evaluateIndexStructuralInvariants(
+  dbPath: string,
+  options: { region?: IndexGateRegion } = {},
+): IndexStructuralMetrics {
+  const region: IndexGateRegion = options.region ?? 'scc';
+  const regionConfig = INDEX_GATE_REGIONS[region];
+  const bounds = regionConfig.bounds;
+
   if (!fs.existsSync(dbPath)) {
     throw new Error(`Candidate index DB not found: ${dbPath}`);
   }
@@ -247,10 +302,10 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
       if (
         r.lat !== null &&
         r.lng !== null &&
-        (r.lat < SCC_BOUNDS.minLat ||
-          r.lat > SCC_BOUNDS.maxLat ||
-          r.lng < SCC_BOUNDS.minLng ||
-          r.lng > SCC_BOUNDS.maxLng)
+        (r.lat < bounds.minLat ||
+          r.lat > bounds.maxLat ||
+          r.lng < bounds.minLng ||
+          r.lng > bounds.maxLng)
       ) {
         outOfBoundsCoords += 1;
         unquarantinedWrongCity += 1;
@@ -278,7 +333,7 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
       ? Number((db.prepare('SELECT COUNT(*) AS c FROM dishes_fts_cjk').get() as { c: number }).c)
       : 0;
 
-    // Golden 18 coverage check (by normalized name match)
+    // Regional golden coverage check (by normalized name match)
     const restDishByNormName = new Map<string, number>();
     for (const r of restRows) {
       const k = normalizeText(r.name);
@@ -288,7 +343,7 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
     let goldenPresentCount = 0;
     let goldenWithDishesCount = 0;
     const missingGoldenNames: string[] = [];
-    for (const g of GOLDEN_SEED_RESTAURANTS) {
+    for (const g of regionConfig.golden) {
       const normGolden = normalizeText(g.name);
       let matchedDishes: number | undefined = restDishByNormName.get(normGolden);
       if (matchedDishes === undefined) {
@@ -312,6 +367,7 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
 
     return {
       quickCheckOk,
+      region,
       restaurantCount,
       dishCount,
       mainDishCount,
@@ -327,7 +383,7 @@ export function evaluateIndexStructuralInvariants(dbPath: string): IndexStructur
       ftsCjkRowCount,
       goldenPresentCount,
       goldenWithDishesCount,
-      goldenTotal: GOLDEN_SEED_RESTAURANTS.length,
+      goldenTotal: regionConfig.golden.length,
       missingGoldenNames,
     };
   } finally {
@@ -390,7 +446,9 @@ export function runServerTier0Subprocess(
 }
 
 export function runIndexGate(options: RunIndexGateOptions): IndexGateReport {
-  const structural = evaluateIndexStructuralInvariants(options.candidatePath);
+  const region: IndexGateRegion = options.region ?? 'scc';
+  const regionConfig = INDEX_GATE_REGIONS[region];
+  const structural = evaluateIndexStructuralInvariants(options.candidatePath, { region });
   const failures: string[] = [];
   const warnings: string[] = [];
 
@@ -398,7 +456,8 @@ export function runIndexGate(options: RunIndexGateOptions): IndexGateReport {
   const minVibeCov = options.minVibeCueCoveragePct ?? 98;
   const minEmbCov = options.minEmbeddingCoveragePct ?? 99;
   const minGolden =
-    options.minGoldenWithDishes ?? (structural.restaurantCount >= 100 ? 14 : 0);
+    options.minGoldenWithDishes ??
+    (structural.restaurantCount >= 100 ? regionConfig.defaultMinGolden : 0);
 
   if (!structural.quickCheckOk) {
     failures.push('SQLite PRAGMA quick_check failed (corrupt database artifact)');
@@ -544,6 +603,7 @@ export function formatIndexGateReport(report: IndexGateReport): string {
   const lines: string[] = [];
   lines.push(`=== DishMap Index Release Gate: ${report.passed ? 'PASS' : 'FAIL'} ===`);
   lines.push(`Candidate: ${report.candidatePath}`);
+  lines.push(`Region:    ${s.region}`);
   if (report.prodPath) lines.push(`Prod DB:   ${report.prodPath}`);
   lines.push('');
   lines.push('Structural Invariants:');

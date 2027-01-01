@@ -3,9 +3,18 @@ import { execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { Command } from 'commander';
-import { config, ensureRuntimeDirs } from './config.js';
+import {
+  config,
+  ensureRuntimeDirs,
+  isOvertureRegionPreset,
+  OVERTURE_REGION_PRESETS,
+  parseBboxString,
+  type OvertureRegionPreset,
+} from './config.js';
 import { MenuStore } from './db/store.js';
+import { mergeCompactedMenuDbs } from './db/merge.js';
 import { runSeedStage } from './seed/sccSocrata.js';
+import { runOvertureSeedStage } from './seed/overtureSeed.js';
 import {
   buildOvertureSpatialIndex,
   loadOverturePlaces,
@@ -26,7 +35,11 @@ import {
 } from './query/search.js';
 import { exportToJsonl, generatePilotReports } from './report/pilotReport.js';
 import { BudgetCapError, BudgetTracker } from './budget.js';
-import { formatIndexGateReport, runIndexGate } from './eval/indexGate.js';
+import {
+  formatIndexGateReport,
+  parseIndexGateRegion,
+  runIndexGate,
+} from './eval/indexGate.js';
 
 function openStore(dbPath?: string): MenuStore {
   ensureRuntimeDirs();
@@ -84,33 +97,91 @@ program
   .version('0.2.0')
   .option('--db <path>', 'Override SQLite database path');
 
+const REGION_PRESET_NAMES = Object.keys(OVERTURE_REGION_PRESETS).join(', ');
+
 program
   .command('seed')
   .description(
-    'Stage 1: Seed 150 stratified San Jose restaurants (default), stratified county canary (--canary <n>), or all Santa Clara County restaurants (--all) + 18 golden edge cases',
+    'Stage 1: Seed restaurants from Santa Clara County DEH (--source scc, default) or Universal Overture Maps Places (--source overture --region <preset> | --bbox <minLng,minLat,maxLng,maxLat>)',
   )
+  .option('--source <source>', 'Seed data source: scc (default) or overture', 'scc')
+  .option(
+    '--region <preset>',
+    `Overture region preset (${REGION_PRESET_NAMES}) when using --source overture`,
+  )
+  .option(
+    '--bbox <minLng,minLat,maxLng,maxLat>',
+    'Custom bounding box (minLng,minLat,maxLng,maxLat) when using --source overture',
+  )
+  .option(
+    '--min-confidence <n>',
+    'Minimum Overture confidence threshold (0-1) when using --source overture',
+    String(config.overtureSeedMinConfidence),
+  )
+  .option('--force-refresh', 'Bypass local Overture S3 JSON cache when using --source overture')
+  .option('--skip-golden', 'Skip merging regional golden benchmark spots when using --source overture')
   .option('--all', 'Seed all eligible Santa Clara County DEH restaurants (no 150-row pilot cap)')
-  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
-  .option('--city <city>', 'Filter SCC DEH seed to a specific city (e.g. SUNNYVALE, CUPERTINO)')
-  .option('--zip <zip>', 'Filter SCC DEH seed to a specific 5-digit ZIP code')
+  .option('--canary <n>', 'Seed a deterministic proportional stratified canary sample of <n> restaurants')
+  .option('--city <city>', 'Filter seed to a specific city (e.g. SUNNYVALE, SAN FRANCISCO)')
+  .option('--zip <zip>', 'Filter seed to a specific 5-digit ZIP code')
   .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
-  .option('--skip-scc', 'Only seed the golden edge-case restaurants')
+  .option('--skip-scc', 'Only seed the golden edge-case restaurants (scc source only)')
   .option('--salt <seed>', 'Deterministic sampling salt (pilot/canary mode)', 'sj-pilot-v1')
   .action(async (opts) => {
+    const source = String(opts.source ?? 'scc').trim().toLowerCase();
+    if (source !== 'scc' && source !== 'overture') {
+      throw new Error(`Invalid --source "${opts.source}". Expected "scc" or "overture".`);
+    }
+
     const store = openStore(program.opts().db);
     const start = Date.now();
     try {
-      const summary = await runSeedStage(store, {
-        skipScc: Boolean(opts.skipScc),
-        all: Boolean(opts.all),
-        canaryCount: parseIntOpt(opts.canary),
-        city: opts.city,
-        zip: opts.zip,
-        includeNationalChains: Boolean(opts.includeNationalChains),
-        seedSalt: opts.salt,
-      });
-      console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
-      console.log(JSON.stringify(summary, null, 2));
+      if (source === 'overture') {
+        if (!opts.region && !opts.bbox) {
+          throw new Error(
+            `--source overture requires either --region <${REGION_PRESET_NAMES}> or --bbox <minLng,minLat,maxLng,maxLat>.`,
+          );
+        }
+        let region: OvertureRegionPreset | undefined;
+        if (opts.region) {
+          const normalizedRegion = String(opts.region).trim().toLowerCase();
+          if (!isOvertureRegionPreset(normalizedRegion)) {
+            throw new Error(
+              `Unknown --region "${opts.region}". Supported presets: ${REGION_PRESET_NAMES}`,
+            );
+          }
+          region = normalizedRegion;
+        }
+        const bbox = opts.bbox ? parseBboxString(String(opts.bbox)) : undefined;
+        const minConfidence = parseFloatOpt(opts.minConfidence) ?? config.overtureSeedMinConfidence;
+
+        const summary = await runOvertureSeedStage(store, {
+          region,
+          bbox,
+          minConfidence,
+          includeNationalChains: Boolean(opts.includeNationalChains),
+          includeGolden: !opts.skipGolden,
+          city: opts.city,
+          zip: opts.zip,
+          canaryCount: parseIntOpt(opts.canary),
+          seedSalt: opts.salt,
+          forceRefresh: Boolean(opts.forceRefresh),
+        });
+        console.log('Overture seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
+        console.log(JSON.stringify(summary, null, 2));
+      } else {
+        const summary = await runSeedStage(store, {
+          skipScc: Boolean(opts.skipScc),
+          all: Boolean(opts.all),
+          canaryCount: parseIntOpt(opts.canary),
+          city: opts.city,
+          zip: opts.zip,
+          includeNationalChains: Boolean(opts.includeNationalChains),
+          seedSalt: opts.salt,
+        });
+        console.log('Seed completed in', `${((Date.now() - start) / 1000).toFixed(1)}s`);
+        console.log(JSON.stringify(summary, null, 2));
+      }
     } finally {
       store.close();
     }
@@ -635,15 +706,30 @@ program
 program
   .command('run-all')
   .description(
-    'Resumable chunked Santa Clara County pipeline: seed --all (or --canary <n>) -> batched resolve/crawl/extract with SIGINT checkpointing & rotating SQLite backups -> report & export',
+    'Resumable chunked regional pipeline: seed (SCC DEH or --source overture --region/--bbox) -> batched resolve/crawl/extract with SIGINT checkpointing & rotating SQLite backups -> report & export',
   )
+  .option('--source <source>', 'Seed data source: scc (default) or overture', 'scc')
+  .option(
+    '--region <preset>',
+    `Overture region preset (${REGION_PRESET_NAMES}) when using --source overture`,
+  )
+  .option(
+    '--bbox <minLng,minLat,maxLng,maxLat>',
+    'Custom bounding box (minLng,minLat,maxLng,maxLat) when using --source overture',
+  )
+  .option(
+    '--min-confidence <n>',
+    'Minimum Overture confidence threshold (0-1) when using --source overture',
+    String(config.overtureSeedMinConfidence),
+  )
+  .option('--skip-golden', 'Skip merging regional golden benchmark spots during Overture seed')
   .option('--batch-size <n>', 'Restaurants processed per resumable batch', '500')
   .option('--max-batches <n>', 'Optional max batches to execute in this invocation')
-  .option('--canary <n>', 'Seed a deterministic proportional cross-county canary sample of <n> restaurants + 18 golden')
-  .option('--city <city>', 'Optional single-city filter for SCC seed')
-  .option('--zip <zip>', 'Optional single-ZIP filter for SCC seed')
+  .option('--canary <n>', 'Seed a deterministic proportional stratified canary sample of <n> restaurants')
+  .option('--city <city>', 'Optional single-city filter for seed')
+  .option('--zip <zip>', 'Optional single-ZIP filter for seed')
   .option('--include-national-chains', 'Include top ~25 national fast-food/coffee chains (excluded by default)')
-  .option('--skip-seed', 'Skip re-fetching SCC DEH seed (resume existing DB directly)')
+  .option('--skip-seed', 'Skip re-fetching seed (resume existing DB directly)')
   .option('--resolve-concurrency <n>', 'Parallel URL resolve workers', String(config.resolveConcurrency))
   .option('--crawl-concurrency <n>', 'Parallel crawl workers', String(config.crawlConcurrency))
   .option('--extract-concurrency <n>', 'Parallel extraction workers', String(config.extractConcurrency))
@@ -653,6 +739,11 @@ program
   .option('--max-serpapi-calls <n>', 'Hard cap on total SerpApi API calls across batches', String(config.maxSerpApiCalls))
   .option('--max-budget <usd>', 'Override hard Bedrock budget cap in USD')
   .action(async (opts) => {
+    const source = String(opts.source ?? 'scc').trim().toLowerCase();
+    if (source !== 'scc' && source !== 'overture') {
+      throw new Error(`Invalid --source "${opts.source}". Expected "scc" or "overture".`);
+    }
+
     const store = openStore(program.opts().db);
     const runId = crypto.randomUUID().slice(0, 8);
     const runStart = Date.now();
@@ -664,6 +755,10 @@ program
       value: parseNonNegIntOpt(opts.maxSerpapiCalls) ?? config.maxSerpApiCalls,
     };
     const interrupt = createInterruptController();
+    const backupPrefix =
+      source === 'overture'
+        ? `${String(opts.region || 'overture').toLowerCase()}-batch`
+        : 'scc-batch';
 
     try {
       const recovered = store.recoverStuckRunningJobs();
@@ -672,41 +767,77 @@ program
       }
 
       if (!opts.skipSeed) {
-        console.log(
-          canaryCount
-            ? `=== Stage 1: Seed (Santa Clara County Stratified Canary: ${canaryCount} + 18 golden) ===`
-            : '=== Stage 1: Seed (Santa Clara County All) ===',
-        );
-        const seedRes = await runSeedStage(store, {
-          all: !canaryCount,
-          canaryCount,
-          city: opts.city,
-          zip: opts.zip,
-          includeNationalChains: Boolean(opts.includeNationalChains),
-        });
-        console.log(
-          JSON.stringify(
-            {
-              mode: seedRes.mode,
-              rawFetched: seedRes.rawFetched,
-              filteredOut: seedRes.filteredOut,
-              nationalChainsExcluded: seedRes.nationalChainsExcluded,
-              deduped: seedRes.deduped,
-              eligiblePool: seedRes.eligiblePool,
-              seeded: seedRes.pilotSampled,
-              goldenUpserted: seedRes.goldenUpserted,
-              citiesCount: Object.keys(seedRes.byCity).length,
-            },
-            null,
-            2,
-          ),
-        );
+        if (source === 'overture') {
+          if (!opts.region && !opts.bbox) {
+            throw new Error(
+              `--source overture requires either --region <${REGION_PRESET_NAMES}> or --bbox <minLng,minLat,maxLng,maxLat>.`,
+            );
+          }
+          let region: OvertureRegionPreset | undefined;
+          if (opts.region) {
+            const normalizedRegion = String(opts.region).trim().toLowerCase();
+            if (!isOvertureRegionPreset(normalizedRegion)) {
+              throw new Error(
+                `Unknown --region "${opts.region}". Supported presets: ${REGION_PRESET_NAMES}`,
+              );
+            }
+            region = normalizedRegion;
+          }
+          const bbox = opts.bbox ? parseBboxString(String(opts.bbox)) : undefined;
+          const minConfidence =
+            parseFloatOpt(opts.minConfidence) ?? config.overtureSeedMinConfidence;
+
+          console.log(
+            `=== Stage 1: Seed (Overture Maps: ${region ?? 'custom_bbox'}) ===`,
+          );
+          const seedRes = await runOvertureSeedStage(store, {
+            region,
+            bbox,
+            minConfidence,
+            includeNationalChains: Boolean(opts.includeNationalChains),
+            includeGolden: !opts.skipGolden,
+            city: opts.city,
+            zip: opts.zip,
+            canaryCount,
+          });
+          console.log(JSON.stringify(seedRes, null, 2));
+        } else {
+          console.log(
+            canaryCount
+              ? `=== Stage 1: Seed (Santa Clara County Stratified Canary: ${canaryCount} + 18 golden) ===`
+              : '=== Stage 1: Seed (Santa Clara County All) ===',
+          );
+          const seedRes = await runSeedStage(store, {
+            all: !canaryCount,
+            canaryCount,
+            city: opts.city,
+            zip: opts.zip,
+            includeNationalChains: Boolean(opts.includeNationalChains),
+          });
+          console.log(
+            JSON.stringify(
+              {
+                mode: seedRes.mode,
+                rawFetched: seedRes.rawFetched,
+                filteredOut: seedRes.filteredOut,
+                nationalChainsExcluded: seedRes.nationalChainsExcluded,
+                deduped: seedRes.deduped,
+                eligiblePool: seedRes.eligiblePool,
+                seeded: seedRes.pilotSampled,
+                goldenUpserted: seedRes.goldenUpserted,
+                citiesCount: Object.keys(seedRes.byCity).length,
+              },
+              null,
+              2,
+            ),
+          );
+        }
       }
 
-      // Preload Overture spatial index ONCE across all batches
+      // Preload Overture spatial index ONCE across all batches (only needed for non-Overture seeds like SCC DEH)
       let preloadedOvertureIndex: OvertureSpatialIndex | null = null;
-      const pendingResolveCount = store.getRestaurantsForStage('resolve', { limit: 1 }).length;
-      if (pendingResolveCount > 0) {
+      const pendingResolveTargets = store.getRestaurantsForStage('resolve', { limit: 25 });
+      if (pendingResolveTargets.some((r) => r.source !== 'overture')) {
         try {
           console.log(
             `Preloading Overture Maps Places (${config.overtureRelease}) for Santa Clara County once for all batches...`,
@@ -765,7 +896,7 @@ program
           if (opts.backup !== false) {
             const backupPath = store.createRotatingBackup(
               config.backupsDir,
-              `scc-batch`,
+              backupPrefix,
               config.maxRollingBackups,
             );
             if (backupPath) {
@@ -773,7 +904,7 @@ program
             }
           }
         } else {
-          console.log('No remaining pending jobs — full Santa Clara County run complete.');
+          console.log('No remaining pending jobs — full regional run complete.');
           break;
         }
       }
@@ -1075,6 +1206,43 @@ program
   });
 
 program
+  .command('merge-db')
+  .description(
+    'Append-merge a secondary compacted menu DB (e.g. SF) onto a base compacted DB (e.g. SCC) while preserving every base restaurant/dish ID, rebuilding dishes_fts & dishes_fts_cjk, and verifying quick_check + FK + 50 base anchors',
+  )
+  .requiredOption('--base <path>', 'Base compacted SQLite DB whose IDs are strictly preserved (e.g. scc-menus-compact.db)')
+  .requiredOption('--append <path>', 'Secondary compacted SQLite DB to append (e.g. sf-menus-compact.db)')
+  .requiredOption('--out <path>', 'Destination path for merged compacted SQLite DB (e.g. bay-area-menus-compact.db)')
+  .option('--json', 'Output raw JSON summary')
+  .action((opts) => {
+    const summary = mergeCompactedMenuDbs({
+      basePath: opts.base,
+      appendPath: opts.append,
+      outPath: opts.out,
+    });
+    if (opts.json) {
+      console.log(JSON.stringify(summary, null, 2));
+    } else {
+      const toMb = (b: number) => `${(b / (1024 * 1024)).toFixed(2)} MB`;
+      console.log(
+        `[merge-db] ${summary.basePath} + ${summary.appendPath} -> ${summary.outputPath} (${toMb(summary.outputBytes)}) in ${(summary.durationMs / 1000).toFixed(2)}s`,
+      );
+      console.log(
+        `  Base preserved: restaurants=${summary.baseCounts.restaurants} (maxId=${summary.baseCounts.maxRestaurantId}), dishes=${summary.baseCounts.dishes}, embeddings=${summary.baseCounts.dishEmbeddings}, anchorsVerified=${summary.baseAnchorsVerified}`,
+      );
+      console.log(
+        `  Appended:       restaurants=${summary.appendedCounts.restaurants} (skippedDupes=${summary.appendedCounts.skippedDuplicateRestaurants}), dishes=${summary.appendedCounts.dishes}, embeddings=${summary.appendedCounts.dishEmbeddings}`,
+      );
+      console.log(
+        `  Merged totals:  restaurants=${summary.mergedCounts.restaurants}, dishes=${summary.mergedCounts.dishes} (main=${summary.mergedCounts.mainDishes}), embeddings=${summary.mergedCounts.dishEmbeddings}, fts=${summary.mergedCounts.dishesFts}, fts_cjk=${summary.mergedCounts.dishesFtsCjk}`,
+      );
+      console.log(
+        `  Integrity:      quick_check=${summary.quickCheckOk ? 'OK' : 'FAIL'}, foreign_key_errors=${summary.foreignKeyErrors}`,
+      );
+    }
+  });
+
+program
   .command('audit-geo')
   .description(
     'Phase 2: Audit indexed restaurants & snapshots for wrong-city/out-of-state website resolution (dry-run by default; pass --quarantine to purge rejected rows)',
@@ -1146,6 +1314,7 @@ program
   )
   .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
   .option('--prod <path>', 'Optional path to current production SQLite index DB for A/B counterfactual diff')
+  .option('--region <region>', 'Geographic region bounds & golden list: scc (default), sf, bay_area', 'scc')
   .option('--offline', 'Run fast $0 offline structural + retrieval-candidate check (--skip-llm)')
   .option('--structural-only', 'Run structural DB invariants only (< 5s, $0)')
   .option('--max-duplicate-rate <pct>', 'Hard max duplicate dish rate %', '0.5')
@@ -1158,6 +1327,7 @@ program
     const report = runIndexGate({
       candidatePath: opts.candidate,
       prodPath: opts.prod ?? null,
+      region: parseIndexGateRegion(opts.region),
       offline: Boolean(opts.offline),
       structuralOnly: Boolean(opts.structuralOnly),
       maxDuplicateRatePct: parseFloatOpt(opts.maxDuplicateRate),
@@ -1185,6 +1355,7 @@ program
   )
   .requiredOption('--candidate <path>', 'Path to candidate compacted SQLite index DB')
   .option('--prod <path>', 'Optional current production DB for counterfactual 2x2 A/B diff')
+  .option('--gate-region <region>', 'Geographic region bounds & golden list for gate: scc (default), sf, bay_area', 'scc')
   .option('--bucket <name>', 'Target S3 bucket', process.env.DISHMAP_INDEX_BUCKET ?? 'dishmap-menu-index-236553837104')
   .option('--key <key>', 'Target S3 object key', 'scc-menus-compact.db')
   .option('--region <region>', 'AWS region', process.env.AWS_REGION ?? 'us-west-2')
@@ -1203,6 +1374,7 @@ program
     const report = runIndexGate({
       candidatePath: opts.candidate,
       prodPath: opts.prod ?? null,
+      region: parseIndexGateRegion(opts.gateRegion),
       offline: Boolean(opts.offline),
       structuralOnly: Boolean(opts.structuralOnly),
       maxBudgetUsd: parseFloatOpt(opts.maxBudgetUsd),

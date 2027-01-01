@@ -242,4 +242,103 @@ describe('Indexer Counterfactual Release Gate (3B)', () => {
       clean.cleanup();
     }
   });
+
+  it('supports sf and bay_area coordinate bounds and regional golden lists without false OOB flags', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-index-gate-sf-'));
+    const dbPath = path.join(dir, 'bay-area.db');
+    try {
+      const db = new DatabaseSync(dbPath);
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT 'SAN FRANCISCO',
+          postal_code TEXT NOT NULL DEFAULT '94110',
+          lat REAL,
+          lng REAL,
+          phone TEXT,
+          website_url TEXT,
+          source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL,
+          native_name TEXT,
+          category TEXT,
+          description TEXT,
+          price_raw TEXT,
+          price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0,
+          flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]',
+          vibe_cues TEXT,
+          source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE VIRTUAL TABLE dishes_fts_cjk USING fts5(cjk_tokens, tokenize='unicode61');
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY,
+          model_id TEXT NOT NULL,
+          dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL,
+          vector_i8 BLOB NOT NULL,
+          l2_norm REAL NOT NULL,
+          vibe_cues TEXT
+        );
+      `);
+      const vec = new Uint8Array(new Int8Array([10, 20, 30, 40]).buffer);
+      const rScc = db
+        .prepare(
+          `INSERT INTO restaurants (name, city, postal_code, lat, lng, website_url)
+           VALUES ('Bui Vien', 'SAN JOSE', '95122', 37.3316, -121.8568, 'https://eatbuivien.com/menu') RETURNING id`,
+        )
+        .get() as { id: number };
+      const rSf = db
+        .prepare(
+          `INSERT INTO restaurants (name, city, postal_code, lat, lng, website_url)
+           VALUES ('Tartine Bakery', 'SAN FRANCISCO', '94110', 37.7614, -122.4241, 'https://tartinebakery.com/') RETURNING id`,
+        )
+        .get() as { id: number };
+      for (const [rid, rawName, url] of [
+        [rScc.id, 'Súp Măng Cua', 'https://eatbuivien.com/menu'],
+        [rSf.id, 'Morning Bun', 'https://tartinebakery.com/'],
+      ] as const) {
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, is_addon, vibe_cues, source_url)
+             VALUES (?, ?, ?, 'Signature dish', 0, 'warm comforting', ?) RETURNING id`,
+          )
+          .get(rid, rawName, rawName, url) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+           VALUES (?, ?, ?, '', 'Signature dish', '', '')`,
+        ).run(d.id, rawName, rawName);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm, vibe_cues)
+           VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, 54.77, 'warm comforting')`,
+        ).run(d.id, `h-${d.id}`, vec);
+      }
+      db.close();
+
+      // Default scc bounds flag Tartine Bakery (lat 37.7614) as out-of-bounds
+      const sccReport = runIndexGate({ candidatePath: dbPath, structuralOnly: true, region: 'scc' });
+      assert.equal(sccReport.passed, false);
+      assert.equal(sccReport.structural.outOfBoundsCoords, 1);
+
+      // bay_area bounds accept both SCC and SF and count both golden lists (36 total)
+      const bayReport = runIndexGate({ candidatePath: dbPath, structuralOnly: true, region: 'bay_area' });
+      assert.equal(bayReport.passed, true);
+      assert.equal(bayReport.structural.outOfBoundsCoords, 0);
+      assert.equal(bayReport.structural.goldenTotal, 36);
+      assert.equal(bayReport.structural.goldenWithDishesCount, 2);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

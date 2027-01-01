@@ -5,6 +5,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { MenuStore } from './db/store.js';
+import { mergeCompactedMenuDbs } from './db/merge.js';
 import { DISHES_FTS_COLUMNS } from './db/fts.js';
 import {
   filterAndDedupeSccRecords,
@@ -22,10 +23,20 @@ import {
 } from './discover/hostPolicy.js';
 import { extractPdfLinks, selectMenuSubLinks } from './discover/menuLinks.js';
 import {
+  OVERTURE_REGION_PRESETS,
+  parseBboxString,
+} from './config.js';
+import {
+  filterAndDedupeOverturePlaces,
+  runOvertureSeedStage,
+} from './seed/overtureSeed.js';
+import {
   buildOvertureSpatialIndex,
   isNonFoodOvertureCategory,
+  isOvertureFoodCategory,
   matchRestaurantToOverture,
   type OverturePlace,
+  type OvertureSeedPlace,
 } from './discover/overture.js';
 import { AsyncSemaphore, isPrivateIp } from './net/guard.js';
 import { looksLikeWafChallenge } from './fetch/robots.js';
@@ -1676,6 +1687,303 @@ describe('Track 2 — dish_embeddings, Cohere int8 embed stage, and searchDishes
   });
 });
 
+describe('Phase 2a — Universal Overture Maps Places Seed & Region Presets', () => {
+  it('validates Bay Area region presets and parses custom --bbox strings', () => {
+    for (const key of ['sf', 'san_mateo', 'alameda', 'contra_costa', 'scc', 'bay_area_core5'] as const) {
+      const box = OVERTURE_REGION_PRESETS[key];
+      assert.ok(box.minLon < box.maxLon, `${key} minLon < maxLon`);
+      assert.ok(box.minLat < box.maxLat, `${key} minLat < maxLat`);
+    }
+    const parsed = parseBboxString('-122.52,37.708,-122.355,37.815');
+    assert.deepEqual(parsed, {
+      minLon: -122.52,
+      minLat: 37.708,
+      maxLon: -122.355,
+      maxLat: 37.815,
+    });
+    assert.throws(() => parseBboxString('-122.3,37.7,-122.5,37.8'));
+    assert.throws(() => parseBboxString('bad,bbox'));
+  });
+
+  it('filters Overture places by status/confidence/food category/chains, preserves SF locals, carries crawlable websites, and dedupes 75m keeping richer record', async () => {
+    assert.equal(isOvertureFoodCategory('restaurant', 'vietnamese_restaurant', ['food_and_drink', 'restaurant']), true);
+    assert.equal(isOvertureFoodCategory('casual_eatery', 'bakery', ['food_and_drink', 'bakery']), true);
+    assert.equal(isOvertureFoodCategory('bar', 'cocktail_bar', ['food_and_drink', 'bar']), true);
+    assert.equal(isOvertureFoodCategory('lounge', 'airport_lounge', ['food_and_drink', 'lounge']), false);
+    assert.equal(isOvertureFoodCategory('distillery', 'distillery', ['food_and_drink', 'distillery']), false);
+    assert.equal(isOvertureFoodCategory('grocery_store', 'grocery_store', ['shopping', 'grocery_store']), false);
+
+    // Legacy directory/reservation junk domains caught in SF dry-run must be rejected
+    assert.equal(isRejectedDomain('https://sanfrancisco.menupages.com/restaurants/demo'), true);
+    assert.equal(isRejectedDomain('http://www.citysearch.com/profile/889381/yamo.html'), true);
+    assert.equal(isRejectedDomain('https://www.opentable.com/r/son-and-garden'), true);
+
+    // SF neighborhood/saint names must NOT be falsely filtered by SCC-specific rules
+    assert.equal(isNonRestaurantName('St Francis Fountain', 'SAN FRANCISCO'), false);
+    assert.equal(isNonRestaurantName('Marina Submarine', 'SAN FRANCISCO'), false);
+    assert.equal(isNonRestaurantName('ST-WILBUR HALL', 'STANFORD'), true);
+    assert.equal(isNonRestaurantName('Tartine Restaurant Group, Llc', 'SAN FRANCISCO'), true);
+
+    const samplePlaces: OvertureSeedPlace[] = [
+      // 1. Valid SF spot with official site + DoorDash fallback
+      {
+        id: 'ov-tartine',
+        name: 'Tartine Bakery',
+        normalized_name: normalizeText('Tartine Bakery'),
+        lat: 37.7614,
+        lng: -122.4241,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '600 Guerrero St',
+        city: 'San Francisco',
+        postal_code: '94110-1501',
+        region: 'CA',
+        websites: ['https://www.doordash.com/store/tartine', 'https://tartinebakery.com/'],
+        socials: ['https://www.instagram.com/tartinebakery'],
+        phones: ['4154872600'],
+      },
+      // 2. Duplicate within 75m (missing ZIP, lower confidence, no website) -> must collapse into Tartine Bakery
+      {
+        id: 'ov-tartine-dup',
+        name: 'Tartine Bakery SF',
+        normalized_name: normalizeText('Tartine Bakery SF'),
+        lat: 37.76145,
+        lng: -122.42415,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.82,
+        address: '600 Guerrero St',
+        city: 'SF',
+        postal_code: '',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+      // 2b. Legal-entity LLC duplicate sharing same official URL at same storefront -> must collapse into DBA Tartine Bakery
+      {
+        id: 'ov-tartine-llc',
+        name: '600 Guerrero Holdings Llc',
+        normalized_name: normalizeText('600 Guerrero Holdings Llc'),
+        lat: 37.76142,
+        lng: -122.42412,
+        category: 'bakery',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'bakery',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'bakery'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '600 Guerrero St',
+        city: 'San Francisco',
+        postal_code: '94110',
+        region: 'CA',
+        websites: ['https://tartinebakery.com/'],
+        socials: [],
+        phones: [],
+      },
+      // 3. Valid SF spot whose `websites[]` only has Instagram -> website_url MUST remain null (resolve pending), Instagram saved in fallback_url
+      {
+        id: 'ov-swan',
+        name: 'Swan Oyster Depot',
+        normalized_name: normalizeText('Swan Oyster Depot'),
+        lat: 37.7897,
+        lng: -122.4206,
+        category: 'seafood_restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'seafood_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant', 'seafood_restaurant'],
+        operating_status: 'open',
+        confidence: 0.98,
+        address: '1517 Polk St',
+        city: 'San Francisco',
+        postal_code: '94109',
+        region: 'CA',
+        websites: ['https://www.instagram.com/swanoysterdepotsf/'],
+        socials: [],
+        phones: ['4156731101'],
+      },
+      // 4. Valid SF local with "St " and "Marina" names -> must NOT be dropped
+      {
+        id: 'ov-st-francis',
+        name: 'St Francis Fountain',
+        normalized_name: normalizeText('St Francis Fountain'),
+        lat: 37.7525,
+        lng: -122.4095,
+        category: 'diner',
+        basic_category: 'casual_eatery',
+        taxonomy_primary: 'diner',
+        taxonomy_hierarchy: ['food_and_drink', 'casual_eatery', 'diner'],
+        operating_status: 'open',
+        confidence: 0.95,
+        address: '2801 24th St',
+        city: 'San Francisco',
+        postal_code: '94110',
+        region: 'CA',
+        websites: ['https://order.toasttab.com/online/st-francis-fountain'],
+        socials: [],
+        phones: [],
+      },
+      // 5. Filtered out: national chain
+      {
+        id: 'ov-starbucks',
+        name: 'Starbucks',
+        normalized_name: normalizeText('Starbucks'),
+        lat: 37.78,
+        lng: -122.41,
+        category: 'coffee_shop',
+        basic_category: 'coffee_shop',
+        taxonomy_primary: 'coffee_shop',
+        taxonomy_hierarchy: ['food_and_drink', 'coffee_shop'],
+        operating_status: 'open',
+        confidence: 0.99,
+        address: '100 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: ['https://starbucks.com'],
+        socials: [],
+        phones: [],
+      },
+      // 6. Filtered out: low confidence (< 0.75)
+      {
+        id: 'ov-low-conf',
+        name: 'Ghost Noodle Shop',
+        normalized_name: normalizeText('Ghost Noodle Shop'),
+        lat: 37.781,
+        lng: -122.412,
+        category: 'restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'chinese_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant'],
+        operating_status: 'open',
+        confidence: 0.62,
+        address: '200 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+      // 7. Filtered out: operating_status != 'open'
+      {
+        id: 'ov-closed',
+        name: 'Closed Bistro',
+        normalized_name: normalizeText('Closed Bistro'),
+        lat: 37.782,
+        lng: -122.413,
+        category: 'restaurant',
+        basic_category: 'restaurant',
+        taxonomy_primary: 'french_restaurant',
+        taxonomy_hierarchy: ['food_and_drink', 'restaurant'],
+        operating_status: 'permanently_closed',
+        confidence: 0.95,
+        address: '300 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: ['https://closedbistro.example.com'],
+        socials: [],
+        phones: [],
+      },
+      // 8. Filtered out: non-food category
+      {
+        id: 'ov-grocery',
+        name: 'Corner Fresh Market',
+        normalized_name: normalizeText('Corner Fresh Market'),
+        lat: 37.783,
+        lng: -122.414,
+        category: 'grocery_store',
+        basic_category: 'grocery_store',
+        taxonomy_primary: 'grocery_store',
+        taxonomy_hierarchy: ['shopping', 'grocery_store'],
+        operating_status: 'open',
+        confidence: 0.96,
+        address: '400 Market St',
+        city: 'San Francisco',
+        postal_code: '94105',
+        region: 'CA',
+        websites: [],
+        socials: [],
+        phones: [],
+      },
+    ];
+
+    const filtered = filterAndDedupeOverturePlaces(samplePlaces, { minConfidence: 0.75 });
+    assert.equal(filtered.accepted.length, 3);
+    assert.equal(filtered.dedupedCount, 2);
+    assert.equal(filtered.nationalChainsExcluded, 1);
+    assert.equal(filtered.filteredNonOpenOrLowConf, 2);
+    assert.equal(filtered.filteredNonFoodCategory, 1);
+    assert.equal(filtered.withCrawlableWebsiteCount, 2);
+    assert.equal(filtered.withMarketplaceFallbackOnlyCount, 1);
+
+    const tartine = filtered.accepted.find((r) => r.overture_id === 'ov-tartine')!;
+    assert.equal(tartine.website_url, 'https://tartinebakery.com/');
+    assert.equal(tartine.website_source, 'overture');
+    assert.equal(tartine.source_type, 'official_site');
+    assert.equal(tartine.fallback_url, 'https://www.doordash.com/store/tartine');
+    assert.equal(tartine.postal_code, '94110');
+
+    const swan = filtered.accepted.find((r) => r.overture_id === 'ov-swan')!;
+    assert.equal(swan.website_url, null);
+    assert.equal(swan.website_source, null);
+    assert.equal(swan.fallback_url, 'https://www.instagram.com/swanoysterdepotsf/');
+
+    // Verify runOvertureSeedStage marks pre-populated official sites as resolved/done (skipping Stage 2 nova_grounding)
+    // while leaving social-only spots pending for Stage 2 resolve, and merges SF golden benchmark spots without duplication.
+    const store = new MenuStore(':memory:');
+    try {
+      const summary = await runOvertureSeedStage(store, {
+        region: 'sf',
+        includeGolden: false,
+        loadPlacesFn: async () => samplePlaces,
+      });
+      assert.equal(summary.seeded, 3);
+      assert.equal(summary.goldenUpserted, 0);
+      assert.equal(summary.withCrawlableWebsite, 2);
+      assert.equal(summary.withMarketplaceFallbackOnly, 1);
+
+      const pendingResolve = store.getRestaurantsForStage('resolve');
+      assert.deepEqual(
+        pendingResolve.map((r) => r.name),
+        ['Swan Oyster Depot'],
+      );
+
+      const pendingCrawl = store.getRestaurantsForStage('crawl');
+      assert.deepEqual(
+        pendingCrawl.map((r) => r.name).sort(),
+        ['St Francis Fountain', 'Tartine Bakery'],
+      );
+
+      // Now run with includeGolden: true -> Tartine Bakery & Swan Oyster Depot merge in-place (is_golden = 1)
+      const goldenSummary = await runOvertureSeedStage(store, {
+        region: 'sf',
+        includeGolden: true,
+        loadPlacesFn: async () => samplePlaces,
+      });
+      assert.equal(goldenSummary.goldenUpserted, 18);
+      const allGolden = store.getAllRestaurants().filter((r) => r.is_golden === 1);
+      assert.equal(allGolden.length, 18);
+      const goldenTartines = store
+        .getAllRestaurants()
+        .filter((r) => r.name === 'Tartine Bakery');
+      assert.equal(goldenTartines.length, 1);
+      assert.equal(goldenTartines[0].is_golden, 1);
+      assert.equal(goldenTartines[0].website_url, 'https://tartinebakery.com/');
+    } finally {
+      store.close();
+    }
+  });
+});
+
 describe('Phase 2 — Schema migration, raw_name dedupe, two-tier enrichment, and DB compaction', () => {
   it('non-destructively migrates an older 6-column dishes_fts SQLite DB to 9 columns + enrichment columns', () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-migrate-test-'));
@@ -2384,6 +2692,258 @@ describe('Phase 2 — Schema migration, raw_name dedupe, two-tier enrichment, an
         assert.ok(embRow.l2_norm > 0);
       } finally {
         compactDb.close();
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('append-merges two compacted DBs while strictly preserving base IDs, deduplicating overlaps, remapping embeddings, and rebuilding FTS5 + CJK', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'indexer-merge-test-'));
+    const sccSrcPath = path.join(tmpDir, 'scc-src.db');
+    const sfSrcPath = path.join(tmpDir, 'sf-src.db');
+    const sccCompactPath = path.join(tmpDir, 'scc-compact.db');
+    const sfCompactPath = path.join(tmpDir, 'sf-compact.db');
+    const mergedPath = path.join(tmpDir, 'bay-area-compact.db');
+    const vec = new Int8Array([40, 30, 20, 10]);
+
+    try {
+      // Build compacted SCC base DB
+      const sccStore = new MenuStore(sccSrcPath);
+      let sccRest1Id = 0;
+      let sccDish1Id = 0;
+      try {
+        sccRest1Id = sccStore.upsertRestaurant({
+          external_id: 'scc-101',
+          overture_id: 'ov-shared-border',
+          name: 'Pho Ha Noi',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.3316,
+          lng: -121.8568,
+          website_url: 'https://phohanoi.example.com',
+        });
+        const sid = sccStore.upsertSnapshot({
+          restaurant_id: sccRest1Id,
+          source_url: 'https://phohanoi.example.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: 'Bún Đậu Mắm Tôm $19.00',
+          content_hash: sha256('scc-menu'),
+        });
+        sccStore.replaceDishesForRestaurant(sccRest1Id, sid, sha256('scc-v1'), [
+          {
+            raw_name: 'Bún Đậu Mắm Tôm',
+            canonical_name: 'Vermicelli with Fried Tofu and Shrimp Paste',
+            native_name: 'Bún Đậu Mắm Tôm',
+            category: 'Specialties',
+            description: 'Crispy fried tofu and fermented shrimp paste platter',
+            price_raw: '$19.00',
+            price_min_cents: 1900,
+            price_max_cents: 1900,
+            variants: [],
+            is_addon: false,
+            flavor_tags: ['umami', 'crispy'],
+            dietary_tags: [],
+            source_url: 'https://phohanoi.example.com/menu',
+          },
+        ]);
+        sccDish1Id = sccStore.getDishesForRestaurant(sccRest1Id)[0].id;
+        sccStore.applyDishEnrichmentsBatch([
+          {
+            dishIds: [sccDish1Id],
+            canonical_concept: 'Vietnamese Tofu Vermicelli Platter',
+            aliases: ['bun dau mam tom', 'hanoi tofu platter'],
+            dish_format: 'dry_noodle',
+            vibe_cues: 'savory funky crispy authentic hanoi',
+          },
+        ]);
+        sccStore.upsertDishEmbeddingsBatch([
+          {
+            dish_id: sccDish1Id,
+            model_id: 'cohere.embed-multilingual-v3',
+            dims: 4,
+            text_hash: sha256('scc-dish-1'),
+            vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: 'savory funky crispy authentic hanoi',
+          },
+        ]);
+        sccStore.compactDatabase(sccCompactPath);
+      } finally {
+        sccStore.close();
+      }
+
+      // Build compacted SF append DB (1 duplicate border spot sharing overture_id + 1 new SF spot with CJK dish)
+      const sfStore = new MenuStore(sfSrcPath);
+      try {
+        const dupId = sfStore.upsertRestaurant({
+          external_id: 'overture:ov-shared-border',
+          overture_id: 'ov-shared-border',
+          source: 'overture',
+          name: 'Pho Ha Noi Border Dup',
+          city: 'SAN JOSE',
+          postal_code: '95122',
+          lat: 37.3316,
+          lng: -121.8568,
+        });
+        const dupSid = sfStore.upsertSnapshot({
+          restaurant_id: dupId,
+          source_url: 'https://dup.example.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: 'Dup Dish $10',
+          content_hash: sha256('dup-menu'),
+        });
+        sfStore.replaceDishesForRestaurant(dupId, dupSid, sha256('dup-v1'), [
+          {
+            raw_name: 'Duplicate Dish',
+            canonical_name: 'Duplicate Dish',
+            native_name: null,
+            category: 'Mains',
+            description: 'Should be skipped',
+            price_raw: '$10.00',
+            price_min_cents: 1000,
+            price_max_cents: 1000,
+            variants: [],
+            is_addon: false,
+            flavor_tags: [],
+            dietary_tags: [],
+            source_url: 'https://dup.example.com/menu',
+          },
+        ]);
+
+        const sfRestId = sfStore.upsertRestaurant({
+          external_id: 'overture:ov-sf-z-and-y',
+          overture_id: 'ov-sf-z-and-y',
+          source: 'overture',
+          name: 'Z & Y Restaurant',
+          city: 'SAN FRANCISCO',
+          postal_code: '94133',
+          lat: 37.7959,
+          lng: -122.4059,
+          website_url: 'https://zandyrestaurant.com/',
+        });
+        const sfSid = sfStore.upsertSnapshot({
+          restaurant_id: sfRestId,
+          source_url: 'https://zandyrestaurant.com/menu',
+          source_type: 'official_site',
+          fetch_tier: 'static_html',
+          raw_text: '麻婆豆腐 Mapo Tofu $16.95',
+          content_hash: sha256('sf-menu'),
+        });
+        sfStore.replaceDishesForRestaurant(sfRestId, sfSid, sha256('sf-v1'), [
+          {
+            raw_name: '麻婆豆腐 Mapo Tofu',
+            canonical_name: 'Sichuan Mapo Tofu',
+            native_name: '麻婆豆腐',
+            category: 'Sichuan Classics',
+            description: 'Silken tofu in fiery numbing chili bean sauce',
+            price_raw: '$16.95',
+            price_min_cents: 1695,
+            price_max_cents: 1695,
+            variants: [],
+            is_addon: false,
+            flavor_tags: ['spicy', 'numbing', 'mala'],
+            dietary_tags: [],
+            source_url: 'https://zandyrestaurant.com/menu',
+          },
+        ]);
+        const sfDishId = sfStore.getDishesForRestaurant(sfRestId)[0].id;
+        sfStore.applyDishEnrichmentsBatch([
+          {
+            dishIds: [sfDishId],
+            canonical_concept: 'Sichuan Mapo Tofu',
+            aliases: ['mapo doufu', 'mala tofu'],
+            dish_format: 'stir_fry',
+            vibe_cues: 'fiery numbing sichuan comforting rice-killer',
+          },
+        ]);
+        sfStore.upsertDishEmbeddingsBatch([
+          {
+            dish_id: sfDishId,
+            model_id: 'cohere.embed-multilingual-v3',
+            dims: 4,
+            text_hash: sha256('sf-dish-1'),
+            vector_i8: new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+            l2_norm: computeL2NormInt8(vec),
+            vibe_cues: 'fiery numbing sichuan comforting rice-killer',
+          },
+        ]);
+        sfStore.compactDatabase(sfCompactPath);
+      } finally {
+        sfStore.close();
+      }
+
+      const summary = mergeCompactedMenuDbs({
+        basePath: sccCompactPath,
+        appendPath: sfCompactPath,
+        outPath: mergedPath,
+      });
+
+      assert.equal(summary.quickCheckOk, true);
+      assert.equal(summary.foreignKeyErrors, 0);
+      assert.equal(summary.baseAnchorsVerified, 1);
+      assert.equal(summary.baseCounts.restaurants, 1);
+      assert.equal(summary.appendedCounts.restaurants, 1);
+      assert.equal(summary.appendedCounts.skippedDuplicateRestaurants, 1);
+      assert.equal(summary.mergedCounts.restaurants, 2);
+      assert.equal(summary.mergedCounts.dishes, 2);
+      assert.equal(summary.mergedCounts.dishEmbeddings, 2);
+      assert.equal(summary.mergedCounts.dishesFts, 2);
+      assert.equal(summary.mergedCounts.dishesFtsCjk, 1);
+
+      const mergedDb = new DatabaseSync(mergedPath, { readOnly: true });
+      try {
+        // 1. Journal mode is DELETE
+        const jm = mergedDb.prepare('PRAGMA journal_mode').get() as { journal_mode: string };
+        assert.equal(jm.journal_mode.toLowerCase(), 'delete');
+
+        // 2. Base SCC restaurant and dish IDs strictly preserved
+        const baseRest = mergedDb
+          .prepare('SELECT id, external_id, name FROM restaurants WHERE id = ?')
+          .get(sccRest1Id) as { id: number; external_id: string; name: string };
+        assert.equal(baseRest.external_id, 'scc-101');
+        assert.equal(baseRest.name, 'Pho Ha Noi');
+
+        const baseDish = mergedDb
+          .prepare('SELECT id, restaurant_id, canonical_concept FROM dishes WHERE id = ?')
+          .get(sccDish1Id) as { id: number; restaurant_id: number; canonical_concept: string };
+        assert.equal(baseDish.restaurant_id, sccRest1Id);
+        assert.equal(baseDish.canonical_concept, 'Vietnamese Tofu Vermicelli Platter');
+
+        // 3. Appended SF restaurant & dish received strictly higher IDs and remapped embedding
+        const sfRest = mergedDb
+          .prepare(`SELECT id, name FROM restaurants WHERE external_id = 'overture:ov-sf-z-and-y'`)
+          .get() as { id: number; name: string };
+        assert.ok(sfRest.id > sccRest1Id);
+        const sfDish = mergedDb
+          .prepare('SELECT id, restaurant_id FROM dishes WHERE restaurant_id = ?')
+          .get(sfRest.id) as { id: number; restaurant_id: number };
+        assert.ok(sfDish.id > sccDish1Id);
+        const sfEmb = mergedDb
+          .prepare('SELECT dish_id, dims FROM dish_embeddings WHERE dish_id = ?')
+          .get(sfDish.id) as { dish_id: number; dims: number };
+        assert.equal(sfEmb.dish_id, sfDish.id);
+        assert.equal(sfEmb.dims, 4);
+
+        // 4. Both FTS5 (Vietnamese Đ/đ folded + alias) and CJK bigram FTS5 work across both regions
+        const ftsViet = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts WHERE dishes_fts MATCH 'bun dau'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsViet.map((r) => r.rowid), [sccDish1Id]);
+
+        const ftsAlias = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts WHERE dishes_fts MATCH 'doufu'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsAlias.map((r) => r.rowid), [sfDish.id]);
+
+        const ftsCjk = mergedDb
+          .prepare(`SELECT rowid FROM dishes_fts_cjk WHERE dishes_fts_cjk MATCH '豆腐'`)
+          .all() as Array<{ rowid: number }>;
+        assert.deepEqual(ftsCjk.map((r) => r.rowid), [sfDish.id]);
+      } finally {
+        mergedDb.close();
       }
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });

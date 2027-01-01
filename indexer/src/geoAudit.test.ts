@@ -375,6 +375,32 @@ describe('Phase 2 Geo-Validation — Page content & JSON-LD (assessPageGeoFit)',
     });
     assert.equal(spaRes.verdict, 'pass');
   });
+
+  it('does NOT false-positive on wine-list Non-Vintage labels like "Champagne, France, NV" (San Ho Won SF)', () => {
+    const sfTarget = {
+      name: 'San Ho Won',
+      address: '2170 Bryant St',
+      city: 'SAN FRANCISCO',
+      postal_code: '94110',
+      state: 'CA',
+    };
+    const wineMenuRes = assessPageGeoFit({
+      url: 'https://sanhowon.com/menu',
+      htmlOrText:
+        'San Ho Won Korean Charcoal BBQ\nSparkling Wine: Billecart-Salmon Brut Reserve, Champagne, France, NV $28\nGalbi $52',
+      target: sfTarget,
+    });
+    assert.equal(wineMenuRes.verdict, 'pass');
+
+    // Genuine Nevada city (`Las Vegas, NV`) must still reject
+    const vegasRes = assessPageGeoFit({
+      url: 'https://lobsterme.com/menu',
+      htmlOrText: 'Lobster Me — 3663 Las Vegas Blvd S, Las Vegas, NV 89109 (702) 555-1234',
+      target: sfTarget,
+    });
+    assert.equal(vegasRes.verdict, 'reject');
+    assert.ok(vegasRes.detectedStates.includes('NV'));
+  });
 });
 
 describe('Phase 2 Geo-Audit Stage — dry-run & quarantine cleanup (runGeoAuditStage)', () => {

@@ -354,7 +354,7 @@ export async function lookupWebsiteWithNovaGrounding(
 ): Promise<GroundingUrlResult> {
   budget.assertWithinBudget();
 
-  const cityLabel = restaurant.city?.trim() || 'Santa Clara County';
+  const cityLabel = restaurant.city?.trim() || 'Bay Area';
   const prompt = [
     `Find the LIVE website or first-party online menu URL for this ${cityLabel}, CA restaurant:`,
     `Name: ${restaurant.name}`,
@@ -520,9 +520,10 @@ export async function runResolveStage(
     return summary;
   }
 
+  const hasNonOvertureTargets = targets.some((t) => t.source !== 'overture');
   let overtureIndex: OvertureSpatialIndex | null =
     options.preloadedOvertureIndex ?? null;
-  if (!options.skipOverture && !overtureIndex) {
+  if (!options.skipOverture && !overtureIndex && hasNonOvertureTargets) {
     try {
       options.onProgress?.(
         `Loading Overture Maps Places (${config.overtureRelease}) for Santa Clara County...`,
@@ -591,10 +592,11 @@ export async function runResolveStage(
         );
       };
 
-      // 1. Try Overture Maps first (free, zero ToS caching conflict, O(1) spatial grid lookup)
-      const ovMatch = overtureIndex
-        ? matchRestaurantToOverture(r, overtureIndex)
-        : null;
+      // 1. Try Overture Maps first for non-Overture seeds (free, zero ToS caching conflict, O(1) spatial grid lookup)
+      const ovMatch =
+        r.source !== 'overture' && overtureIndex
+          ? matchRestaurantToOverture(r, overtureIndex)
+          : null;
       let ovGeoRejected = false;
 
       if (ovMatch && ovMatch.website_url && isCrawlableSourceType(ovMatch.source_type)) {
@@ -646,7 +648,7 @@ export async function runResolveStage(
               grounded.link_hub_url,
               grounded.fallback_url,
               ovGeoRejected ? null : (ovMatch?.website_url ?? null),
-              ovGeoRejected ? null : (ovMatch?.fallback_url ?? null),
+              ovGeoRejected ? null : (ovMatch?.fallback_url ?? r.fallback_url ?? null),
             ],
             grounded.citation_urls,
             {
@@ -659,7 +661,7 @@ export async function runResolveStage(
 
           if (picked.primaryUrl) {
             store.updateRestaurantResolution(r.id, {
-              overture_id: ovMatch?.overture_id ?? null,
+              overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
               website_url: picked.primaryUrl,
               website_source: 'nova_grounding',
               source_type: picked.primaryType,
@@ -677,7 +679,7 @@ export async function runResolveStage(
 
           if (grounded.permanently_closed) {
             store.updateRestaurantResolution(r.id, {
-              overture_id: ovMatch?.overture_id ?? null,
+              overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
               website_url: null,
               website_source: 'nova_grounding',
               source_type: null,
@@ -694,7 +696,7 @@ export async function runResolveStage(
 
           if (picked.fallbackUrl) {
             store.updateRestaurantResolution(r.id, {
-              overture_id: ovMatch?.overture_id ?? null,
+              overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
               website_url: null,
               website_source: 'nova_grounding',
               source_type: 'third_party_marketplace',
@@ -722,11 +724,11 @@ export async function runResolveStage(
             `[resolve:grounding-error] ${r.name}: ${msg.slice(0, 140)}`,
           );
           store.updateRestaurantResolution(r.id, {
-            overture_id: ovMatch?.overture_id ?? null,
+            overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
             website_url: null,
             website_source: 'none',
             source_type: null,
-            fallback_url: ovMatch?.fallback_url ?? null,
+            fallback_url: ovMatch?.fallback_url ?? r.fallback_url ?? null,
             crawl_status: 'failed',
             error_reason: `resolve_error: ${msg.slice(0, 160)}`,
           });
@@ -737,15 +739,19 @@ export async function runResolveStage(
       }
 
       // 3. Overture had only third-party marketplace (do not crawl DoorDash/Yelp/FB)
-      if (ovMatch?.website_url && !isCrawlableSourceType(ovMatch.source_type)) {
-        const fbGeo = assessUrlGeoFit(ovMatch.website_url, geoTarget);
+      const fallbackOnlyUrl =
+        (ovMatch?.website_url && !isCrawlableSourceType(ovMatch.source_type)
+          ? ovMatch.website_url
+          : null) ?? r.fallback_url;
+      if (fallbackOnlyUrl) {
+        const fbGeo = assessUrlGeoFit(fallbackOnlyUrl, geoTarget);
         if (fbGeo.verdict !== 'reject') {
           store.updateRestaurantResolution(r.id, {
-            overture_id: ovMatch.overture_id,
+            overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
             website_url: null,
             website_source: 'overture',
             source_type: 'third_party_marketplace',
-            fallback_url: ovMatch.website_url,
+            fallback_url: fallbackOnlyUrl,
             crawl_status: 'no_website',
             error_reason: 'marketplace_only',
           });
@@ -753,16 +759,16 @@ export async function runResolveStage(
           summary.marketplaceOnly++;
           recordType('third_party_marketplace');
           options.onProgress?.(
-            `[resolve:marketplace-only] ${r.name} (overture fallback=${ovMatch.website_url})`,
+            `[resolve:marketplace-only] ${r.name} (overture fallback=${fallbackOnlyUrl})`,
           );
           continue;
         }
-        onGeoReject(ovMatch.website_url, fbGeo);
+        onGeoReject(fallbackOnlyUrl, fbGeo);
       }
 
       // 4. Truly no website found
       store.updateRestaurantResolution(r.id, {
-        overture_id: ovMatch?.overture_id ?? null,
+        overture_id: ovMatch?.overture_id ?? r.overture_id ?? null,
         website_url: null,
         website_source: 'none',
         source_type: null,

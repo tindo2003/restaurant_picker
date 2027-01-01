@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DuckDBInstance } from '@duckdb/node-api';
-import { config } from '../config.js';
+import { config, type BboxSpec } from '../config.js';
 import {
   haversineMeters,
   normalizeText,
@@ -36,6 +36,18 @@ export interface OverturePlace {
   category: string | null;
 }
 
+export interface OvertureSeedPlace extends OverturePlace {
+  basic_category: string | null;
+  taxonomy_primary: string | null;
+  taxonomy_hierarchy: string[];
+  operating_status: string | null;
+  confidence: number;
+  address: string;
+  city: string;
+  postal_code: string;
+  region: string;
+}
+
 export interface OvertureMatch {
   overture_id: string;
   website_url: string | null;
@@ -52,6 +64,43 @@ function getCacheFilePath(scope: OvertureScope): string {
     config.cacheDir,
     `overture-${scope}-${config.overtureRelease}.json`,
   );
+}
+
+function getSeedCacheFilePath(cacheKey: string, minConfidence: number): string {
+  const safeKey = cacheKey.replace(/[^a-zA-Z0-9._-]+/g, '_');
+  const confTag = Math.round(minConfidence * 100);
+  return path.join(
+    config.cacheDir,
+    `overture-seed-${safeKey}-${config.overtureRelease}-c${confTag}.json`,
+  );
+}
+
+function getOvertureS3Glob(): string {
+  return `s3://overturemaps-us-west-2/release/${config.overtureRelease}/theme=places/type=place/*`;
+}
+
+async function withOvertureDuckDb<T>(
+  fn: (conn: Awaited<ReturnType<DuckDBInstance['connect']>>, s3Glob: string) => Promise<T>,
+): Promise<T> {
+  const instance = await DuckDBInstance.create(':memory:');
+  const conn = await instance.connect();
+  try {
+    await conn.run(`INSTALL httpfs; LOAD httpfs;`);
+    // Force unsigned anonymous requests so Bedrock-only AWS_* env creds do not trigger S3 403
+    await conn.run(`
+      CREATE OR REPLACE SECRET overture_public (
+        TYPE s3,
+        REGION 'us-west-2',
+        KEY_ID '',
+        SECRET '',
+        URL_STYLE 'path'
+      );
+    `);
+    return await fn(conn, getOvertureS3Glob());
+  } finally {
+    conn.closeSync();
+    instance.closeSync();
+  }
 }
 
 /**
@@ -71,24 +120,8 @@ export async function loadOverturePlaces(
   fs.mkdirSync(config.cacheDir, { recursive: true });
   const { minLon, maxLon, minLat, maxLat } =
     scope === 'sj' ? config.sanJoseBbox : config.santaClaraBbox;
-  const s3Glob = `s3://overturemaps-us-west-2/release/${config.overtureRelease}/theme=places/type=place/*`;
 
-  const instance = await DuckDBInstance.create(':memory:');
-  const conn = await instance.connect();
-
-  try {
-    await conn.run(`INSTALL httpfs; LOAD httpfs;`);
-    // Force unsigned anonymous requests so Bedrock-only AWS_* env creds do not trigger S3 403
-    await conn.run(`
-      CREATE OR REPLACE SECRET overture_public (
-        TYPE s3,
-        REGION 'us-west-2',
-        KEY_ID '',
-        SECRET '',
-        URL_STYLE 'path'
-      );
-    `);
-
+  return withOvertureDuckDb(async (conn, s3Glob) => {
     const query = `
       SELECT
         id,
@@ -138,10 +171,108 @@ export async function loadOverturePlaces(
 
     fs.writeFileSync(cachePath, JSON.stringify(places), 'utf8');
     return places;
-  } finally {
-    conn.closeSync();
-    instance.closeSync();
+  });
+}
+
+/**
+ * Loads food/dining Overture Maps Places for any bounding box directly from public S3 via DuckDB
+ * for Universal Stage 1 Seeding (`operating_status = 'open'`, `confidence >= minConfidence`).
+ * Includes places with or without `websites[]` so Stage 2 / Wave 3 can recover missing websites.
+ */
+export async function loadOvertureFoodPlacesForSeed(options: {
+  bbox: BboxSpec;
+  cacheKey: string;
+  minConfidence?: number;
+  forceRefresh?: boolean;
+}): Promise<OvertureSeedPlace[]> {
+  const minConfidence = options.minConfidence ?? config.overtureSeedMinConfidence;
+  const cachePath = getSeedCacheFilePath(options.cacheKey, minConfidence);
+  if (!options.forceRefresh && fs.existsSync(cachePath)) {
+    const raw = fs.readFileSync(cachePath, 'utf8');
+    return JSON.parse(raw) as OvertureSeedPlace[];
   }
+
+  fs.mkdirSync(config.cacheDir, { recursive: true });
+  const { minLon, maxLon, minLat, maxLat } = options.bbox;
+
+  return withOvertureDuckDb(async (conn, s3Glob) => {
+    const query = `
+      SELECT
+        id,
+        names.primary AS primary_name,
+        basic_category,
+        taxonomy.primary AS taxonomy_primary,
+        to_json(taxonomy.hierarchy) AS hierarchy_json,
+        operating_status,
+        COALESCE(confidence, 0.0) AS confidence,
+        (bbox.ymin + bbox.ymax) / 2.0 AS lat,
+        (bbox.xmin + bbox.xmax) / 2.0 AS lng,
+        addresses[1].freeform AS address_freeform,
+        addresses[1].locality AS address_locality,
+        addresses[1].postcode AS address_postcode,
+        addresses[1].region AS address_region,
+        to_json(websites) AS websites_json,
+        to_json(socials) AS socials_json,
+        to_json(phones) AS phones_json
+      FROM read_parquet('${s3Glob}', filename=false, hive_partitioning=1)
+      WHERE bbox.xmin >= ${minLon}
+        AND bbox.xmax <= ${maxLon}
+        AND bbox.ymin >= ${minLat}
+        AND bbox.ymax <= ${maxLat}
+        AND names.primary IS NOT NULL
+        AND operating_status = 'open'
+        AND COALESCE(confidence, 0.0) >= ${minConfidence}
+        AND (
+          list_contains(taxonomy.hierarchy, 'food_and_drink')
+          OR list_contains(taxonomy.hierarchy, 'eat_and_drink')
+          OR basic_category IN (
+            'restaurant', 'casual_eatery', 'fast_food_restaurant', 'cafe',
+            'coffee_shop', 'bar', 'lounge', 'brewery', 'food_truck_stand',
+            'food_court', 'smoothie_juice_bar', 'non_alcoholic_beverage_venue',
+            'food_and_drink'
+          )
+        )
+    `;
+
+    const reader = await conn.runAndReadAll(query);
+    const rows = reader.getRowObjects();
+
+    const places: OvertureSeedPlace[] = [];
+    for (const row of rows) {
+      const id = String(row.id ?? '').trim();
+      const name = String(row.primary_name ?? '').trim();
+      if (!id || !name) continue;
+      const lat = Number(row.lat);
+      const lng = Number(row.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+
+      const basicCategory = row.basic_category ? String(row.basic_category) : null;
+      const taxonomyPrimary = row.taxonomy_primary ? String(row.taxonomy_primary) : null;
+      places.push({
+        id,
+        name,
+        normalized_name: normalizeText(name),
+        lat,
+        lng,
+        category: taxonomyPrimary ?? basicCategory,
+        basic_category: basicCategory,
+        taxonomy_primary: taxonomyPrimary,
+        taxonomy_hierarchy: parseStringArray(row.hierarchy_json),
+        operating_status: row.operating_status ? String(row.operating_status) : null,
+        confidence: Number(row.confidence ?? 0),
+        address: String(row.address_freeform ?? '').trim(),
+        city: String(row.address_locality ?? '').trim(),
+        postal_code: String(row.address_postcode ?? '').trim(),
+        region: String(row.address_region ?? '').trim(),
+        websites: parseStringArray(row.websites_json),
+        socials: parseStringArray(row.socials_json),
+        phones: parseStringArray(row.phones_json).map(normalizePhone).filter(Boolean),
+      });
+    }
+
+    fs.writeFileSync(cachePath, JSON.stringify(places), 'utf8');
+    return places;
+  });
 }
 
 function parseStringArray(raw: unknown): string[] {
@@ -255,13 +386,77 @@ export function isNonFoodOvertureCategory(category: string | null): boolean {
   if (!category) return false;
   const lower = category.toLowerCase();
   if (
-    /(restaurant|cafe|coffee|tea|bakery|boba|bar|pub|grill|pizza|sushi|noodle|pho|ramen|taco|burger|deli|diner|bistro|eatery|fast_food|food_truck|food_court|dessert|ice_cream|donut|bagel|sandwich|poke|bbq|steakhouse|seafood|buffet|cater|juice|smoothie|eat_and_drink|brewery|taproom|izakaya|taqueria|kitchen)/i.test(
+    /(restaurant|cafe|coffee|tea|bakery|boba|bar|pub|grill|pizza|sushi|noodle|pho|ramen|taco|burger|deli|diner|bistro|eatery|fast_food|food_truck|food_court|dessert|ice_cream|donut|bagel|sandwich|poke|bbq|steakhouse|seafood|buffet|cater|juice|smoothie|eat_and_drink|food_and_drink|brewery|taproom|izakaya|taqueria|kitchen)/i.test(
       lower,
     )
   ) {
     return false;
   }
   return NON_FOOD_OVERTURE_CATEGORIES.some((bad) => lower.includes(bad));
+}
+
+const EXCLUDED_OVERTURE_SEED_CATEGORIES = new Set([
+  'airport_lounge',
+  'hookah_bar',
+  'distillery',
+  'nightclub',
+  'strip_club',
+  'adult_entertainment',
+  'caterer',
+  'food_delivery_service',
+  'meal_delivery',
+  'grocery_store',
+  'supermarket',
+  'convenience_store',
+  'liquor_store',
+  'gas_station',
+  'hotel',
+  'hotel_bar',
+]);
+
+const FOOD_OVERTURE_CATEGORY_RE =
+  /(restaurant|cafe|coffee|tea|bakery|boba|bubble_tea|bar|pub|grill|pizza|pizzeria|sushi|noodle|pho|ramen|taco|burger|deli|delicatessen|diner|bistro|eatery|fast_food|food_truck|food_court|dessert|ice_cream|gelato|donut|bagel|sandwich|poke|bbq|barbecue|steakhouse|seafood|buffet|juice|smoothie|brewery|taproom|izakaya|taqueria|lounge|patisserie|creperie|chocolatier|winery|food_and_drink|eat_and_drink|beverage_venue|brunch|dim_sum|dumpling|hot_pot|tapas|gastropub|cantina|trattoria|osteria|brasserie|ramen|yakitori|korean_barbecue|poke_bar)/i;
+
+/**
+ * Positive food/dining allowlist for Universal Overture Stage 1 Seeding.
+ * Accepts Overture `food_and_drink` / `eat_and_drink` hierarchy or food/dining
+ * `basic_category` / `taxonomy.primary`, while stripping non-dining noise
+ * (`airport_lounge`, `hookah_bar`, `distillery`, `caterer`, `grocery_store`, etc.).
+ */
+export function isOvertureFoodCategory(
+  basicCategory: string | null | undefined,
+  primaryCategory: string | null | undefined,
+  hierarchy: string[] = [],
+): boolean {
+  const basic = (basicCategory ?? '').trim().toLowerCase();
+  const primary = (primaryCategory ?? '').trim().toLowerCase();
+  const normHier = hierarchy.map((h) => h.trim().toLowerCase());
+
+  if (
+    EXCLUDED_OVERTURE_SEED_CATEGORIES.has(primary) ||
+    EXCLUDED_OVERTURE_SEED_CATEGORIES.has(basic)
+  ) {
+    return false;
+  }
+
+  if (
+    (primary && isNonFoodOvertureCategory(primary)) ||
+    (basic && isNonFoodOvertureCategory(basic))
+  ) {
+    return false;
+  }
+
+  if (
+    normHier.includes('food_and_drink') ||
+    normHier.includes('eat_and_drink')
+  ) {
+    return true;
+  }
+
+  return (
+    (primary.length > 0 && FOOD_OVERTURE_CATEGORY_RE.test(primary)) ||
+    (basic.length > 0 && FOOD_OVERTURE_CATEGORY_RE.test(basic))
+  );
 }
 
 export async function loadOvertureSanJosePlaces(
