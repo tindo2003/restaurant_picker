@@ -99,6 +99,7 @@ interface RawGroundingResponse {
 export async function verifyBatchWithGeminiGrounding(params: {
   candidates: GroundedCandidateInput[];
   canonicalDish: string;
+  rawQuery?: string;
   variants: string[];
   modifiers: string[];
   relatedCousins: string[];
@@ -138,7 +139,9 @@ export async function verifyBatchWithGeminiGrounding(params: {
     '- Include one entry in "results" for every listed placeId.',
     '- Use "confirmed_menu" ONLY if you found an actual menu listing for an accepted exact dish (include exact menu item name & price if shown).',
     '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving an accepted exact dish.',
-    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
+    '- For meat or seafood dishes when the user did NOT request vegetarian/vegan/chay: classify vegetarian, vegan, chay, or mock-meat substitutes (including dishes at vegetarian/vegan restaurants) as "similar_dish", NEVER "confirmed_menu" or "mentioned".',
+    '- If the user explicitly requested vegetarian, vegan, or chay, classify non-vegetarian meat/seafood dishes as "cuisine_only", NEVER "confirmed_menu" or "mentioned".',
+    '- Use "similar_dish" ONLY if it serves one of the listed close cousins or a vegetarian substitute for a meat/seafood dish rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
     '- Your "snippet" MUST quote the actual menu item line or review sentence mentioning the dish (never quote a different menu item or omit the dish name).',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
@@ -207,6 +210,9 @@ export async function verifyBatchWithGeminiGrounding(params: {
           relatedCousins: params.relatedCousins,
           citations: groundedCitations,
           verifiedUrlSet,
+          rawQuery: params.rawQuery ?? params.canonicalDish,
+          canonicalQueryName: params.canonicalDish,
+          modifiers: params.modifiers,
         }),
       );
     }

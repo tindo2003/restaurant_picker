@@ -2,6 +2,7 @@ import type {
   EvidenceTier,
   VerificationSourceType,
 } from '../../../shared/types.js';
+import { evaluateDietaryMismatch } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 
 export interface TextVariantMatch {
@@ -141,6 +142,12 @@ export function classifyGroundedDishMatch(params: {
   snippet: string | null;
   variants: string[];
   relatedCousins: string[];
+  restaurantName?: string | null;
+  rawQuery?: string | null;
+  canonicalQueryName?: string | null;
+  modifiers?: string[];
+  dietaryTags?: string[] | string | null;
+  description?: string | null;
 }): EvidenceTier {
   const { proposedTier, matchedItemName, snippet, variants, relatedCousins } =
     params;
@@ -150,6 +157,31 @@ export function classifyGroundedDishMatch(params: {
   const trimmedSnippet = (snippet ?? '').trim();
   if (!trimmedSnippet) return 'cuisine_only';
 
+  const applyDietaryGuard = (tier: EvidenceTier): EvidenceTier => {
+    if (tier === 'cuisine_only') return 'cuisine_only';
+    const dietary = evaluateDietaryMismatch({
+      rawQuery: params.rawQuery ?? params.canonicalQueryName ?? '',
+      canonicalQueryName: params.canonicalQueryName ?? null,
+      queryVariants: variants,
+      modifiers: params.modifiers,
+      candidate: {
+        dishName: matchedItemName,
+        description: params.description ?? trimmedSnippet,
+        dietaryTags: params.dietaryTags,
+        restaurantName: params.restaurantName,
+      },
+    });
+    if (dietary.alignment === 'veg_substitute_for_meat_query') {
+      return tier === 'confirmed_menu' || tier === 'mentioned'
+        ? 'similar_dish'
+        : tier;
+    }
+    if (dietary.alignment === 'non_veg_for_veg_query') {
+      return 'cuisine_only';
+    }
+    return tier;
+  };
+
   const targetAllowsNoodles = variants.some((v) =>
     NOODLE_DISH_MARKERS.test(normalizeText(v)),
   );
@@ -157,7 +189,7 @@ export function classifyGroundedDishMatch(params: {
     const matchesCousin =
       relatedCousins.length > 0 &&
       Boolean(findVariantInText(trimmedSnippet, relatedCousins));
-    return matchesCousin ? 'similar_dish' : 'cuisine_only';
+    return matchesCousin ? applyDietaryGuard('similar_dish') : 'cuisine_only';
   }
 
   if (proposedTier === 'confirmed_menu' || proposedTier === 'mentioned') {
@@ -173,13 +205,15 @@ export function classifyGroundedDishMatch(params: {
           return 'cuisine_only';
         }
       }
-      return proposedTier;
+      return applyDietaryGuard(proposedTier);
     }
 
     const snippetMatchesCousin =
       relatedCousins.length > 0 &&
       Boolean(findVariantInText(trimmedSnippet, relatedCousins));
-    return snippetMatchesCousin ? 'similar_dish' : 'cuisine_only';
+    return snippetMatchesCousin
+      ? applyDietaryGuard('similar_dish')
+      : 'cuisine_only';
   }
 
   if (proposedTier === 'similar_dish') {
@@ -190,7 +224,7 @@ export function classifyGroundedDishMatch(params: {
       findVariantInText(trimmedSnippet, variants),
     );
     return snippetMatchesCousin || snippetMatchesExact
-      ? 'similar_dish'
+      ? applyDietaryGuard('similar_dish')
       : 'cuisine_only';
   }
 
@@ -356,6 +390,9 @@ export function finalizeGroundedEvidence(params: {
   relatedCousins: string[];
   citations: CitationCandidate[];
   verifiedUrlSet?: ReadonlySet<string>;
+  rawQuery?: string | null;
+  canonicalQueryName?: string | null;
+  modifiers?: string[];
 }): FinalizedGroundedMatch {
   const { item, candidateName, variants, relatedCousins, citations } = params;
   const validCitations = citations
@@ -382,6 +419,10 @@ export function finalizeGroundedEvidence(params: {
     snippet: item.snippet ?? null,
     variants,
     relatedCousins,
+    restaurantName: candidateName,
+    rawQuery: params.rawQuery,
+    canonicalQueryName: params.canonicalQueryName,
+    modifiers: params.modifiers,
   });
 
   if (tier === 'cuisine_only') {

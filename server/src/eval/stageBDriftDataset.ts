@@ -11,13 +11,16 @@ export interface StageBDriftPair {
   nativeName?: string | null;
   category?: string | null;
   description?: string | null;
+  restaurantName?: string | null;
+  dietaryTags?: string[] | null;
+  isVegetarianContext?: boolean;
   expectedVerdict: StageBVerdict;
   rationale: string;
 }
 
 /**
- * 30 canonical (query, mode, dish) pairs used to detect silent Bedrock model drift
- * in the Stage B listwise classifier.
+ * 34 canonical (query, mode, dish) pairs used to detect silent Bedrock model drift
+ * in the Stage B listwise classifier (including vegetarian/mock-meat context pairs).
  * Hard gate: agreement >= 90% AND zero `reject` -> `exact` flips.
  */
 export const STAGE_B_DRIFT_PAIRS: StageBDriftPair[] = [
@@ -366,5 +369,69 @@ export const STAGE_B_DRIFT_PAIRS: StageBDriftPair[] = [
     description: 'Spicy Hue lemongrass beef noodle soup',
     expectedVerdict: 'reject',
     rationale: 'Hot savory soup must be rejected for icy tropical dessert vibe',
+  },
+
+  // === 4 vegetarian & mock-meat context pairs ===
+  {
+    id: 'drift-veg-01',
+    query: 'súp cua',
+    mode: 'dish',
+    rawName: 'Súp Măng Cua Chay',
+    canonicalName: 'Vegetarian Crab & Asparagus Soup',
+    nativeName: 'Súp Măng Cua Chay',
+    category: 'Soups',
+    description: 'Plant-based bamboo shoot and mock crab soup',
+    restaurantName: 'DiLac Vegetarian Cuisine',
+    dietaryTags: ['vegetarian'],
+    isVegetarianContext: true,
+    expectedVerdict: 'similar',
+    rationale: 'Vegetarian substitute for non-veg seafood query must be similar, not exact',
+  },
+  {
+    id: 'drift-veg-02',
+    query: 'súp cua',
+    mode: 'dish',
+    rawName: 'Súp Măng Cua (Crab & Asparagus Soup)',
+    canonicalName: 'Súp Cua',
+    nativeName: 'Súp Măng Cua',
+    category: 'Soups',
+    description: 'Silky thickened crab and asparagus soup',
+    restaurantName: 'DiLac Vegetarian Cuisine',
+    isVegetarianContext: true,
+    expectedVerdict: 'similar',
+    rationale: 'Unmarked crab soup from a vegetarian restaurant must be similar, not exact, for non-veg query',
+  },
+  {
+    id: 'drift-veg-03',
+    query: 'súp cua chay',
+    baseQuery: 'súp cua',
+    modifiers: ['chay'],
+    mode: 'dish',
+    rawName: 'Súp Măng Cua Chay',
+    canonicalName: 'Vegetarian Crab & Asparagus Soup',
+    nativeName: 'Súp Măng Cua Chay',
+    category: 'Soups',
+    description: 'Plant-based bamboo shoot and mock crab soup',
+    restaurantName: 'DiLac Vegetarian Cuisine',
+    dietaryTags: ['vegetarian'],
+    isVegetarianContext: true,
+    expectedVerdict: 'exact',
+    rationale: 'Explicit vegetarian query matches vegetarian crab soup as exact',
+  },
+  {
+    id: 'drift-veg-04',
+    query: 'súp cua chay',
+    baseQuery: 'súp cua',
+    modifiers: ['chay'],
+    mode: 'dish',
+    rawName: 'Súp Cua Trứng Cút',
+    canonicalName: 'Súp Cua',
+    nativeName: 'Súp Cua',
+    category: 'Appetizers',
+    description: 'Traditional Saigon real crab meat soup with shredded chicken and quail egg',
+    restaurantName: 'Cha Ca Long Phung',
+    isVegetarianContext: false,
+    expectedVerdict: 'reject',
+    rationale: 'Non-vegetarian real crab and chicken soup must be rejected for explicit chay query',
   },
 ];

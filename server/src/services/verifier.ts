@@ -5,6 +5,7 @@ import type {
 } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
+import { evaluateDietaryMismatch } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
@@ -244,6 +245,7 @@ export async function verifyCandidateWave(params: {
         address: item.candidate.address,
       })),
       canonicalDish: expansion.canonicalName,
+      rawQuery: expansion.rawQuery,
       variants: expansion.variants,
       modifiers: expansion.modifiers,
       relatedCousins: expansion.relatedCousins,
@@ -450,13 +452,18 @@ export async function verifyCandidateWave(params: {
               }
             }
 
-            // Guard against false-positive category mismatches (e.g. "Bánh Canh Cua — crab meat soup" for "Súp Cua")
+            // Guard against false-positive category and dietary mismatches
+            // (e.g. "Bánh Canh Cua" or vegetarian "Súp Măng Cua Chay" for non-veg "Súp Cua")
             const validatedTier = classifyGroundedDishMatch({
               proposedTier: 'confirmed_menu',
               matchedItemName,
               snippet,
               variants: expansion.variants,
               relatedCousins: expansion.relatedCousins,
+              restaurantName: candidate.name,
+              rawQuery: expansion.rawQuery,
+              canonicalQueryName: expansion.canonicalName,
+              modifiers: expansion.modifiers,
             });
             if (validatedTier === 'confirmed_menu') {
               exactEvidence = {
@@ -469,6 +476,22 @@ export async function verifyCandidateWave(params: {
                   menuBundle.sourceType === 'pdf_menu'
                     ? 'PDF Menu'
                     : 'Official Menu',
+                sourceType: menuBundle.sourceType,
+                modifierMatch,
+                verifiedAt: Date.now(),
+                fromCache: false,
+              };
+            } else if (validatedTier === 'similar_dish' && !similarFallback) {
+              similarFallback = {
+                tier: 'similar_dish',
+                matchedItemName,
+                price,
+                snippet,
+                sourceUrl: menuBundle.sourceUrl,
+                sourceLabel:
+                  menuBundle.sourceType === 'pdf_menu'
+                    ? 'PDF Menu (Similar Dish)'
+                    : 'Official Menu (Similar Dish)',
                 sourceType: menuBundle.sourceType,
                 modifierMatch,
                 verifiedAt: Date.now(),
@@ -505,23 +528,42 @@ export async function verifyCandidateWave(params: {
               ocrWallStart,
             );
             if (ocr?.found) {
-              const ocrEvidence: DishEvidence = {
-                tier: ocr.isSimilarCousin ? 'similar_dish' : 'confirmed_menu',
-                matchedItemName:
-                  ocr.matchedItemName ?? expansion.canonicalName,
-                price: ocr.price,
-                snippet: ocr.snippet,
-                sourceUrl: menuBundle.scannedMedia.url,
-                sourceLabel: 'Menu Scan (OCR)',
-                sourceType: 'ocr_menu',
-                modifierMatch: ocr.modifierMatch,
-                verifiedAt: Date.now(),
-                fromCache: false,
-              };
-              if (ocrEvidence.tier === 'confirmed_menu') {
-                exactEvidence = ocrEvidence;
-              } else {
-                similarFallback = ocrEvidence;
+              const ocrItemName = ocr.matchedItemName ?? expansion.canonicalName;
+              const ocrDietary = evaluateDietaryMismatch({
+                rawQuery: expansion.rawQuery,
+                canonicalQueryName: expansion.canonicalName,
+                queryVariants: expansion.variants,
+                modifiers: expansion.modifiers,
+                isVibe: expansion.queryType === 'vibe',
+                candidate: {
+                  dishName: ocrItemName,
+                  description: ocr.snippet,
+                  restaurantName: candidate.name,
+                },
+              });
+              if (ocrDietary.alignment !== 'non_veg_for_veg_query') {
+                const ocrTier =
+                  ocr.isSimilarCousin ||
+                  ocrDietary.alignment === 'veg_substitute_for_meat_query'
+                    ? 'similar_dish'
+                    : 'confirmed_menu';
+                const ocrEvidence: DishEvidence = {
+                  tier: ocrTier,
+                  matchedItemName: ocrItemName,
+                  price: ocr.price,
+                  snippet: ocr.snippet,
+                  sourceUrl: menuBundle.scannedMedia.url,
+                  sourceLabel: 'Menu Scan (OCR)',
+                  sourceType: 'ocr_menu',
+                  modifierMatch: ocr.modifierMatch,
+                  verifiedAt: Date.now(),
+                  fromCache: false,
+                };
+                if (ocrEvidence.tier === 'confirmed_menu') {
+                  exactEvidence = ocrEvidence;
+                } else {
+                  similarFallback = ocrEvidence;
+                }
               }
             }
           }
@@ -575,6 +617,10 @@ export async function verifyCandidateWave(params: {
             snippet: reviewHit.snippet,
             variants: expansion.variants,
             relatedCousins: expansion.relatedCousins,
+            restaurantName: candidate.name,
+            rawQuery: expansion.rawQuery,
+            canonicalQueryName: expansion.canonicalName,
+            modifiers: expansion.modifiers,
           });
           if (validatedReviewTier === 'mentioned') {
             exactEvidence = {
@@ -584,6 +630,25 @@ export async function verifyCandidateWave(params: {
               snippet: reviewHit.snippet,
               sourceUrl: candidate.googleMapsUri,
               sourceLabel: 'Google Reviews',
+              sourceType: 'google_review',
+              modifierMatch: hasModifierInText(
+                reviewHit.snippet,
+                expansion.modifiers,
+              ),
+              verifiedAt: Date.now(),
+              fromCache: false,
+            };
+          } else if (
+            validatedReviewTier === 'similar_dish' &&
+            !similarFallback
+          ) {
+            similarFallback = {
+              tier: 'similar_dish',
+              matchedItemName: candidateItemName,
+              price: reviewHit.price,
+              snippet: reviewHit.snippet,
+              sourceUrl: candidate.googleMapsUri,
+              sourceLabel: 'Google Reviews (Similar Dish)',
               sourceType: 'google_review',
               modifierMatch: hasModifierInText(
                 reviewHit.snippet,
