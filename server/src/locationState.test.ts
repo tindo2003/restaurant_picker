@@ -4,6 +4,7 @@ import {
   EMPTY_LOCATION_ERROR,
   buildGeocodeErrorMessage,
   buildHeroHeading,
+  cleanLocationInput,
   committedLocationFromGps,
   committedLocationFromPreset,
   createAsyncRequestGuard,
@@ -17,6 +18,7 @@ import {
   nextRequestId,
   parseGeocodeLocation,
   requestGeocodeLocation,
+  resolveEffectiveMockMode,
   validateLocationInput,
   type CommittedLocation,
   type GeocodeFetchFn,
@@ -129,6 +131,29 @@ describe('locationState (Issue 4)', () => {
       });
     });
 
+    it('rejects zero-width invisible characters in validateLocationInput and strips them via cleanLocationInput', () => {
+      for (const invisible of [
+        '\u200B',
+        '\u200C',
+        '\u200D',
+        '\u2060',
+        '\uFEFF',
+        '  \u200B\u200C\u200D\u2060\uFEFF  ',
+      ]) {
+        expect(cleanLocationInput(invisible)).toBe('');
+        expect(validateLocationInput(invisible)).toEqual({
+          valid: false,
+          error: EMPTY_LOCATION_ERROR,
+        });
+      }
+
+      expect(cleanLocationInput(' \u200BNew York, NY\uFEFF ')).toBe('New York, NY');
+      expect(validateLocationInput('  \u200BNew York, NY\u2060  ')).toEqual({
+        valid: true,
+        trimmedInput: 'New York, NY',
+      });
+    });
+
     it('accepts and trims non-empty draft location input', () => {
       expect(validateLocationInput('  New York, NY  ')).toEqual({
         valid: true,
@@ -201,6 +226,19 @@ describe('locationState (Issue 4)', () => {
       ).toBeNull();
       expect(
         parseGeocodeLocation({ displayName: 'Beyond', lat: 40, lng: -190 }),
+      ).toBeNull();
+      // Rejects comma-only and invisible zero-width displayName payloads
+      expect(
+        parseGeocodeLocation({ displayName: ', , ', lat: 40.7128, lng: -74.006, isBayArea: false }),
+      ).toBeNull();
+      expect(
+        parseGeocodeLocation({ displayName: ',', lat: 40.7128, lng: -74.006, isBayArea: false }),
+      ).toBeNull();
+      expect(
+        parseGeocodeLocation({ displayName: '\u200B', lat: 40.7128, lng: -74.006, isBayArea: false }),
+      ).toBeNull();
+      expect(
+        parseGeocodeLocation({ displayName: ' , \u200B\uFEFF , ', lat: 40.7128, lng: -74.006, isBayArea: false }),
       ).toBeNull();
     });
   });
@@ -288,9 +326,31 @@ describe('locationState (Issue 4)', () => {
         expect(resEmptyName.reason).toBe('invalid_payload');
       }
 
+      // 6. Comma-only displayName payload
+      const resCommaOnly = await requestGeocodeLocation(
+        'CommaOnly',
+        guard,
+        async () => jsonResponse({ displayName: ', , ', lat: 40.7128, lng: -74.006, isBayArea: false }),
+      );
+      expect(resCommaOnly.status).toBe('error');
+      if (resCommaOnly.status === 'error') {
+        expect(resCommaOnly.reason).toBe('invalid_payload');
+      }
+
+      // 7. Zero-width-only input rejected before calling fetch
+      const spyFetch = vi.fn<GeocodeFetchFn>();
+      const resInvisible = await requestGeocodeLocation(' \u200B\u2060 ', guard, spyFetch);
+      expect(spyFetch).not.toHaveBeenCalled();
+      expect(resInvisible).toEqual({
+        status: 'error',
+        error: EMPTY_LOCATION_ERROR,
+        reason: 'invalid_payload',
+      });
+
       // Committed location remains untouched through all failures
       expect(committed).toEqual(DEFAULT_COMMITTED_LOCATION);
       expect(buildGeocodeErrorMessage('')).toBe(EMPTY_LOCATION_ERROR);
+      expect(buildGeocodeErrorMessage('\u200B')).toBe(EMPTY_LOCATION_ERROR);
     });
   });
 
@@ -394,6 +454,43 @@ describe('locationState (Issue 4)', () => {
       expect(guard.isCurrent(gpsSeq)).toBe(false);
       expect(guard.isCurrent(presetSeq)).toBe(true);
     });
+
+    it('treats an external AbortError as network_error (not aborted) when signal is NOT aborted and request is still current', async () => {
+      const guard = createAsyncRequestGuard();
+      let observedSignal: AbortSignal | undefined;
+
+      const outcome = await requestGeocodeLocation(
+        'New York',
+        guard,
+        async (_url, init) => {
+          observedSignal = init?.signal ?? undefined;
+          const externalTimeout = new Error('The operation timed out');
+          externalTimeout.name = 'AbortError';
+          throw externalTimeout;
+        },
+      );
+
+      expect(observedSignal?.aborted).toBe(false);
+      expect(outcome).toEqual({
+        status: 'error',
+        reason: 'network_error',
+        error: 'Location lookup failed. Check your connection and try again.',
+      });
+
+      // Guard finished cleanly and accepts a follow-up request
+      const followUp = await requestGeocodeLocation(
+        'Chicago',
+        guard,
+        async () =>
+          jsonResponse({
+            displayName: 'Chicago, IL',
+            lat: 41.8781,
+            lng: -87.6298,
+            isBayArea: false,
+          }),
+      );
+      expect(followUp.status).toBe('ok');
+    });
   });
 
   describe('Bay Area coordinate bounds & mock-mode coverage notice', () => {
@@ -469,6 +566,38 @@ describe('locationState (Issue 4)', () => {
         }),
       ).toBeNull();
     });
+
+    it('resolves effectiveMockMode without flashing sample-mode notice during live-mode non-Bay-Area searches', () => {
+      // Tri-state resolution: null defers to /api/health serverMockMode
+      expect(resolveEffectiveMockMode(null, false)).toBe(false);
+      expect(resolveEffectiveMockMode(null, true)).toBe(true);
+      expect(resolveEffectiveMockMode(false, true)).toBe(false);
+      expect(resolveEffectiveMockMode(true, false)).toBe(true);
+
+      // Live mode (serverMockMode=false) before SSE expansion reports mockMode (searchMockMode=null):
+      // searching New York must NOT trigger the sample-mode Bay Area coverage notice
+      const liveEffective = resolveEffectiveMockMode(null, false);
+      expect(liveEffective).toBe(false);
+      expect(
+        getMockModeCoverageNotice({
+          mockMode: liveEffective,
+          committedLocation: NYC_COMMITTED,
+          hasSearched: true,
+        }),
+      ).toBeNull();
+
+      // Mock mode (serverMockMode=true) before SSE expansion reports mockMode (searchMockMode=null):
+      // searching New York still shows the helpful Bay Area sample coverage notice
+      const mockEffective = resolveEffectiveMockMode(null, true);
+      expect(mockEffective).toBe(true);
+      expect(
+        getMockModeCoverageNotice({
+          mockMode: mockEffective,
+          committedLocation: NYC_COMMITTED,
+          hasSearched: true,
+        }),
+      ).toContain('New York');
+    });
   });
 
   describe('formatShortCityLabel & buildHeroHeading formatting', () => {
@@ -479,9 +608,16 @@ describe('locationState (Issue 4)', () => {
       expect(formatShortCityLabel('1600, Amphitheatre Parkway, Mountain View')).toBe(
         'Mountain View',
       );
+      expect(formatShortCityLabel('123, Main St, San Jose, CA')).toBe('San Jose');
       expect(formatShortCityLabel('100, Market Street, CA')).toBe('Market Street');
+      expect(formatShortCityLabel('42, Market St')).toBe('Market St');
+      expect(formatShortCityLabel('1600, Pennsylvania Ave')).toBe('Pennsylvania Ave');
+      expect(formatShortCityLabel('10001')).toBe('10001');
       expect(formatShortCityLabel('95112')).toBe('95112');
+      expect(formatShortCityLabel('95112, United States')).toBe('95112');
       expect(formatShortCityLabel('10001, NY')).toBe('10001');
+      expect(formatShortCityLabel('37.3382, -121.8863')).toBe('37.3382, -121.8863');
+      expect(formatShortCityLabel('40.7128,-74.006')).toBe('40.7128, -74.006');
       expect(formatShortCityLabel('Current location')).toBe('Current location');
       expect(formatShortCityLabel('Current location (37.3382, -121.8863)')).toBe(
         'Current location',
@@ -493,9 +629,11 @@ describe('locationState (Issue 4)', () => {
       expect(formatShortCityLabel('   ')).toBe('Bay Area');
       expect(formatShortCityLabel(null)).toBe('Bay Area');
       expect(formatShortCityLabel(undefined)).toBe('Bay Area');
+      expect(formatShortCityLabel(', , ', 'selected area')).toBe('selected area');
+      expect(formatShortCityLabel('\u200B', 'selected area')).toBe('selected area');
     });
 
-    it('builds hero headings for pre-search, post-search, non_food, and empty queries', () => {
+    it('builds hero headings for pre-search, post-search, non_food, empty queries, and non-Bay-Area fallbacks', () => {
       expect(
         buildHeroHeading({
           query: 'súp cua',
@@ -531,6 +669,28 @@ describe('locationState (Issue 4)', () => {
           hasSearched: true,
         }),
       ).toBe('Ramen near New York');
+
+      // Non-Bay-Area fallback must NEVER say "Bay Area"
+      const malformedNonBay: CommittedLocation = {
+        ...NYC_COMMITTED,
+        label: ', , ',
+      };
+      const nonBayHeading = buildHeroHeading({
+        query: 'ramen',
+        committedLocation: malformedNonBay,
+        expansion: null,
+        hasSearched: false,
+      });
+      expect(nonBayHeading).toBe('ramen near selected area');
+      expect(nonBayHeading).not.toContain('Bay Area');
+
+      const nonBayNotice = getMockModeCoverageNotice({
+        mockMode: true,
+        committedLocation: malformedNonBay,
+        hasSearched: true,
+      });
+      expect(nonBayNotice).toContain('selected area');
+      expect(nonBayNotice).not.toContain('near Bay Area');
 
       expect(
         buildHeroHeading({

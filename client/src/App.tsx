@@ -18,6 +18,7 @@ import {
 } from './utils/healthRefresh';
 import {
   DEFAULT_COMMITTED_LOCATION,
+  cleanLocationInput,
   committedLocationFromGps,
   committedLocationFromPreset,
   createAsyncRequestGuard,
@@ -25,6 +26,7 @@ import {
   getMockModeCoverageNotice,
   isDraftLocationDirty,
   requestGeocodeLocation,
+  resolveEffectiveMockMode,
   validateLocationInput,
   type CommittedLocation,
 } from './utils/locationState';
@@ -147,7 +149,8 @@ export function App() {
         const matchedPreset = presets.find((p) => p.id === activePresetId);
         if (
           !matchedPreset ||
-          val.trim().toLowerCase() !== matchedPreset.label.trim().toLowerCase()
+          cleanLocationInput(val).toLowerCase() !==
+            cleanLocationInput(matchedPreset.label).toLowerCase()
         ) {
           setActivePresetId(null);
         }
@@ -174,8 +177,6 @@ export function App() {
       }
 
       setGeoError(null);
-      setSelectedPlaceId(null);
-      setShowUnverified(false);
 
       const nextSearchId = overrideSearchId ?? createClientSearchId();
       let targetLocation: CommittedLocation =
@@ -184,7 +185,7 @@ export function App() {
       if (!overrideLocation) {
         const validation = validateLocationInput(locationInput, {
           hasOverrideCoords: false,
-          presetId: activePresetId,
+          presetId: null,
         });
         if (!validation.valid) {
           setGeoError(validation.error);
@@ -192,12 +193,17 @@ export function App() {
           return;
         }
 
+        setSelectedPlaceId(null);
+        setShowUnverified(false);
+
         const needsGeocode = isDraftLocationDirty(
           validation.trimmedInput,
           committedLocation,
         );
 
         if (needsGeocode) {
+          clearResults();
+          setSelectedPlaceId(null);
           setGeocoding(true);
           setGeocodingTarget(validation.trimmedInput);
           const outcome = await requestGeocodeLocation(
@@ -248,6 +254,9 @@ export function App() {
           setLocationInput(committedLocation.label);
           setActivePresetId(committedLocation.presetId);
         }
+      } else {
+        setSelectedPlaceId(null);
+        setShowUnverified(false);
       }
 
       void search(
@@ -264,7 +273,6 @@ export function App() {
       );
     },
     [
-      activePresetId,
       clearResults,
       committedLocation,
       focusLocationInput,
@@ -376,7 +384,10 @@ export function App() {
   }, [clearResults, executeSearch, query]);
 
   const handleResetBayAreaLocation = useCallback(() => {
-    const fallbackPreset = presets[0] ?? DEFAULT_PRESETS[0];
+    const fallbackPreset =
+      presets.find((p) => p.id === 'san-jose') ??
+      presets[0] ??
+      DEFAULT_PRESETS[0];
     handleSelectPreset(fallbackPreset);
   }, [handleSelectPreset, presets]);
 
@@ -531,16 +542,21 @@ export function App() {
       ? state.effectiveRadiusMiles
       : radiusMiles;
 
-  const effectiveMockMode =
-    state.hasSearched || Boolean(state.vibePicker)
-      ? state.mockMode
-      : serverMockMode;
+  const effectiveMockMode = resolveEffectiveMockMode(
+    state.mockMode,
+    serverMockMode,
+  );
 
   const mockModeCoverageNotice = getMockModeCoverageNotice({
     mockMode: effectiveMockMode,
     committedLocation,
     hasSearched: state.hasSearched,
   });
+
+  const mapLocationLabel = formatShortCityLabel(
+    committedLocation.label,
+    committedLocation.isBayArea ? 'Bay Area' : 'selected area',
+  );
 
   return (
     <div className="app-shell">
@@ -598,7 +614,7 @@ export function App() {
           <MapView
             centerLat={committedLocation.lat}
             centerLng={committedLocation.lng}
-            locationLabel={formatShortCityLabel(committedLocation.label)}
+            locationLabel={mapLocationLabel}
             radiusMiles={effectiveRadius}
             restaurants={mapRestaurants}
             selectedPlaceId={selectedPlaceId}
@@ -660,7 +676,7 @@ export function App() {
             />
           )}
 
-          {!state.vibePicker && (
+          {!state.vibePicker && !geocoding && !state.expanding && (
             <ResultList
               verified={verified}
               similar={similar}

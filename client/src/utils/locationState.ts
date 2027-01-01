@@ -62,12 +62,31 @@ export function isCoordsInBayArea(lat: number, lng: number): boolean {
   );
 }
 
-export function formatShortCityLabel(label: string | null | undefined): string {
-  const trimmed = (label ?? '').trim();
-  if (!trimmed) return 'Bay Area';
+const INVISIBLE_LOCATION_CHARS_RE = /[\u200B-\u200D\u2060\uFEFF]/g;
+const RAW_COORD_PAIR_RE = /^(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)$/;
+
+export function cleanLocationInput(raw: string | null | undefined): string {
+  return (raw ?? '').replace(INVISIBLE_LOCATION_CHARS_RE, '').trim();
+}
+
+export function formatShortCityLabel(
+  label: string | null | undefined,
+  fallback = 'Bay Area',
+): string {
+  const trimmed = cleanLocationInput(label);
+  if (!trimmed) return fallback;
 
   if (/^(current location|my location)(\s*\(.*\))?$/i.test(trimmed)) {
     return 'Current location';
+  }
+
+  const coordMatch = trimmed.match(RAW_COORD_PAIR_RE);
+  if (coordMatch) {
+    const lat = Number(coordMatch[1]);
+    const lng = Number(coordMatch[2]);
+    if (isValidLatLng(lat, lng)) {
+      return `${coordMatch[1]}, ${coordMatch[2]}`;
+    }
   }
 
   const parts = trimmed
@@ -75,7 +94,7 @@ export function formatShortCityLabel(label: string | null | undefined): string {
     .map((part) => part.trim())
     .filter(Boolean);
 
-  if (parts.length === 0) return 'Bay Area';
+  if (parts.length === 0) return fallback;
   if (parts.length === 1) return parts[0];
 
   // Nominatim often splits street house numbers into part 0 (e.g. "1600, Amphitheatre Parkway, Mountain View").
@@ -83,10 +102,12 @@ export function formatShortCityLabel(label: string | null | undefined): string {
   const first = parts[0];
   const isZip = /^\d{5}(-\d{4})?$/.test(first);
   const isBareHouseNumber = /^\d+[a-z]?$/i.test(first) && !isZip;
-  if (isBareHouseNumber && parts.length >= 3) {
-    const third = parts[2];
-    if (third && !STATE_OR_COUNTRY_CODES.has(third.toUpperCase())) {
-      return third;
+  if (isBareHouseNumber) {
+    if (parts.length >= 3) {
+      const third = parts[2];
+      if (third && !STATE_OR_COUNTRY_CODES.has(third.toUpperCase())) {
+        return third;
+      }
     }
     return parts[1];
   }
@@ -107,7 +128,10 @@ export function buildHeroHeading({
   expansion,
   hasSearched,
 }: HeroHeadingInput): string {
-  const cityShort = formatShortCityLabel(committedLocation.label);
+  const cityShort = formatShortCityLabel(
+    committedLocation.label,
+    committedLocation.isBayArea ? 'Bay Area' : 'selected area',
+  );
   if (hasSearched && expansion) {
     if (expansion.queryType === 'non_food') {
       return `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`;
@@ -121,7 +145,7 @@ export function buildHeroHeading({
 }
 
 function normalizeLocationForCompare(value: string): string {
-  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+  return cleanLocationInput(value).replace(/\s+/g, ' ').toLowerCase();
 }
 
 export function isDraftLocationDirty(
@@ -145,7 +169,7 @@ export function validateLocationInput(
     presetId?: string | null;
   } = {},
 ): LocationValidationResult {
-  const trimmed = locationInput.trim();
+  const trimmed = cleanLocationInput(locationInput);
   if (options.hasOverrideCoords || options.presetId) {
     return { valid: true, trimmedInput: trimmed };
   }
@@ -161,8 +185,8 @@ export function parseGeocodeLocation(payload: unknown): CommittedLocation | null
   if (!isValidLatLng(raw.lat, raw.lng)) return null;
   if (typeof raw.displayName !== 'string') return null;
 
-  const label = raw.displayName.trim().replace(/\s+/g, ' ');
-  if (!label) return null;
+  const label = cleanLocationInput(raw.displayName).replace(/\s+/g, ' ');
+  if (!label || label.replace(/[,\s]+/g, '').length === 0) return null;
 
   const lat = raw.lat as number;
   const lng = raw.lng as number;
@@ -212,9 +236,9 @@ export function buildGeocodeErrorMessage(
   rawQuery: string,
   serverError?: string | null,
 ): string {
-  const trimmedServer = serverError?.trim();
+  const trimmedServer = cleanLocationInput(serverError);
   if (trimmedServer) return trimmedServer;
-  const cleaned = rawQuery.trim();
+  const cleaned = cleanLocationInput(rawQuery);
   if (cleaned) {
     return `Could not find "${cleaned}". Enter a valid US city, ZIP code, or address — or pick a Bay Area city above.`;
   }
@@ -313,7 +337,7 @@ export async function requestGeocodeLocation(
   guard: AsyncRequestGuard,
   fetchFn?: GeocodeFetchFn,
 ): Promise<GeocodeOutcome> {
-  const trimmed = rawQuery.trim();
+  const trimmed = cleanLocationInput(rawQuery);
   if (!trimmed) {
     return {
       status: 'error',
@@ -384,8 +408,8 @@ export async function requestGeocodeLocation(
     }
 
     return { status: 'ok', location: parsed };
-  } catch (err) {
-    if (isAbortError(err) || !guard.isCurrent(seq, controller.signal)) {
+  } catch {
+    if (!guard.isCurrent(seq, controller.signal)) {
       return { status: 'aborted' };
     }
     guard.finish(seq);
@@ -395,6 +419,13 @@ export async function requestGeocodeLocation(
       reason: 'network_error',
     };
   }
+}
+
+export function resolveEffectiveMockMode(
+  searchMockMode: boolean | null,
+  serverMockMode: boolean,
+): boolean {
+  return searchMockMode ?? serverMockMode;
 }
 
 export interface MockModeCoverageNoticeInput {
@@ -411,7 +442,7 @@ export function getMockModeCoverageNotice({
   if (!mockMode || committedLocation.isBayArea) {
     return null;
   }
-  const city = formatShortCityLabel(committedLocation.label);
+  const city = formatShortCityLabel(committedLocation.label, 'selected area');
   if (hasSearched) {
     return `Sample mode only covers Bay Area cities, so sample data does not include restaurants near ${city}. Pick a Bay Area city above to explore sample results.`;
   }

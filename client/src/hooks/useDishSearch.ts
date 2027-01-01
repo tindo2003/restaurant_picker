@@ -47,7 +47,7 @@ export interface DishSearchState {
   error: string | null;
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
-  mockMode: boolean;
+  mockMode: boolean | null;
   searchSource: 'local_index' | 'live_pipeline' | 'mock' | null;
   groundedChips: GroundedDishChip[];
   activeDishChipId: string | null;
@@ -74,7 +74,7 @@ const INITIAL_STATE: DishSearchState = {
   error: null,
   expansion: null,
   vibePicker: null,
-  mockMode: true,
+  mockMode: null,
   searchSource: null,
   groundedChips: [],
   activeDishChipId: null,
@@ -153,10 +153,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     activeSearchIdRef.current = null;
     pendingVibeSearchIdRef.current = null;
     lastParamsRef.current = null;
-    setState((prev) => ({
-      ...INITIAL_STATE,
-      mockMode: prev.mockMode,
-    }));
+    setState(INITIAL_STATE);
   }, [closeStream]);
 
   useEffect(() => closeStream, [closeStream]);
@@ -169,6 +166,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         offset?: number;
         append?: boolean;
         searchId?: string;
+        initialMockMode?: boolean | null;
       } = {},
     ) => {
       closeStream();
@@ -204,6 +202,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         ...(append
           ? {}
           : {
+              expansion: null,
+              mockMode: options.initialMockMode ?? null,
               restaurants: [],
               searchSource: null,
               groundedChips: [],
@@ -422,6 +422,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         error: null,
         expansion: null,
         vibePicker: null,
+        mockMode: null,
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
@@ -550,6 +551,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           offset: 0,
           append: false,
           searchId: resolvedSearchId,
+          initialMockMode: data.mockMode,
         });
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -633,10 +635,16 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           radiusMiles: nextRadius,
           dishes: selectedDishes,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const searchVibeAsLiteral = useCallback(
@@ -660,10 +668,16 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           dishes: undefined,
           literal: true,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const refreshVibeIdeas = useCallback(

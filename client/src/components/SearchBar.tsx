@@ -3,6 +3,7 @@ import type { FormEvent, RefObject } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
 import {
   buildHeroHeading,
+  cleanLocationInput,
   formatShortCityLabel,
   isDraftLocationDirty,
   type CommittedLocation,
@@ -95,8 +96,11 @@ export function SearchBar({
       : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
 
   const draftDirty = isDraftLocationDirty(locationInput, committedLocation);
-  const committedShort = formatShortCityLabel(committedLocation.label);
-  const trimmedDraft = locationInput.trim();
+  const committedShort = formatShortCityLabel(
+    committedLocation.label,
+    committedLocation.isBayArea ? 'Bay Area' : 'selected area',
+  );
+  const trimmedDraft = cleanLocationInput(locationInput);
 
   const modeTagLabel =
     searchSource === 'local_index'
@@ -225,6 +229,7 @@ export function SearchBar({
                 <button
                   key={dish}
                   type="button"
+                  disabled={geocoding}
                   className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
                   onClick={() => {
                     onQueryChange(dish);
