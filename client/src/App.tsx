@@ -405,6 +405,7 @@ export function App() {
             restaurants={mapRestaurants}
             selectedPlaceId={selectedPlaceId}
             onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'map_pin')}
+            mobileView={mobileView}
           />
         </aside>
 
