@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BayAreaPreset,
   GeocodeResult,
@@ -17,6 +17,11 @@ import {
   bindHealthRefreshLifecycle,
   createHealthRefresher,
 } from './utils/healthRefresh';
+import {
+  clampRadiusMiles,
+  reconcileServerRadius,
+  shouldAutoResearchOnRadiusCommit,
+} from './utils/radiusSync';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -66,6 +71,18 @@ export function App() {
     loadMore,
   } = useDishSearch(localIndexStatus);
 
+  const isDraggingRadiusRef = useRef(false);
+  const radiusDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const syncedAutoWidenRadiusRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (radiusDebounceRef.current) {
+        clearTimeout(radiusDebounceRef.current);
+      }
+    };
+  }, []);
+
   useEffect(() => {
     fetch('/api/presets')
       .then((r) => (r.ok ? r.json() : null))
@@ -95,13 +112,23 @@ export function App() {
       overrideCoords?: { lat: number; lng: number },
       overridePresetId?: string | null,
       overrideSearchId?: string,
+      overrideRadiusMiles?: number,
     ) => {
       const q = (overrideQuery ?? query).trim();
       if (!q) return;
+      if (radiusDebounceRef.current) {
+        clearTimeout(radiusDebounceRef.current);
+        radiusDebounceRef.current = null;
+      }
+      syncedAutoWidenRadiusRef.current = null;
       setGeoError(null);
       setSelectedPlaceId(null);
       setShowUnverified(false);
 
+      const targetRadius =
+        overrideRadiusMiles !== undefined
+          ? clampRadiusMiles(overrideRadiusMiles)
+          : radiusMiles;
       const nextSearchId = overrideSearchId ?? createClientSearchId();
       let targetCoords = overrideCoords ?? coords;
       const effectivePresetId =
@@ -137,13 +164,118 @@ export function App() {
           query: q,
           lat: targetCoords.lat,
           lng: targetCoords.lng,
-          radiusMiles,
+          radiusMiles: targetRadius,
           presetId: effectivePresetId,
         },
         { searchId: nextSearchId },
       );
     },
     [activePresetId, coords, locationText, query, radiusMiles, search],
+  );
+
+  // Sync slider value when the server auto-widens so slider, map circle, FilterBar,
+  // and mobile tab always agree (without triggering a re-search loop).
+  useEffect(() => {
+    const reconciled = reconcileServerRadius({
+      currentSliderMiles: radiusMiles,
+      hasSearched: state.hasSearched,
+      hasVibePicker: Boolean(state.vibePicker),
+      serverRequestedMiles: state.requestedRadiusMiles,
+      serverEffectiveMiles: state.effectiveRadiusMiles,
+      widenNotice: state.widenNotice,
+      isDraggingSlider: isDraggingRadiusRef.current,
+    });
+    if (reconciled.syncedFromAutoWiden) {
+      if (radiusDebounceRef.current) {
+        clearTimeout(radiusDebounceRef.current);
+        radiusDebounceRef.current = null;
+      }
+      syncedAutoWidenRadiusRef.current = reconciled.nextSliderMiles;
+      setRadiusMiles(reconciled.nextSliderMiles);
+    }
+  }, [
+    radiusMiles,
+    state.effectiveRadiusMiles,
+    state.hasSearched,
+    state.requestedRadiusMiles,
+    state.vibePicker,
+    state.widenNotice,
+  ]);
+
+  const handleRadiusDragStart = useCallback(() => {
+    isDraggingRadiusRef.current = true;
+    if (radiusDebounceRef.current) {
+      clearTimeout(radiusDebounceRef.current);
+      radiusDebounceRef.current = null;
+    }
+  }, []);
+
+  const handleRadiusCommit = useCallback(
+    (nextMiles: number) => {
+      isDraggingRadiusRef.current = false;
+      if (radiusDebounceRef.current) {
+        clearTimeout(radiusDebounceRef.current);
+        radiusDebounceRef.current = null;
+      }
+      const clamped = clampRadiusMiles(nextMiles);
+      if (
+        shouldAutoResearchOnRadiusCommit({
+          hasSearched: state.hasSearched,
+          hasVibePicker: Boolean(state.vibePicker),
+          query,
+          nextRadiusMiles: clamped,
+          activeEffectiveRadiusMiles: state.effectiveRadiusMiles,
+          syncedFromServerRadiusMiles: syncedAutoWidenRadiusRef.current,
+        })
+      ) {
+        void executeSearch(undefined, undefined, undefined, undefined, clamped);
+      }
+    },
+    [
+      executeSearch,
+      query,
+      state.effectiveRadiusMiles,
+      state.hasSearched,
+      state.vibePicker,
+    ],
+  );
+
+  const handleRadiusChange = useCallback(
+    (nextMiles: number) => {
+      const clamped = clampRadiusMiles(nextMiles);
+      syncedAutoWidenRadiusRef.current = null;
+      setRadiusMiles(clamped);
+
+      if (isDraggingRadiusRef.current) {
+        return;
+      }
+      if (radiusDebounceRef.current) {
+        clearTimeout(radiusDebounceRef.current);
+        radiusDebounceRef.current = null;
+      }
+      if (
+        shouldAutoResearchOnRadiusCommit({
+          hasSearched: state.hasSearched,
+          hasVibePicker: Boolean(state.vibePicker),
+          query,
+          nextRadiusMiles: clamped,
+          activeEffectiveRadiusMiles: state.effectiveRadiusMiles,
+          syncedFromServerRadiusMiles: syncedAutoWidenRadiusRef.current,
+        })
+      ) {
+        radiusDebounceRef.current = setTimeout(() => {
+          radiusDebounceRef.current = null;
+          void executeSearch(undefined, undefined, undefined, undefined, clamped);
+        }, 320);
+      }
+    },
+    [
+      executeSearch,
+      query,
+      state.effectiveRadiusMiles,
+      state.hasSearched,
+      state.vibePicker,
+    ],
   );
 
   const handleSelectPreset = useCallback(
@@ -361,7 +493,10 @@ export function App() {
         onUseMyLocation={handleUseMyLocation}
         locatingGps={locatingGps}
         radiusMiles={radiusMiles}
-        onRadiusChange={setRadiusMiles}
+        onRadiusChange={handleRadiusChange}
+        onRadiusDragStart={handleRadiusDragStart}
+        onRadiusCommit={handleRadiusCommit}
+        widenNotice={state.hasSearched && !state.vibePicker ? state.widenNotice : null}
         onSubmit={(overrideQ) => {
           void executeSearch(overrideQ);
         }}
@@ -434,7 +569,8 @@ export function App() {
               onChange={handleFiltersChange}
               verifiedCount={verified.length}
               effectiveRadiusMiles={effectiveRadius}
-              onRefreshLive={refreshLive}
+              widenNotice={state.widenNotice}
+              onRefreshLive={() => refreshLive(radiusMiles)}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
               groundedChips={state.groundedChips}

@@ -167,12 +167,79 @@ function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
   };
 }
 
+export interface PlacesTextSearchOptions {
+  useCircularBias?: boolean;
+}
+
+export type PlacesTextSearchFn = (
+  textQuery: string,
+  lat: number,
+  lng: number,
+  radiusMiles: number,
+  externalSignal?: AbortSignal,
+  options?: PlacesTextSearchOptions,
+) => Promise<GooglePlaceApiItem[]>;
+
+/**
+ * Builds concentric discovery radii so wide searches (> 10 mi) always capture inner-core
+ * matches in addition to outer-ring spots rather than relying on a single 20-place box.
+ */
+export function buildDiscoveryRings(radiusMiles: number): number[] {
+  const clamped = Math.max(1, Math.min(25, Math.round(radiusMiles)));
+  if (clamped <= 10) return [clamped];
+  if (clamped <= 15) return [5, clamped];
+  return [5, 12, clamped];
+}
+
+/**
+ * Builds the Google Places Text Search request body.
+ * - Tight radii (<= 10 mi): uses `locationRestriction.rectangle`.
+ * - Wide outer rings (> 10 mi, `useCircularBias: true`): uses `locationBias.circle`
+ *   (up to Google's 50,000m cap = 31.07 mi) combined with strict Haversine post-filtering
+ *   so 37-mi square corners never starve the 20-result budget.
+ */
+export function buildPlacesSearchRequestBody(params: {
+  textQuery: string;
+  lat: number;
+  lng: number;
+  radiusMiles: number;
+  useCircularBias?: boolean;
+}): Record<string, unknown> {
+  if (params.useCircularBias) {
+    return {
+      textQuery: params.textQuery,
+      maxResultCount: 20,
+      locationBias: {
+        circle: {
+          center: {
+            latitude: params.lat,
+            longitude: params.lng,
+          },
+          radius: Math.min(
+            50_000,
+            Math.max(500, Math.round(params.radiusMiles * 1609.344)),
+          ),
+        },
+      },
+    };
+  }
+
+  return {
+    textQuery: params.textQuery,
+    maxResultCount: 20,
+    locationRestriction: {
+      rectangle: circleToBoundingBox(params.lat, params.lng, params.radiusMiles),
+    },
+  };
+}
+
 async function runTextSearch(
   textQuery: string,
   lat: number,
   lng: number,
   radiusMiles: number,
   externalSignal?: AbortSignal,
+  options?: PlacesTextSearchOptions,
 ): Promise<GooglePlaceApiItem[]> {
   if (!config.googlePlacesApiKey || externalSignal?.aborted) return [];
 
@@ -181,7 +248,13 @@ async function runTextSearch(
   const onAbort = () => controller.abort(externalSignal?.reason);
   externalSignal?.addEventListener('abort', onAbort, { once: true });
 
-  const rectangle = circleToBoundingBox(lat, lng, radiusMiles);
+  const requestBody = buildPlacesSearchRequestBody({
+    textQuery,
+    lat,
+    lng,
+    radiusMiles,
+    useCircularBias: options?.useCircularBias,
+  });
   const startedAt = performance.now();
 
   try {
@@ -195,13 +268,7 @@ async function runTextSearch(
           'X-Goog-Api-Key': config.googlePlacesApiKey,
           'X-Goog-FieldMask': PLACES_FIELD_MASK,
         },
-        body: JSON.stringify({
-          textQuery,
-          maxResultCount: 20,
-          locationRestriction: {
-            rectangle,
-          },
-        }),
+        body: JSON.stringify(requestBody),
       },
     );
 
@@ -323,8 +390,9 @@ function buildCandidatePoolKey(params: {
 
 /**
  * Discovers candidate restaurants strictly within straight-line `radiusMiles`
- * using parallel Google Places Text Search calls with tight bounding-box
- * `locationRestriction` and short-TTL candidate-pool caching for stable `loadMore`.
+ * using parallel Google Places Text Search calls with concentric inner-ring + circular-bias
+ * outer-ring discovery for wide radii (> 10 mi) and short-TTL candidate-pool caching
+ * for stable `loadMore`.
  */
 export async function discoverCandidatesFromPlaces(params: {
   expansion: DishExpansion;
@@ -334,8 +402,10 @@ export async function discoverCandidatesFromPlaces(params: {
   cache: DishCacheStore;
   refresh?: boolean;
   signal?: AbortSignal;
+  searchTextFn?: PlacesTextSearchFn;
 }): Promise<DiscoverCandidatesResult> {
   const { expansion, lat, lng, radiusMiles, cache, refresh, signal } = params;
+  const searchTextFn = params.searchTextFn ?? runTextSearch;
   const maxQueries =
     expansion.selectedDishes && expansion.selectedDishes.length > 1 ? 3 : 2;
   const queries = expansion.searchQueries.slice(0, maxQueries);
@@ -367,20 +437,47 @@ export async function discoverCandidatesFromPlaces(params: {
     expansion.selectedDishes && expansion.selectedDishes.length > 1,
   );
 
-  // Execute all Places Text Search calls in parallel
+  const rings = buildDiscoveryRings(radiusMiles);
+  const callSpecs: Array<{
+    query: string;
+    ringRadius: number;
+    isDishQuery: boolean;
+    useCircularBias: boolean;
+  }> = [];
+
+  for (const ringRadius of rings) {
+    const isOuterRing = ringRadius === rings[rings.length - 1];
+    const ringQueries =
+      isOuterRing || isMultiDish ? queries : queries.slice(0, 1);
+    for (let idx = 0; idx < ringQueries.length; idx++) {
+      const isDishQuery =
+        isMultiDish ||
+        ((expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
+          idx === 0);
+      callSpecs.push({
+        query: ringQueries[idx],
+        ringRadius,
+        isDishQuery,
+        useCircularBias: ringRadius > 10,
+      });
+    }
+  }
+
+  // Execute all concentric Places Text Search calls in parallel
   const queryResults = await Promise.all(
-    queries.map((q) => runTextSearch(q, lat, lng, radiusMiles, signal)),
+    callSpecs.map((spec) =>
+      searchTextFn(spec.query, lat, lng, spec.ringRadius, signal, {
+        useCircularBias: spec.useCircularBias,
+      }),
+    ),
   );
-  const placesApiCalls = queries.length;
+  const placesApiCalls = callSpecs.length;
 
   const byId = new Map<string, CandidatePlace>();
 
   for (let idx = 0; idx < queryResults.length; idx++) {
     const rawPlaces = queryResults[idx];
-    const isDishQuery =
-      isMultiDish ||
-      ((expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
-        idx === 0);
+    const isDishQuery = callSpecs[idx].isDishQuery;
 
     for (const item of rawPlaces) {
       const place = toCachedPlace(item);

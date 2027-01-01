@@ -328,6 +328,11 @@ export async function runDishSearchStream(
       const hydratedConfirmedCount = hydrated.restaurants.filter(
         (r) => r.evidence.tier === 'confirmed_menu',
       ).length;
+      const innerAutoWidenConfirmedCount = hydrated.restaurants.filter(
+        (r) =>
+          r.evidence.tier === 'confirmed_menu' &&
+          r.distanceMiles <= config.autoWidenMaxMiles,
+      ).length;
 
       const remappedChips = remapGroundedChipPlaceIds(
         bestLocal.chips,
@@ -335,7 +340,20 @@ export async function runDishSearchStream(
         hydrated.excludedLocalPlaceIds,
       );
 
-      if (hydratedConfirmedCount >= minMatches && !req.refresh) {
+      // Avoid a non-monotonic Keep-and-Backfill cliff on wide radii (> autoWidenMaxMiles):
+      // if the inner auto-widen zone (<= 15 mi) had < minMatches local confirmed hits (meaning
+      // a 2 mi search would have triggered live Keep-and-Backfill), keep live backfill active
+      // unless Tier 0 already returned a strong wide set (>= max(minMatches * 2, 6)).
+      const shouldKeepAndBackfillForWideMonotonicity =
+        requestedRadius > config.autoWidenMaxMiles &&
+        innerAutoWidenConfirmedCount < minMatches &&
+        hydratedConfirmedCount < Math.max(minMatches * 2, 6);
+
+      if (
+        hydratedConfirmedCount >= minMatches &&
+        !req.refresh &&
+        !shouldKeepAndBackfillForWideMonotonicity
+      ) {
         stats.searchSource = 'local_index';
         stats.totalCandidatesInRadius = hydrated.restaurants.length;
         stats.checkedCount = hydrated.restaurants.length;
@@ -636,9 +654,16 @@ export async function runDishSearchStream(
       stats.placesApiCalls += discovered.placesApiCalls;
       totalCandidatesAtEffectiveRadius = discovered.candidates.length;
 
+      const isWideSingleStep =
+        req.offset === 0 && radiusSteps.length === 1 && currentRadius > 10;
+      const stepWaveCap = isWideSingleStep
+        ? currentRadius > 15
+          ? Math.round(waveSize * 1.5)
+          : Math.round(waveSize * 1.25)
+        : waveSize;
       const remainingBudget = Math.max(
         0,
-        waveSize - (req.offset === 0 ? liveCheckedCount : 0),
+        stepWaveCap - (req.offset === 0 ? liveCheckedCount : 0),
       );
       const batch: CandidatePlace[] =
         req.offset > 0
@@ -693,6 +718,54 @@ export async function runDishSearchStream(
           }
         },
       });
+
+      // On wide single-step radii (> 10 mi), if the initial wave still yielded < 3 verified
+      // matches and unchecked candidates remain from concentric ring discovery, run one
+      // bounded follow-up pass so 25 mi matches the verification depth of 2 mi auto-widening.
+      if (
+        isWideSingleStep &&
+        !aborted() &&
+        expansion.queryType !== 'cuisine' &&
+        stats.confirmedCount + stats.mentionedCount < MIN_VERIFIED_BEFORE_WIDEN
+      ) {
+        const extraBatch = discovered.candidates
+          .filter((c) => !seenPlaceIds.has(c.placeId))
+          .slice(0, 12);
+        if (extraBatch.length > 0) {
+          for (const c of extraBatch) {
+            seenPlaceIds.add(c.placeId);
+            liveSeenPlaceIds.add(c.placeId);
+          }
+          const extraTargetTotal = Math.max(
+            targetTotal,
+            stats.checkedCount + extraBatch.length,
+          );
+          await verifyWaveFn({
+            candidates: extraBatch,
+            expansion,
+            cache,
+            refresh: req.refresh,
+            counters,
+            signal,
+            onResult: (restaurant) => {
+              if (!aborted()) tallyAndEmit(restaurant);
+            },
+            onProgress: (delta, message) => {
+              stats.checkedCount += delta;
+              liveCheckedCount += delta;
+              if (!aborted()) {
+                emit({
+                  type: 'status',
+                  message,
+                  checked: stats.checkedCount,
+                  total: Math.max(extraTargetTotal, stats.checkedCount),
+                  currentRadiusMiles: currentRadius,
+                });
+              }
+            },
+          });
+        }
+      }
 
       stats.cacheHits = counters.cacheHits;
       stats.bedrockCalls = counters.bedrockCalls;

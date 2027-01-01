@@ -182,6 +182,20 @@ a:focus-visible {
   margin: 0;
 }
 
+.radius-widened-pill {
+  display: inline-block;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--mustard, #ffd23f);
+  border: 1.5px solid var(--ink);
+  white-space: nowrap;
+}
+
 .zine-go {
   display: inline-flex;
   align-items: center;

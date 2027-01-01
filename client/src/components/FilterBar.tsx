@@ -1,5 +1,7 @@
 import { RefreshCw } from 'lucide-react';
 import type { GroundedDishChip, PriceLevel } from '../../../shared/types';
+import type { WidenNotice } from '../hooks/useDishSearch';
+import { formatFilterRadiusLabel } from '../utils/radiusSync';
 
 export type SortMode = 'best' | 'distance' | 'rating';
 
@@ -16,6 +18,7 @@ interface FilterBarProps {
   onChange: (next: FilterState) => void;
   verifiedCount: number;
   effectiveRadiusMiles: number;
+  widenNotice?: WidenNotice | null;
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
@@ -30,6 +33,7 @@ export function FilterBar({
   onChange,
   verifiedCount,
   effectiveRadiusMiles,
+  widenNotice = null,
   onRefreshLive,
   loading,
   showRefresh,
@@ -43,7 +47,9 @@ export function FilterBar({
       <div className="filter-top-row">
         <h2 className="result-summary">
           {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
-          <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
+          <span className="result-submeta">
+            {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
+          </span>
         </h2>
 
         {showRefresh && (

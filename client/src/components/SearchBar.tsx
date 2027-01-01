@@ -1,6 +1,8 @@
 import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
 import type { FormEvent } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
+import type { WidenNotice } from '../hooks/useDishSearch';
+import { formatRadiusSliderLabel } from '../utils/radiusSync';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -25,6 +27,9 @@ interface SearchBarProps {
   locatingGps: boolean;
   radiusMiles: number;
   onRadiusChange: (miles: number) => void;
+  onRadiusDragStart?: () => void;
+  onRadiusCommit?: (miles: number) => void;
+  widenNotice?: WidenNotice | null;
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
   mockMode: boolean;
@@ -45,6 +50,9 @@ export function SearchBar({
   locatingGps,
   radiusMiles,
   onRadiusChange,
+  onRadiusDragStart,
+  onRadiusCommit,
+  widenNotice = null,
   onSubmit,
   loading,
   mockMode,
@@ -135,19 +143,44 @@ export function SearchBar({
             </label>
 
             <div className="zine-radius">
-              <div className="zine-radius-top">
-                <label htmlFor="radius-slider">Radius</label>
-                <span>{radiusMiles} mi</span>
-              </div>
-              <input
-                id="radius-slider"
-                type="range"
-                min={1}
-                max={25}
-                step={1}
-                value={radiusMiles}
-                onChange={(e) => onRadiusChange(Number(e.target.value))}
-              />
+              {(() => {
+                const radiusLabel = formatRadiusSliderLabel({
+                  sliderMiles: radiusMiles,
+                  widenNotice,
+                  hasSearched,
+                });
+                return (
+                  <>
+                    <div className="zine-radius-top">
+                      <label htmlFor="radius-slider">Radius</label>
+                      <span>{radiusLabel.valueText}</span>
+                    </div>
+                    <input
+                      id="radius-slider"
+                      type="range"
+                      min={1}
+                      max={25}
+                      step={1}
+                      value={radiusMiles}
+                      aria-valuetext={radiusLabel.ariaValueText}
+                      onPointerDown={() => onRadiusDragStart?.()}
+                      onTouchStart={() => onRadiusDragStart?.()}
+                      onChange={(e) => onRadiusChange(Number(e.target.value))}
+                      onPointerUp={(e) =>
+                        onRadiusCommit?.(Number(e.currentTarget.value))
+                      }
+                      onTouchEnd={(e) =>
+                        onRadiusCommit?.(Number(e.currentTarget.value))
+                      }
+                    />
+                    {radiusLabel.badgeText && (
+                      <span className="radius-widened-pill" role="status">
+                        {radiusLabel.badgeText}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <button

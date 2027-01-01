@@ -359,7 +359,55 @@ const MAX_LRU_ENTRIES = 256;
 const MAX_STAGE_B_LRU_ENTRIES = 2048;
 const STAGE_B_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STAGE_B_MAX_SIGNATURES = 40;
+export const INNER_CORE_RADIUS_MILES = 5;
+export const MID_RING_RADIUS_MILES = 10;
+const NEAR_CORE_RADIUS_MILES = 2;
 const NON_FOOD_HYDE_SENTINEL = '__NON_FOOD__';
+
+export interface StageABudgets {
+  poolSize: number;
+  sqlLimit: number;
+  maxStageARows: number;
+  stageBMaxSignatures: number;
+  innerCoreSignatureQuota: number;
+  midRingSignatureQuota: number;
+}
+
+/**
+ * Scales Stage A retrieval and Stage B signature budgets with search radius so wide
+ * radii (10–25 mi) absorb Haversine bounding-box corner drops and distant lexical/vector
+ * noise without evicting nearby high-confidence matches.
+ */
+export function computeStageABudgets(
+  radiusMiles: number,
+  maxDishes?: number,
+): StageABudgets {
+  const r = Number.isFinite(radiusMiles) ? Math.max(1, radiusMiles) : 5;
+  const poolSize = r > 12 ? 200 : r > 5 ? 100 : 50;
+  const sqlLimit = poolSize * 4;
+  const stageBMaxSignatures = r > 12 ? 72 : r > 5 ? 56 : STAGE_B_MAX_SIGNATURES;
+  const maxStageARows = Math.max(
+    maxDishes ?? 60,
+    r > 12 ? 320 : r > 5 ? 200 : 120,
+  );
+  const innerCoreSignatureQuota =
+    r > INNER_CORE_RADIUS_MILES
+      ? Math.min(STAGE_B_MAX_SIGNATURES, Math.floor(stageBMaxSignatures * 0.45))
+      : stageBMaxSignatures;
+  const midRingSignatureQuota =
+    r > MID_RING_RADIUS_MILES
+      ? Math.min(stageBMaxSignatures, Math.floor(stageBMaxSignatures * 0.72))
+      : stageBMaxSignatures;
+
+  return {
+    poolSize,
+    sqlLimit,
+    maxStageARows,
+    stageBMaxSignatures,
+    innerCoreSignatureQuota,
+    midRingSignatureQuota,
+  };
+}
 
 interface RawJoinedDishRow {
   dish_id: number;
@@ -1098,6 +1146,7 @@ export class LocalMenuIndex {
       lng: number;
       radiusMiles: number;
       poolSize: number;
+      sqlLimit?: number;
     },
     hydrated: Map<string, HydratedDishEntry>,
   ): {
@@ -1107,18 +1156,22 @@ export class LocalMenuIndex {
     const db = handle.db;
     const shardId = handle.shardId;
     const box = circleToBoundingBox(params.lat, params.lng, params.radiusMiles);
-    const sqlLimit = params.poolSize * 3;
+    const sqlLimit = params.sqlLimit ?? params.poolSize * 4;
     const ftsScores = new Map<string, number>();
     const exactMatchDishKeys = new Set<string>();
     const externalIdCol = handle.hasExternalId
       ? 'r.external_id'
       : 'NULL AS external_id';
 
-    const collect = (rows: RawJoinedDishRow[], isStrictAnd: boolean) => {
+    const collect = (
+      rows: RawJoinedDishRow[],
+      isStrictAnd: boolean,
+      maxDistMiles = params.radiusMiles,
+    ) => {
       for (const row of rows) {
         if (row.lat === null || row.lng === null) continue;
         const distMiles = haversineMiles(params.lat, params.lng, row.lat, row.lng);
-        if (distMiles > params.radiusMiles) continue;
+        if (distMiles > maxDistMiles) continue;
         const dishKey = `${shardId}:${row.dish_id}`;
         if (isStrictAnd) {
           exactMatchDishKeys.add(dishKey);
@@ -1134,14 +1187,19 @@ export class LocalMenuIndex {
     };
 
     const geoWhere = `AND d.is_addon = 0 AND r.lat IS NOT NULL AND r.lng IS NOT NULL AND r.lat BETWEEN ? AND ? AND r.lng BETWEEN ? AND ?`;
-    const geoParams = [
-      box.low.latitude,
-      box.high.latitude,
-      box.low.longitude,
-      box.high.longitude,
+    const toGeoParams = (targetBox: ReturnType<typeof circleToBoundingBox>) => [
+      targetBox.low.latitude,
+      targetBox.high.latitude,
+      targetBox.low.longitude,
+      targetBox.high.longitude,
     ];
 
-    const runCjkQuery = (cjkTerms: string[], joiner: ' AND ' | ' OR ') => {
+    const runCjkQuery = (
+      cjkTerms: string[],
+      joiner: ' AND ' | ' OR ',
+      targetBox = box,
+      limit = sqlLimit,
+    ) => {
       const matchExpr = cjkTerms
         .map((t) => `"${t.replace(/"/g, '""')}"`)
         .join(joiner);
@@ -1161,10 +1219,18 @@ export class LocalMenuIndex {
            ORDER BY rank ASC
            LIMIT ?`,
         )
-        .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
+        .all(
+          matchExpr,
+          ...toGeoParams(targetBox),
+          limit,
+        ) as unknown as RawJoinedDishRow[];
     };
 
-    const runLatinQuery = (matchExpr: string) =>
+    const runLatinQuery = (
+      matchExpr: string,
+      targetBox = box,
+      limit = sqlLimit,
+    ) =>
       db
         .prepare(
           `SELECT
@@ -1182,7 +1248,11 @@ export class LocalMenuIndex {
            ORDER BY rank ASC
            LIMIT ?`,
         )
-        .all(matchExpr, ...geoParams, sqlLimit) as unknown as RawJoinedDishRow[];
+        .all(
+          matchExpr,
+          ...toGeoParams(targetBox),
+          limit,
+        ) as unknown as RawJoinedDishRow[];
 
     const parseLatinTerms = (rawQ: string): string[] => {
       const latinPart = foldVietnameseD(
@@ -1199,48 +1269,63 @@ export class LocalMenuIndex {
         .filter((t) => t.length > 0);
     };
 
-    // Pass 1A: Strict AND on primary user queries across all FTS columns
     const primaryQuerySet = new Set(
       params.queries.map((q) => q.trim()).filter(Boolean),
     );
-    for (const trimmed of primaryQuerySet) {
-      if (handle.hasCjkTable && CJK_REGEX.test(trimmed)) {
-        const cjkTerms = tokenizeCjkForQuery(trimmed);
-        if (cjkTerms.length > 0) {
-          collect(runCjkQuery(cjkTerms, ' AND '), true);
+
+    const runStrictPasses = (
+      targetBox: ReturnType<typeof circleToBoundingBox>,
+      maxDistMiles: number,
+      limit: number,
+    ) => {
+      // Pass 1A: Strict AND on primary user queries across all FTS columns
+      for (const trimmed of primaryQuerySet) {
+        if (handle.hasCjkTable && CJK_REGEX.test(trimmed)) {
+          const cjkTerms = tokenizeCjkForQuery(trimmed);
+          if (cjkTerms.length > 0) {
+            collect(runCjkQuery(cjkTerms, ' AND ', targetBox, limit), true, maxDistMiles);
+          }
+        }
+
+        const terms = parseLatinTerms(trimmed);
+        if (terms.length > 0) {
+          collect(
+            runLatinQuery(terms.map(formatFtsTerm).join(' AND '), targetBox, limit),
+            true,
+            maxDistMiles,
+          );
         }
       }
 
-      const terms = parseLatinTerms(trimmed);
-      if (terms.length > 0) {
-        collect(runLatinQuery(terms.map(formatFtsTerm).join(' AND ')), true);
-      }
-    }
+      // Pass 1B: Strict AND on curated exact variants restricted to dish-name/concept columns
+      for (const rawVariant of params.strictOnlyVariants ?? []) {
+        const trimmed = rawVariant.trim();
+        if (!trimmed || primaryQuerySet.has(trimmed)) continue;
 
-    // Pass 1B: Strict AND on curated exact variants restricted to dish-name/concept columns
-    for (const rawVariant of params.strictOnlyVariants ?? []) {
-      const trimmed = rawVariant.trim();
-      if (!trimmed || primaryQuerySet.has(trimmed)) continue;
+        if (handle.hasCjkTable && CJK_REGEX.test(trimmed)) {
+          const cjkTerms = tokenizeCjkForQuery(trimmed);
+          if (cjkTerms.length > 0) {
+            collect(runCjkQuery(cjkTerms, ' AND ', targetBox, limit), true, maxDistMiles);
+          }
+        }
 
-      if (handle.hasCjkTable && CJK_REGEX.test(trimmed)) {
-        const cjkTerms = tokenizeCjkForQuery(trimmed);
-        if (cjkTerms.length > 0) {
-          collect(runCjkQuery(cjkTerms, ' AND '), true);
+        const terms = parseLatinTerms(trimmed);
+        if (terms.length > 0) {
+          const innerExpr = terms.map(formatFtsTerm).join(' AND ');
+          collect(
+            runLatinQuery(`${handle.ftsVariantColumns} : (${innerExpr})`, targetBox, limit),
+            true,
+            maxDistMiles,
+          );
         }
       }
+    };
 
-      const terms = parseLatinTerms(trimmed);
-      if (terms.length > 0) {
-        const innerExpr = terms.map(formatFtsTerm).join(' AND ');
-        collect(
-          runLatinQuery(`${handle.ftsVariantColumns} : (${innerExpr})`),
-          true,
-        );
-      }
-    }
-
-    // Pass 2: Relaxed OR ONLY on primary queries if strict AND found < 5 dishes
-    if (ftsScores.size < 5) {
+    const runRelaxedOrPass = (
+      targetBox: ReturnType<typeof circleToBoundingBox>,
+      maxDistMiles: number,
+      limit: number,
+    ) => {
       for (const rawQ of params.queries) {
         const trimmed = rawQ.trim();
         if (!trimmed) continue;
@@ -1248,7 +1333,7 @@ export class LocalMenuIndex {
         if (handle.hasCjkTable && CJK_REGEX.test(trimmed)) {
           const cjkTerms = tokenizeCjkForQuery(trimmed);
           if (cjkTerms.length >= 2) {
-            collect(runCjkQuery(cjkTerms, ' OR '), false);
+            collect(runCjkQuery(cjkTerms, ' OR ', targetBox, limit), false, maxDistMiles);
           }
         }
 
@@ -1260,17 +1345,91 @@ export class LocalMenuIndex {
           const relaxed = sig.length > 0 ? sig : terms;
           if (relaxed.length > 0) {
             collect(
-              runLatinQuery(relaxed.map(formatFtsTerm).join(' OR ')),
+              runLatinQuery(relaxed.map(formatFtsTerm).join(' OR '), targetBox, limit),
               false,
+              maxDistMiles,
             );
           }
         }
       }
+    };
+
+    // Full-radius strict AND passes
+    runStrictPasses(box, params.radiusMiles, sqlLimit);
+
+    // Union concentric inner rings (<= 5 mi and <= 10 mi) on wide radii so square-corner
+    // Haversine drops and distant high-BM25 noise can never evict nearby exact matches.
+    const innerCoreBox =
+      params.radiusMiles > INNER_CORE_RADIUS_MILES
+        ? circleToBoundingBox(params.lat, params.lng, INNER_CORE_RADIUS_MILES)
+        : null;
+    if (innerCoreBox) {
+      runStrictPasses(innerCoreBox, INNER_CORE_RADIUS_MILES, 150);
+    }
+    const midRingBox =
+      params.radiusMiles > MID_RING_RADIUS_MILES
+        ? circleToBoundingBox(params.lat, params.lng, MID_RING_RADIUS_MILES)
+        : null;
+    if (midRingBox) {
+      runStrictPasses(midRingBox, MID_RING_RADIUS_MILES, 250);
     }
 
-    const rankedDishKeys = Array.from(ftsScores.entries())
-      .sort((a, b) => a[1] - b[1])
-      .slice(0, params.poolSize);
+    // Count strict hits inside inner rings so Pass 2 OR never turns OFF for nearby matches
+    // merely because distant noise crossed 5 rows at a wider radius.
+    let innerCoreStrictCount = 0;
+    let nearCoreStrictCount = 0;
+    const innerThreshold = Math.min(params.radiusMiles, INNER_CORE_RADIUS_MILES);
+    const nearThreshold = Math.min(params.radiusMiles, NEAR_CORE_RADIUS_MILES);
+    for (const dishKey of ftsScores.keys()) {
+      const h = hydrated.get(dishKey);
+      if (!h) continue;
+      if (h.distMiles <= innerThreshold) innerCoreStrictCount += 1;
+      if (h.distMiles <= nearThreshold) nearCoreStrictCount += 1;
+    }
+
+    // Pass 2: Relaxed OR on primary queries when strict AND found < 5 dishes overall,
+    // OR scoped to inner core rings when strict AND found < 5 nearby dishes.
+    if (ftsScores.size < 5) {
+      runRelaxedOrPass(box, params.radiusMiles, sqlLimit);
+    } else if (innerCoreBox && innerCoreStrictCount < 5) {
+      runRelaxedOrPass(innerCoreBox, INNER_CORE_RADIUS_MILES, 150);
+    } else if (params.radiusMiles > NEAR_CORE_RADIUS_MILES && nearCoreStrictCount < 5) {
+      const nearBox = circleToBoundingBox(
+        params.lat,
+        params.lng,
+        NEAR_CORE_RADIUS_MILES,
+      );
+      runRelaxedOrPass(nearBox, NEAR_CORE_RADIUS_MILES, 100);
+    }
+
+    const sortedAll = Array.from(ftsScores.entries()).sort((a, b) => {
+      const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
+      const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return a[1] - b[1];
+    });
+
+    const rankedDishKeys = sortedAll.slice(0, params.poolSize);
+    if (params.radiusMiles > INNER_CORE_RADIUS_MILES && sortedAll.length > params.poolSize) {
+      const included = new Set(rankedDishKeys.map(([k]) => k));
+      const appendRingReserve = (maxRingMiles: number, reserveCap: number) => {
+        let added = 0;
+        for (const entry of sortedAll) {
+          if (added >= reserveCap) break;
+          const h = hydrated.get(entry[0]);
+          if (!h || h.distMiles > maxRingMiles) continue;
+          added += 1;
+          if (!included.has(entry[0])) {
+            included.add(entry[0]);
+            rankedDishKeys.push(entry);
+          }
+        }
+      };
+      appendRingReserve(INNER_CORE_RADIUS_MILES, Math.min(50, params.poolSize));
+      if (params.radiusMiles > MID_RING_RADIUS_MILES) {
+        appendRingReserve(MID_RING_RADIUS_MILES, Math.min(100, params.poolSize));
+      }
+    }
 
     return { rankedDishKeys, exactMatchDishKeys };
   }
@@ -1348,8 +1507,9 @@ export class LocalMenuIndex {
       !hasCuratedDish &&
       looksLikeVibeQuery(normalizeText(hoursStrippedQuery));
 
-    const poolSize = 50;
-    const maxStageARows = Math.max(params.maxDishes ?? 60, 120);
+    const budgets = computeStageABudgets(params.radiusMiles, params.maxDishes);
+    const poolSize = budgets.poolSize;
+    const maxStageARows = budgets.maxStageARows;
     const maxRestaurants = params.maxRestaurants ?? config.localIndexMaxHydrate;
     const rrfK = 60;
 
@@ -1411,6 +1571,7 @@ export class LocalMenuIndex {
             lng: params.lng,
             radiusMiles: params.radiusMiles,
             poolSize,
+            sqlLimit: budgets.sqlLimit,
           },
           hydrated,
         );
@@ -1445,7 +1606,17 @@ export class LocalMenuIndex {
         ({ handle }) =>
           handle.hasEmbeddingsTable && handle.status.embeddedDishCount > 0,
       );
-      needsHyde = isVibe || totalFtsCount < 5;
+      const coreRadiusForHyde = Math.min(params.radiusMiles, INNER_CORE_RADIUS_MILES);
+      let innerCoreExactCount = 0;
+      for (const dishKey of exactMatchDishKeys) {
+        const entry = hydrated.get(dishKey);
+        if (entry && entry.distMiles <= coreRadiusForHyde) {
+          innerCoreExactCount += 1;
+        }
+      }
+      // Keep HyDE enabled whenever the inner 5-mile core has < 5 exact FTS matches so
+      // distant lexical noise at 15-25 mi never disables HyDE semantic recall.
+      needsHyde = isVibe || totalFtsCount < 5 || innerCoreExactCount < 5;
       const literalPrefix = params.literal ? 'literal::' : '';
       const cacheKey = `${literalPrefix}${isVibe ? 'vibe' : 'dish'}::${needsHyde ? 'hyde' : 'raw'}::${this.cohereModelId}::${normEmbedQuery}`;
 
@@ -1613,6 +1784,10 @@ export class LocalMenuIndex {
         if (qNorm > 0) {
           const CHUNK_SIZE = 500;
           let minTopScore = 0.05;
+          const trackInnerCoreVector = params.radiusMiles > INNER_CORE_RADIUS_MILES;
+          const coreVectorPoolSize = Math.min(50, poolSize);
+          let minCoreTopScore = 0.05;
+          const innerCoreVectorRanked: typeof vectorRanked = [];
 
           for (const { handle } of pinned) {
             if (params.signal?.aborted) break;
@@ -1691,14 +1866,14 @@ export class LocalMenuIndex {
                   docVec,
                   row.l2_norm,
                 );
-                if (
-                  sim > 0.05 &&
-                  (vectorRanked.length < poolSize || sim >= minTopScore)
-                ) {
-                  const distMiles =
-                    distByRestId.get(row.restaurant_id) ?? params.radiusMiles;
+                if (sim <= 0.05) continue;
+                const distMiles =
+                  distByRestId.get(row.restaurant_id) ?? params.radiusMiles;
+                const dishKey = `${handle.shardId}:${row.dish_id}`;
+
+                if (vectorRanked.length < poolSize || sim >= minTopScore) {
                   vectorRanked.push({
-                    dishKey: `${handle.shardId}:${row.dish_id}`,
+                    dishKey,
                     shardId: handle.shardId,
                     dishId: row.dish_id,
                     score: sim,
@@ -1708,6 +1883,29 @@ export class LocalMenuIndex {
                     vectorRanked.sort((a, b) => b.score - a.score);
                     vectorRanked.length = poolSize;
                     minTopScore = Math.max(0.05, vectorRanked[poolSize - 1].score);
+                  }
+                }
+
+                if (
+                  trackInnerCoreVector &&
+                  distMiles <= INNER_CORE_RADIUS_MILES &&
+                  (innerCoreVectorRanked.length < coreVectorPoolSize ||
+                    sim >= minCoreTopScore)
+                ) {
+                  innerCoreVectorRanked.push({
+                    dishKey,
+                    shardId: handle.shardId,
+                    dishId: row.dish_id,
+                    score: sim,
+                    distMiles,
+                  });
+                  if (innerCoreVectorRanked.length >= coreVectorPoolSize * 4) {
+                    innerCoreVectorRanked.sort((a, b) => b.score - a.score);
+                    innerCoreVectorRanked.length = coreVectorPoolSize;
+                    minCoreTopScore = Math.max(
+                      0.05,
+                      innerCoreVectorRanked[coreVectorPoolSize - 1].score,
+                    );
                   }
                 }
               }
@@ -1722,6 +1920,21 @@ export class LocalMenuIndex {
           vectorRanked.sort((a, b) => b.score - a.score);
           if (vectorRanked.length > poolSize) {
             vectorRanked.length = poolSize;
+          }
+
+          if (trackInnerCoreVector && innerCoreVectorRanked.length > 0) {
+            innerCoreVectorRanked.sort((a, b) => b.score - a.score);
+            if (innerCoreVectorRanked.length > coreVectorPoolSize) {
+              innerCoreVectorRanked.length = coreVectorPoolSize;
+            }
+            const seenVecKeys = new Set(vectorRanked.map((v) => v.dishKey));
+            for (const item of innerCoreVectorRanked) {
+              if (!seenVecKeys.has(item.dishKey)) {
+                seenVecKeys.add(item.dishKey);
+                vectorRanked.push(item);
+              }
+            }
+            vectorRanked.sort((a, b) => b.score - a.score);
           }
 
           // Hydrate any vector-only dish rows grouped by shardId
@@ -1797,14 +2010,33 @@ export class LocalMenuIndex {
         }
       }
     }
-    const unifiedFtsRanked = Array.from(unifiedFtsByDish.entries())
-      .sort((a, b) => {
-        const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
-        const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
-        if (aExact !== bExact) return aExact - bExact;
-        return a[1] - b[1];
-      })
-      .slice(0, poolSize);
+    const sortedUnifiedFts = Array.from(unifiedFtsByDish.entries()).sort((a, b) => {
+      const aExact = exactMatchDishKeys.has(a[0]) ? 0 : 1;
+      const bExact = exactMatchDishKeys.has(b[0]) ? 0 : 1;
+      if (aExact !== bExact) return aExact - bExact;
+      return a[1] - b[1];
+    });
+    const unifiedFtsRanked = sortedUnifiedFts.slice(0, poolSize);
+    if (params.radiusMiles > INNER_CORE_RADIUS_MILES && sortedUnifiedFts.length > poolSize) {
+      const includedFts = new Set(unifiedFtsRanked.map(([k]) => k));
+      const appendUnifiedRingReserve = (maxRingMiles: number, reserveCap: number) => {
+        let added = 0;
+        for (const entry of sortedUnifiedFts) {
+          if (added >= reserveCap) break;
+          const h = hydrated.get(entry[0]);
+          if (!h || h.distMiles > maxRingMiles) continue;
+          added += 1;
+          if (!includedFts.has(entry[0])) {
+            includedFts.add(entry[0]);
+            unifiedFtsRanked.push(entry);
+          }
+        }
+      };
+      appendUnifiedRingReserve(INNER_CORE_RADIUS_MILES, Math.min(50, poolSize));
+      if (params.radiusMiles > MID_RING_RADIUS_MILES) {
+        appendUnifiedRingReserve(MID_RING_RADIUS_MILES, Math.min(100, poolSize));
+      }
+    }
 
     const rrfByDish = new Map<
       string,
@@ -1857,8 +2089,68 @@ export class LocalMenuIndex {
         return a.entry.distMiles - b.entry.distMiles;
       });
 
-    // Deduplicate Stage A candidates by normalized content signature hash (cap 40 unique signatures)
+    // Deduplicate Stage A candidates by normalized content signature hash with
+    // radius-scaled budget and concentric ring stratification (<= 5 mi, <= 10 mi, full)
+    // so distant false positives at 15–25 mi never crowd out nearby high-confidence matches.
+    const candidatesWithSig = rrfCandidates.map((item) => {
+      const { row } = item.entry;
+      return {
+        ...item,
+        signatureHash: computeDishSignatureHash({
+          rawName: row.raw_name,
+          canonicalName: row.canonical_name,
+          category: row.category,
+          description: row.description,
+        }),
+      };
+    });
+
     const signatureCandidates = new Map<string, StageBCandidateInput>();
+    const admitSignature = (
+      item: (typeof candidatesWithSig)[number],
+      maxSigs: number,
+    ): boolean => {
+      if (signatureCandidates.has(item.signatureHash)) return true;
+      if (signatureCandidates.size >= maxSigs) return false;
+      const { row } = item.entry;
+      signatureCandidates.set(item.signatureHash, {
+        id: String(signatureCandidates.size + 1),
+        signatureHash: item.signatureHash,
+        rawName: row.raw_name,
+        canonicalName: row.canonical_name,
+        nativeName: row.native_name,
+        category: row.category,
+        description: row.description,
+      });
+      return true;
+    };
+
+    const admitRingSignatures = (maxRingMiles: number, quota: number) => {
+      const ringCandidates = candidatesWithSig
+        .filter((item) => item.entry.distMiles <= maxRingMiles)
+        .sort((a, b) => {
+          if (a.isStrictAnd !== b.isStrictAnd) return a.isStrictAnd ? -1 : 1;
+          if (Math.abs(b.rrf - a.rrf) > 1e-9) return b.rrf - a.rrf;
+          return a.entry.distMiles - b.entry.distMiles;
+        });
+      for (const item of ringCandidates) {
+        if (signatureCandidates.size >= quota) break;
+        admitSignature(item, quota);
+      }
+    };
+
+    if (params.radiusMiles > INNER_CORE_RADIUS_MILES) {
+      admitRingSignatures(INNER_CORE_RADIUS_MILES, budgets.innerCoreSignatureQuota);
+    }
+    if (params.radiusMiles > MID_RING_RADIUS_MILES) {
+      admitRingSignatures(MID_RING_RADIUS_MILES, budgets.midRingSignatureQuota);
+    }
+
+    for (const item of candidatesWithSig) {
+      if (signatureCandidates.size >= budgets.stageBMaxSignatures) break;
+      admitSignature(item, budgets.stageBMaxSignatures);
+    }
+
     const stageARows: Array<{
       dishKey: string;
       isStrictAnd: boolean;
@@ -1867,33 +2159,36 @@ export class LocalMenuIndex {
       signatureHash: string;
       entry: HydratedDishEntry;
     }> = [];
+    const includedStageADishKeys = new Set<string>();
 
-    for (const item of rrfCandidates) {
-      if (stageARows.length >= maxStageARows) break;
-      const { row } = item.entry;
-      const sigHash = computeDishSignatureHash({
-        rawName: row.raw_name,
-        canonicalName: row.canonical_name,
-        category: row.category,
-        description: row.description,
-      });
-
-      if (!signatureCandidates.has(sigHash)) {
-        if (signatureCandidates.size >= STAGE_B_MAX_SIGNATURES) {
-          continue;
-        }
-        signatureCandidates.set(sigHash, {
-          id: String(signatureCandidates.size + 1),
-          signatureHash: sigHash,
-          rawName: row.raw_name,
-          canonicalName: row.canonical_name,
-          nativeName: row.native_name,
-          category: row.category,
-          description: row.description,
-        });
+    if (params.radiusMiles > INNER_CORE_RADIUS_MILES) {
+      const innerRowBudget = Math.floor(maxStageARows * 0.4);
+      for (const item of candidatesWithSig) {
+        if (stageARows.length >= innerRowBudget) break;
+        if (item.entry.distMiles > INNER_CORE_RADIUS_MILES) continue;
+        if (!signatureCandidates.has(item.signatureHash)) continue;
+        includedStageADishKeys.add(item.dishKey);
+        stageARows.push(item);
       }
+    }
+    if (params.radiusMiles > MID_RING_RADIUS_MILES) {
+      const midRowBudget = Math.floor(maxStageARows * 0.7);
+      for (const item of candidatesWithSig) {
+        if (stageARows.length >= midRowBudget) break;
+        if (includedStageADishKeys.has(item.dishKey)) continue;
+        if (item.entry.distMiles > MID_RING_RADIUS_MILES) continue;
+        if (!signatureCandidates.has(item.signatureHash)) continue;
+        includedStageADishKeys.add(item.dishKey);
+        stageARows.push(item);
+      }
+    }
 
-      stageARows.push({ ...item, signatureHash: sigHash });
+    for (const item of candidatesWithSig) {
+      if (stageARows.length >= maxStageARows) break;
+      if (includedStageADishKeys.has(item.dishKey)) continue;
+      if (!signatureCandidates.has(item.signatureHash)) continue;
+      includedStageADishKeys.add(item.dishKey);
+      stageARows.push(item);
     }
 
     // 5. Stage B Listwise LLM Classifier (ONE unified pass across all shards, FAIL-CLOSED)
@@ -2254,6 +2549,66 @@ export class LocalMenuIndex {
         : restaurantPool;
 
     const rankedRestaurants = dedupedPool.slice(0, maxRestaurants);
+
+    // On wide radii (> 5 mi), preserve nearby confirmed_menu matches that fell past
+    // maxRestaurants so widening never evicts inner-core confirmed restaurants.
+    if (
+      params.radiusMiles > INNER_CORE_RADIUS_MILES &&
+      dedupedPool.length > maxRestaurants
+    ) {
+      const innerConfirmedQuota = Math.ceil(maxRestaurants / 2);
+      const overflowInnerConfirmed = dedupedPool
+        .slice(maxRestaurants)
+        .filter(
+          (r) =>
+            r.matchTier === 'confirmed_menu' &&
+            r.distanceMiles <= INNER_CORE_RADIUS_MILES,
+        );
+      if (overflowInnerConfirmed.length > 0) {
+        let currentInnerConfirmed = rankedRestaurants.filter(
+          (r) =>
+            r.matchTier === 'confirmed_menu' &&
+            r.distanceMiles <= INNER_CORE_RADIUS_MILES,
+        ).length;
+        for (const innerRest of overflowInnerConfirmed) {
+          if (currentInnerConfirmed >= innerConfirmedQuota) break;
+          // Prefer displacing a tail outer similar_dish first, else tail outer confirmed_menu
+          let replaceIdx = -1;
+          for (let i = rankedRestaurants.length - 1; i >= 0; i--) {
+            const candidate = rankedRestaurants[i];
+            if (
+              candidate.distanceMiles > INNER_CORE_RADIUS_MILES &&
+              candidate.matchTier !== 'confirmed_menu'
+            ) {
+              replaceIdx = i;
+              break;
+            }
+          }
+          if (replaceIdx === -1) {
+            for (let i = rankedRestaurants.length - 1; i >= 0; i--) {
+              if (rankedRestaurants[i].distanceMiles > INNER_CORE_RADIUS_MILES) {
+                replaceIdx = i;
+                break;
+              }
+            }
+          }
+          if (replaceIdx === -1) break;
+          rankedRestaurants[replaceIdx] = innerRest;
+          currentInnerConfirmed += 1;
+        }
+        rankedRestaurants.sort((a, b) => {
+          if (a.matchTier !== b.matchTier) {
+            return a.matchTier === 'confirmed_menu' ? -1 : 1;
+          }
+          const scoreA =
+            a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
+          const scoreB =
+            b.bestRrfScore + Math.min(2, b.matchedDishes.length - 1) * 0.002;
+          if (Math.abs(scoreB - scoreA) > 1e-6) return scoreB - scoreA;
+          return a.distanceMiles - b.distanceMiles;
+        });
+      }
+    }
 
     const confirmedRestaurantCount = rankedRestaurants.filter(
       (r) => r.matchTier === 'confirmed_menu',
