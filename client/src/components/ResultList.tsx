@@ -42,6 +42,39 @@ export function ResultList({
   const modifiers = expansion?.modifiers ?? [];
   const showSimilarSection = similar.length > 0;
 
+  if (loading && verified.length === 0 && similar.length === 0) {
+    return (
+      <div
+        className="clippings-grid"
+        role="status"
+        aria-busy="true"
+        aria-label="Loading matching restaurants"
+      >
+        {[0, 1, 2, 3].map((idx) => (
+          <div key={idx} className="clipping clipping-skeleton" aria-hidden="true">
+            <div className="dish-band skeleton-band">
+              <span className="skeleton-bar skeleton-bar--title" />
+              <span className="skeleton-bar skeleton-bar--price" />
+            </div>
+            <div className="clipping-body">
+              <div className="place-row">
+                <span className="skeleton-bar skeleton-bar--place" />
+                <span className="skeleton-bar skeleton-bar--dist" />
+              </div>
+              <span className="skeleton-bar skeleton-bar--meta" />
+              <span className="skeleton-bar skeleton-bar--line" />
+              <span className="skeleton-bar skeleton-bar--line-short" />
+              <div className="clipping-foot">
+                <span className="skeleton-bar skeleton-bar--stamp" />
+                <span className="skeleton-bar skeleton-bar--links" />
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+    );
+  }
+
   if (!hasSearched) {
     return (
       <div className="empty-state">

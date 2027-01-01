@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import type { VerifiedRestaurant } from '../../../shared/types';
 import { trackClientEvent } from '../telemetry/telemetry';
@@ -205,6 +205,41 @@ export function RestaurantCard({
     }
   };
 
+  const metaItems: Array<{ key: string; node: ReactNode }> = [];
+  if (restaurant.rating !== null) {
+    metaItems.push({
+      key: 'rating',
+      node: (
+        <span className="rating-inline">
+          <Star size={12} fill="#000000" stroke="#000000" aria-hidden="true" />
+          {restaurant.rating.toFixed(1)} ({restaurant.ratingCount.toLocaleString()})
+        </span>
+      ),
+    });
+  }
+  if (restaurant.priceLevel) {
+    metaItems.push({
+      key: 'price',
+      node: <span className="place-price">{restaurant.priceLevel}</span>,
+    });
+  }
+  if (restaurant.isOpenNow !== null) {
+    metaItems.push({
+      key: 'open',
+      node: (
+        <span className={restaurant.isOpenNow ? 'open-text' : 'closed-text'}>
+          {restaurant.isOpenNow ? 'Open now' : 'Closed'}
+        </span>
+      ),
+    });
+  }
+  if (restaurant.todayHours) {
+    metaItems.push({
+      key: 'hours',
+      node: <span className="place-hours">{restaurant.todayHours}</span>,
+    });
+  }
+
   return (
     <article
       id={`card-${restaurant.placeId}`}
@@ -230,23 +265,20 @@ export function RestaurantCard({
           <span className="dist-badge">{restaurant.distanceMiles.toFixed(1)} mi</span>
         </div>
 
-        <div className="place-meta">
-          {restaurant.rating !== null && (
-            <span className="rating-inline">
-              <Star size={12} fill="#000000" stroke="#000000" />
-              {restaurant.rating.toFixed(1)} ({restaurant.ratingCount.toLocaleString()})
-            </span>
-          )}
-          {restaurant.priceLevel && <span>{restaurant.priceLevel}</span>}
-          {restaurant.isOpenNow !== null && (
-            <span className={restaurant.isOpenNow ? 'open-text' : 'closed-text'}>
-              {restaurant.isOpenNow ? 'Open now' : 'Closed'}
-            </span>
-          )}
-          {restaurant.todayHours && (
-            <span className="place-hours">{restaurant.todayHours}</span>
-          )}
-        </div>
+        {metaItems.length > 0 && (
+          <div className="place-meta">
+            {metaItems.map((item, idx) => (
+              <Fragment key={item.key}>
+                {idx > 0 && (
+                  <span className="place-meta-sep" aria-hidden="true">
+                    &middot;
+                  </span>
+                )}
+                {item.node}
+              </Fragment>
+            ))}
+          </div>
+        )}
 
         <p className="place-address">{displayAddress}</p>
 

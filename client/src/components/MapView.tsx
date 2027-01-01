@@ -1,6 +1,7 @@
 import L from 'leaflet';
 import { useEffect, useRef } from 'react';
 import type { EvidenceTier, VerifiedRestaurant } from '../../../shared/types';
+import { buildMapPopupHtml, hasUnverifiedPins } from '../utils/mapPopup';
 
 interface MapViewProps {
   centerLat: number;
@@ -38,14 +39,6 @@ function createUserOriginIcon(): L.DivIcon {
     iconSize: [15, 15],
     iconAnchor: [0, 0],
   });
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export function MapView({
@@ -141,18 +134,10 @@ export function MapView({
         zIndexOffset: isSelected ? 400 : r.evidence.tier === 'confirmed_menu' ? 200 : 100,
       }).addTo(map);
 
-      const dishLine = r.evidence.matchedItemName
-        ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(r.evidence.matchedItemName)}${r.evidence.price ? ` (${escapeHtml(r.evidence.price)})` : ''}</div>`
-        : '';
-
-      marker.bindPopup(
-        `<div style="min-width:175px;font-family:'Helvetica Neue',Arial,sans-serif;">
-          ${dishLine}
-          <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(r.name)}</div>
-          <div style="font-size:12px;color:#4A4A4A;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi ${r.rating ? `(${r.rating.toFixed(1)} stars)` : ''}</div>
-        </div>`,
-        { closeButton: false, offset: [0, -6] },
-      );
+      marker.bindPopup(buildMapPopupHtml(r), {
+        closeButton: false,
+        offset: [0, -6],
+      });
 
       marker.on('click', () => {
         onSelectPlace(r.placeId);
@@ -172,6 +157,7 @@ export function MapView({
   }, [selectedPlaceId]);
 
   const shortLoc = locationLabel.split(',')[0]?.trim() || 'Bay Area';
+  const showUnverifiedLegend = hasUnverifiedPins(restaurants);
 
   return (
     <>
@@ -187,18 +173,28 @@ export function MapView({
         <span>
           {shortLoc}, {radiusMiles} mi straight-line radius
         </span>
-        <div className="map-legend-inline" aria-label="Map pin legend">
+        <div className="map-legend-inline legend" aria-label="Map pin legend">
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#197249' }} />
+            <span className="legend-dot dot confirmed" />
             On menu
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#FF4D1C' }} />
+            <span className="legend-dot dot mentioned" />
             Mentioned
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#000000' }} />
+            <span className="legend-dot dot similar" />
             Similar
+          </span>
+          {showUnverifiedLegend && (
+            <span className="legend-item">
+              <span className="legend-dot dot unverified" />
+              Unverified
+            </span>
+          )}
+          <span className="legend-item">
+            <span className="legend-dot dot origin" />
+            Search center
           </span>
         </div>
       </div>
