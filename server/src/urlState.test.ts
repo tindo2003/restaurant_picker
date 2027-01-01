@@ -8,6 +8,10 @@ import {
   MIN_RADIUS_MILES,
   parseSearchUrl,
 } from '../../client/src/utils/urlState.js';
+import {
+  applyCancelSearchState,
+  type DishSearchState,
+} from '../../client/src/hooks/useDishSearch.js';
 import type { BayAreaPreset } from '../../shared/types.js';
 
 const PRESETS: BayAreaPreset[] = [
@@ -364,6 +368,135 @@ describe('urlState (Issue 11)', () => {
       expect(extractRawPresetSlug('?q=pho&preset=gps')).toBeNull();
       expect(extractRawPresetSlug('?q=pho&preset=bad/slug')).toBeNull();
       expect(extractRawPresetSlug('?q=pho')).toBeNull();
+    });
+  });
+
+  describe('applyCancelSearchState', () => {
+    const populatedStreamingState: DishSearchState = {
+      searchId: 'search-pho-1',
+      expanding: false,
+      loading: true,
+      loadingMore: false,
+      error: 'Previous warning',
+      expansion: {
+        rawQuery: 'pho',
+        canonicalName: 'pho',
+        variants: ['pho', 'phở'],
+        modifiers: [],
+        inferredCuisine: 'Vietnamese',
+        queryType: 'exact_dish',
+        openLateRequested: true,
+      },
+      vibePicker: {
+        expansion: {
+          rawQuery: 'spicy soup',
+          canonicalName: 'spicy soup',
+          variants: ['bún bò huế'],
+          modifiers: ['spicy'],
+          inferredCuisine: 'Vietnamese',
+          queryType: 'vibe',
+          suggestedDishes: ['bún bò huế'],
+        },
+        selectedDishes: ['bún bò huế'],
+        pendingParams: { query: 'spicy soup', lat: 37.3382, lng: -121.8863, radiusMiles: 5 },
+        searchId: 'search-pho-1',
+      },
+      mockMode: false,
+      searchSource: 'local_index',
+      groundedChips: [
+        {
+          id: 'pho-tai',
+          label: 'Phở Tái',
+          restaurantCount: 2,
+          placeIds: ['place-1'],
+        },
+      ],
+      activeDishChipId: 'pho-tai',
+      statusMessage: 'Checking menus…',
+      checked: 4,
+      total: 10,
+      effectiveRadiusMiles: 8,
+      requestedRadiusMiles: 5,
+      widenNotice: { fromMiles: 5, toMiles: 8, reason: 'few_results' },
+      restaurants: [
+        {
+          placeId: 'place-1',
+          name: 'Pho House',
+          address: '123 Main St, San Jose, CA',
+          lat: 37.3382,
+          lng: -121.8863,
+          distanceMiles: 1.2,
+          isOpenNow: true,
+          evidence: {
+            tier: 'confirmed_menu',
+            matchedDishName: 'Pho Tai',
+            proofSnippet: 'Pho Tai — $15',
+            sourceType: 'menu_page',
+          },
+        },
+      ],
+      stats: {
+        totalCandidates: 10,
+        checkedCount: 4,
+        confirmedCount: 1,
+        mentionedCount: 0,
+        similarCount: 0,
+        unverifiedCount: 0,
+        remainingUnchecked: 6,
+      },
+      hasMore: true,
+      nextOffset: 10,
+      hasSearched: true,
+    };
+
+    it('stops in-flight flags without clearing current results on standard Cancel click', () => {
+      const next = applyCancelSearchState(populatedStreamingState);
+      expect(next.expanding).toBe(false);
+      expect(next.loading).toBe(false);
+      expect(next.loadingMore).toBe(false);
+      expect(next.statusMessage).toBe('');
+      // Preserves current search cards, chips, and expansion
+      expect(next.restaurants).toHaveLength(1);
+      expect(next.groundedChips).toHaveLength(1);
+      expect(next.activeDishChipId).toBe('pho-tai');
+      expect(next.expansion?.canonicalName).toBe('pho');
+      expect(next.hasSearched).toBe(true);
+    });
+
+    it('returns previous reference when already idle on standard Cancel click', () => {
+      const idle: DishSearchState = {
+        ...populatedStreamingState,
+        expanding: false,
+        loading: false,
+        loadingMore: false,
+        statusMessage: '',
+      };
+      expect(applyCancelSearchState(idle)).toBe(idle);
+    });
+
+    it('clears stale results, expansion, chips, vibePicker, notices, and errors when clearResults is true (before geocode)', () => {
+      const next = applyCancelSearchState(populatedStreamingState, { clearResults: true });
+      expect(next.searchId).toBeNull();
+      expect(next.expanding).toBe(false);
+      expect(next.loading).toBe(false);
+      expect(next.loadingMore).toBe(false);
+      expect(next.statusMessage).toBe('');
+      expect(next.error).toBeNull();
+      expect(next.expansion).toBeNull();
+      expect(next.vibePicker).toBeNull();
+      expect(next.searchSource).toBeNull();
+      expect(next.groundedChips).toEqual([]);
+      expect(next.activeDishChipId).toBeNull();
+      expect(next.widenNotice).toBeNull();
+      expect(next.restaurants).toEqual([]);
+      expect(next.stats).toBeNull();
+      expect(next.hasMore).toBe(false);
+      expect(next.nextOffset).toBe(0);
+      expect(next.checked).toBe(0);
+      expect(next.total).toBe(0);
+      // Preserves mockMode and hasSearched
+      expect(next.mockMode).toBe(false);
+      expect(next.hasSearched).toBe(true);
     });
   });
 });

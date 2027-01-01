@@ -62,6 +62,7 @@ interface ExecuteSearchOverrides {
   filters?: FilterState;
   initialChipId?: string | null;
   historyMode?: 'push' | 'replace' | 'none';
+  isInitialAutoSearch?: boolean;
 }
 
 function resolveLocationStateFromParsed(parsed: ParsedSearchUrl): {
@@ -324,6 +325,10 @@ export function App() {
       const q = (overrides.query ?? query).trim();
       if (!q) return;
 
+      if (!overrides.isInitialAutoSearch) {
+        initialAutoSearchPendingRef.current = false;
+      }
+
       cancelGeocode();
       setGeoError(null);
       setSelectedPlaceId(null);
@@ -342,6 +347,7 @@ export function App() {
       let resolvedLocationText = effectiveLocationText.trim();
 
       if (!overrides.coords && !effectivePresetId && resolvedLocationText) {
+        cancelSearch({ clearResults: true });
         const controller = new AbortController();
         geocodeAbortRef.current = controller;
         setGeocoding(true);
@@ -443,6 +449,7 @@ export function App() {
     [
       activePresetId,
       cancelGeocode,
+      cancelSearch,
       coords,
       filters,
       locationText,
@@ -489,6 +496,7 @@ export function App() {
         filters: nextFilters,
         initialChipId: parsed.chip,
         historyMode: 'none',
+        isInitialAutoSearch: true,
       })
       .then(() => {
         if (!cancelled) {
@@ -574,6 +582,7 @@ export function App() {
 
   const handleSelectPreset = useCallback(
     (preset: BayAreaPreset) => {
+      initialAutoSearchPendingRef.current = false;
       cancelGeocode();
       setActivePresetId(preset.id);
       setLocationText(preset.label);
@@ -604,6 +613,7 @@ export function App() {
       setGeoError('Browser geolocation is unavailable. Enter a Bay Area city or address.');
       return;
     }
+    initialAutoSearchPendingRef.current = false;
     cancelGeocode();
     setLocatingGps(true);
     setGeoError(null);
@@ -795,6 +805,36 @@ export function App() {
     [filters, selectDishChip, state.activeDishChipId, syncUrlForFilters],
   );
 
+  const handleRefreshLive = useCallback(() => {
+    refreshLive();
+    syncUrlForFilters(filters, null);
+  }, [filters, refreshLive, syncUrlForFilters]);
+
+  const syncCommittedRadius = useCallback(
+    (nextRadius: number) => {
+      if (committedSearchRef.current) {
+        committedSearchRef.current = {
+          ...committedSearchRef.current,
+          r: nextRadius,
+        };
+        syncUrlForFilters(filters, null);
+      }
+    },
+    [filters, syncUrlForFilters],
+  );
+
+  const handleConfirmVibeSelection = useCallback(() => {
+    if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
+    syncCommittedRadius(radiusMiles);
+    confirmVibeSelection(radiusMiles);
+  }, [confirmVibeSelection, radiusMiles, state.vibePicker, syncCommittedRadius]);
+
+  const handleSearchVibeAsLiteral = useCallback(() => {
+    if (!state.vibePicker) return;
+    syncCommittedRadius(radiusMiles);
+    searchVibeAsLiteral(radiusMiles);
+  }, [radiusMiles, searchVibeAsLiteral, state.vibePicker, syncCommittedRadius]);
+
   const handleShareLink = useCallback(async () => {
     const base = committedSearchRef.current;
     const shareUrl = buildAbsoluteShareUrl({
@@ -926,8 +966,8 @@ export function App() {
             error={geoError || state.error}
             onCancel={handleCancelSearch}
             onToggleVibeDish={toggleVibeDish}
-            onConfirmVibeSelection={() => confirmVibeSelection(radiusMiles)}
-            onSearchVibeAsLiteral={() => searchVibeAsLiteral(radiusMiles)}
+            onConfirmVibeSelection={handleConfirmVibeSelection}
+            onSearchVibeAsLiteral={handleSearchVibeAsLiteral}
             onRefreshVibeIdeas={() => refreshVibeIdeas(radiusMiles)}
           />
 
@@ -939,7 +979,7 @@ export function App() {
               onChange={handleFiltersChange}
               verifiedCount={verified.length}
               effectiveRadiusMiles={effectiveRadius}
-              onRefreshLive={refreshLive}
+              onRefreshLive={handleRefreshLive}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
               onShare={() => {

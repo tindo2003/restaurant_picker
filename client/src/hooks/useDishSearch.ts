@@ -87,6 +87,49 @@ const INITIAL_STATE: DishSearchState = {
   hasSearched: false,
 };
 
+export interface CancelSearchOptions {
+  clearResults?: boolean;
+}
+
+export function applyCancelSearchState(
+  prev: DishSearchState,
+  options?: CancelSearchOptions,
+): DishSearchState {
+  if (options?.clearResults) {
+    return {
+      ...prev,
+      searchId: null,
+      expanding: false,
+      loading: false,
+      loadingMore: false,
+      error: null,
+      expansion: null,
+      vibePicker: null,
+      searchSource: null,
+      groundedChips: [],
+      activeDishChipId: null,
+      statusMessage: '',
+      checked: 0,
+      total: 0,
+      widenNotice: null,
+      restaurants: [],
+      stats: null,
+      hasMore: false,
+      nextOffset: 0,
+    };
+  }
+  if (!prev.expanding && !prev.loading && !prev.loadingMore && !prev.statusMessage) {
+    return prev;
+  }
+  return {
+    ...prev,
+    expanding: false,
+    loading: false,
+    loadingMore: false,
+    statusMessage: '',
+  };
+}
+
 const MAX_SELECTED_DISHES = 3;
 
 function createEphemeralId(): string {
@@ -190,6 +233,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         ...(append
           ? {}
           : {
+              expansion: null,
               restaurants: [],
               searchSource: null,
               groundedChips: [],
@@ -418,6 +462,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         loading: false,
         loadingMore: false,
         error: null,
+        expansion: null,
         vibePicker: null,
         restaurants: [],
         searchSource: null,
@@ -576,22 +621,17 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     });
   }, []);
 
-  const cancelSearch = useCallback(() => {
-    closeStream();
-    pendingChipIdRef.current = null;
-    setState((prev) => {
-      if (!prev.expanding && !prev.loading && !prev.loadingMore && !prev.statusMessage) {
-        return prev;
+  const cancelSearch = useCallback(
+    (options?: CancelSearchOptions) => {
+      closeStream();
+      pendingChipIdRef.current = null;
+      if (options?.clearResults) {
+        pendingVibeSearchIdRef.current = null;
       }
-      return {
-        ...prev,
-        expanding: false,
-        loading: false,
-        loadingMore: false,
-        statusMessage: '',
-      };
-    });
-  }, [closeStream]);
+      setState((prev) => applyCancelSearchState(prev, options));
+    },
+    [closeStream],
+  );
 
   const resetSearch = useCallback(() => {
     closeStream();
