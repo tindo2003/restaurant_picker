@@ -15,6 +15,7 @@ const LAST_BACKUP_META_KEY = 'last_backup_at';
 
 const noopSink: TelemetrySink = {
   recordSearchRun() {},
+  recordSearchRunHydrateDelta() {},
   recordSpan() {},
   recordApiUsage() {},
   recordClientEvent() {},

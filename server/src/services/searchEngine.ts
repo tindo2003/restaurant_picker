@@ -19,6 +19,7 @@ import {
   isDeterministicNonFoodQuery,
 } from './dishExpander.js';
 import {
+  createLocalWideningScanState,
   getLocalMenuIndex,
   type LocalMenuIndex,
   type LocalSearchResult,
@@ -33,7 +34,11 @@ import {
   remapGroundedChipPlaceIds,
   type HydrateLocalOptions,
 } from './placesHydrator.js';
-import { verifyCandidateWave } from './verifier.js';
+import {
+  verifyCandidateWave,
+  type VerifyCandidateWaveResult,
+  type VerifyWaveOptions,
+} from './verifier.js';
 import {
   getTelemetryContext,
   markFirstResult,
@@ -78,13 +83,19 @@ export interface SearchEngineRequest {
   forceMock?: boolean;
 }
 
+export type VerifyCandidateWaveLikeFn = (
+  params: VerifyWaveOptions,
+) => Promise<VerifyCandidateWaveResult | VerifiedRestaurant[] | void>;
+
 export interface SearchEngineDependencies {
   localIndex?: LocalMenuIndex | null;
   hydrateOptions?: Partial<HydrateLocalOptions>;
   discoverCandidatesFn?: typeof discoverCandidatesFromPlaces;
-  verifyCandidateWaveFn?: typeof verifyCandidateWave;
+  verifyCandidateWaveFn?: VerifyCandidateWaveLikeFn;
   expandDishFn?: typeof expandDishQuery;
   expandMultipleDishesFn?: typeof expandMultipleDishes;
+  onRegisterHydrateSession?: (allowedKeys: string[]) => void;
+  onUpdateHydrateSessionCount?: (initialHydratedCount: number) => void;
 }
 
 const MIN_VERIFIED_BEFORE_WIDEN = 3;
@@ -93,15 +104,64 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function buildTier0Expansion(params: {
+  req: SearchEngineRequest;
+  hasSelectedDishes: boolean;
+  bestLocal: LocalSearchResult;
+  tier0Modifiers: string[];
+  openLateRequested: boolean;
+  chipLabels?: string[];
+}): DishExpansion {
+  const {
+    req,
+    hasSelectedDishes,
+    bestLocal,
+    tier0Modifiers,
+    openLateRequested,
+    chipLabels,
+  } = params;
+  const resolvedLabels =
+    chipLabels ?? bestLocal.chips.map((c) => c.label);
+  return {
+    rawQuery: req.query,
+    queryType: hasSelectedDishes
+      ? 'dish'
+      : bestLocal.isVibeQuery
+        ? 'vibe'
+        : 'dish',
+    canonicalName: hasSelectedDishes
+      ? req.dishes!.join(' · ')
+      : bestLocal.canonicalTitle || req.query.trim(),
+    variants:
+      resolvedLabels.length > 0
+        ? resolvedLabels
+        : bestLocal.restaurants
+            .slice(0, 5)
+            .map(
+              (r) =>
+                r.matchedDishes?.[0]?.canonicalName ??
+                r.matchedDishes?.[0]?.name ??
+                req.query,
+            ),
+    suggestedDishes: resolvedLabels,
+    selectedDishes: req.dishes,
+    modifiers: tier0Modifiers,
+    inferredCuisine: bestLocal.indexLabel || 'Local Menu Index',
+    relatedCousins: [],
+    openLateRequested,
+    searchQueries: [req.query],
+  };
+}
+
 /**
  * Streams dish-verified Bay Area restaurants via SSE with:
  * - Track 3 Option 4 Tier 0: read-only local SQLite hybrid index (FTS5 + Cohere int8 cosine RRF
- *   + cached Stage B listwise LLM classifier) for indexed counties (Santa Clara County), emitting
- *   grounded Choice C3 dish filter chips and hydrating live ratings/hours only for winning restaurants.
+ *   + cached Stage B listwise LLM classifier) with #33 L1/L4/L5/L7a optimizations and #32 Top-K
+ *   two-pass hydration + on-demand session registration.
  * - Broad cuisines bypass Tier 0 directly into the live pipeline.
  * - Keep-and-Backfill handoff when Tier 0 finds 1-2 `confirmed_menu` hits at 15 mi: streams
- *   hydrated Tier 0 hits immediately, seeds `seenPlaceIds`, and backfills from the live pipeline
- *   without duplicating resolved Google Place IDs.
+ *   hydrated Tier 0 hits immediately via L5 `onHydrated`, seeds `seenPlaceIds` inside `onHydrated`,
+ *   and backfills from a collapsed single-wave live pipeline with L7b/L7c/L7d optimizations.
  * - End-to-end AbortSignal cancellation, multi-dish selection, and 15-mile auto-widening.
  */
 export async function runDishSearchStream(
@@ -118,7 +178,8 @@ export async function runDishSearchStream(
   const mockMode = req.forceMock ?? config.useMockData;
 
   const discoverFn = deps.discoverCandidatesFn ?? discoverCandidatesFromPlaces;
-  const verifyWaveFn = deps.verifyCandidateWaveFn ?? verifyCandidateWave;
+  const verifyWaveFn: VerifyCandidateWaveLikeFn =
+    deps.verifyCandidateWaveFn ?? verifyCandidateWave;
   const expandOneFn = deps.expandDishFn ?? expandDishQuery;
   const expandManyFn = deps.expandMultipleDishesFn ?? expandMultipleDishes;
 
@@ -169,6 +230,10 @@ export async function runDishSearchStream(
     });
   };
   let keptTier0Radius = requestedRadius;
+  let emittedWidenedUpTo = requestedRadius;
+  let tier0ExhaustedAtMaxRadius = false;
+  let tier0VectorScanCapped = false;
+  const tier0ScanState = createLocalWideningScanState();
 
   // =========================================================================
   // Tier 0 (Option 4 Grounded Hybrid): Local SQLite menu index inside coverage
@@ -254,8 +319,47 @@ export async function runDishSearchStream(
     let anyHydeCacheHit = false;
     let anyUsedVector = false;
 
-    for (const stepRadius of localSteps) {
+    const recordLocalStepMetrics = (res: LocalSearchResult) => {
+      totalLocalMs += res.elapsedMs;
+      totalStageBOmissions += res.stageBOmissions ?? 0;
+      totalStageBCacheHits += res.stageBCacheHits ?? 0;
+      if (res.stageBUsed) anyStageBUsed = true;
+      if (res.hydeCacheHit) anyHydeCacheHit = true;
+      if (res.usedVector) anyUsedVector = true;
+      if (res.usedBedrock) stats.bedrockCalls += 1;
+      if (res.hydeCacheHit) stats.cacheHits += 1;
+      if (res.stageBCacheHits > 0) stats.cacheHits += res.stageBCacheHits;
+      if (res.vectorScanCapped) tier0VectorScanCapped = true;
+    };
+
+    const emitLocalNonFood = () => {
+      stats.searchSource = 'local_index';
+      stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
+      stats.hydeCacheHit = anyHydeCacheHit;
+      stats.usedVector = anyUsedVector;
+      stats.stageBUsed = false;
+      emit({
+        type: 'expansion',
+        expansion: buildNonFoodExpansion(req.query),
+        mockMode: false,
+        searchSource: 'local_index',
+      });
+      emit({
+        type: 'done',
+        effectiveRadiusMiles: requestedRadius,
+        requestedRadiusMiles: requestedRadius,
+        widened: false,
+        stats,
+        nextOffset: 0,
+        hasMore: false,
+      });
+    };
+
+    const tier0DisplayLimit = Math.max(18, config.localIndexMaxHydrate);
+
+    for (let stepIdx = 0; stepIdx < localSteps.length; stepIdx++) {
       if (aborted()) return;
+      const stepRadius = localSteps[stepIdx];
       const res = await localIndex.searchLocalIndex({
         query: req.query,
         dishes: req.dishes,
@@ -266,40 +370,18 @@ export async function runDishSearchStream(
         cache,
         refresh: req.refresh,
         signal,
-        maxRestaurants: config.localIndexMaxHydrate,
+        maxRestaurants: tier0DisplayLimit,
+        scanState: tier0ScanState,
       });
-      totalLocalMs += res.elapsedMs;
-      totalStageBOmissions += res.stageBOmissions ?? 0;
-      totalStageBCacheHits += res.stageBCacheHits ?? 0;
-      if (res.stageBUsed) anyStageBUsed = true;
-      if (res.hydeCacheHit) anyHydeCacheHit = true;
-      if (res.usedVector) anyUsedVector = true;
-      if (res.usedBedrock) stats.bedrockCalls += 1;
-      if (res.hydeCacheHit) stats.cacheHits += 1;
-      if (res.stageBCacheHits > 0) stats.cacheHits += res.stageBCacheHits;
+      recordLocalStepMetrics(res);
 
       if (res.isNonFood) {
-        stats.searchSource = 'local_index';
-        stats.localIndexMs = Math.round(totalLocalMs * 100) / 100;
-        stats.hydeCacheHit = anyHydeCacheHit;
-        stats.usedVector = anyUsedVector;
-        stats.stageBUsed = false;
-        emit({
-          type: 'expansion',
-          expansion: buildNonFoodExpansion(req.query),
-          mockMode: false,
-          searchSource: 'local_index',
-        });
-        emit({
-          type: 'done',
-          effectiveRadiusMiles: requestedRadius,
-          requestedRadiusMiles: requestedRadius,
-          widened: false,
-          stats,
-          nextOffset: 0,
-          hasMore: false,
-        });
+        emitLocalNonFood();
         return;
+      }
+
+      if (stepRadius >= config.autoWidenMaxMiles) {
+        tier0ExhaustedAtMaxRadius = true;
       }
 
       // Count ONLY confirmed_menu restaurants toward minMatches for auto-widening
@@ -310,9 +392,55 @@ export async function runDishSearchStream(
           res.restaurants.length > bestLocal.restaurants.length)
       ) {
         bestLocal = res;
-        bestRadius = stepRadius;
+        bestRadius = res.effectiveRadiusMiles ?? stepRadius;
       }
       if (res.confirmedRestaurantCount >= minMatches) {
+        break;
+      }
+
+      // L7a: On initial step with 0 FTS hits for a non-vibe dish query (when requestedRadius < autoWidenMaxMiles),
+      // jump straight to autoWidenMaxMiles (15 mi) with pre-slice radius bucketing across localSteps.
+      if (
+        stepIdx === 0 &&
+        !res.isVibeQuery &&
+        (res.rawFtsMatchCount ?? 0) === 0 &&
+        requestedRadius < config.autoWidenMaxMiles &&
+        localSteps.length > 1
+      ) {
+        const jumpRadius = localSteps[localSteps.length - 1];
+        const jumpRes = await localIndex.searchLocalIndex({
+          query: req.query,
+          dishes: req.dishes,
+          literal: req.literal,
+          lat: req.lat,
+          lng: req.lng,
+          radiusMiles: jumpRadius,
+          cache,
+          refresh: req.refresh,
+          signal,
+          maxRestaurants: tier0DisplayLimit,
+          scanState: tier0ScanState,
+          radiusBucketSteps: localSteps,
+          minMatchesForBucket: minMatches,
+        });
+        recordLocalStepMetrics(jumpRes);
+
+        if (jumpRes.isNonFood) {
+          emitLocalNonFood();
+          return;
+        }
+
+        tier0ExhaustedAtMaxRadius = true;
+
+        if (
+          !bestLocal ||
+          jumpRes.confirmedRestaurantCount > bestLocal.confirmedRestaurantCount ||
+          (jumpRes.confirmedRestaurantCount === bestLocal.confirmedRestaurantCount &&
+            jumpRes.restaurants.length > bestLocal.restaurants.length)
+        ) {
+          bestLocal = jumpRes;
+          bestRadius = jumpRes.effectiveRadiusMiles ?? jumpRadius;
+        }
         break;
       }
     }
@@ -329,6 +457,68 @@ export async function runDishSearchStream(
     }
 
     if (bestLocal && bestLocal.confirmedRestaurantCount >= 1) {
+      // Register ALL candidate Tier 0 keys into hydrateSessionRegistry BEFORE any
+      // `placesHydrated: false` SSE restaurant frame can reach the client.
+      const candidateKeys = bestLocal.restaurants
+        .map((r) => r.restaurantKey)
+        .filter((k): k is string => Boolean(k));
+      if (candidateKeys.length > 0) {
+        deps.onRegisterHydrateSession?.(candidateKeys);
+      }
+
+      // L5: Emit neutral pre-hydration status (never a misleading pre-hydration confirmed count)
+      emit({
+        type: 'status',
+        message: 'Loading local menu matches…',
+        checked: 0,
+        total: bestLocal.restaurants.length,
+        currentRadiusMiles: bestRadius,
+      });
+
+      const preliminaryExpansion = buildTier0Expansion({
+        req,
+        hasSelectedDishes,
+        bestLocal,
+        tier0Modifiers,
+        openLateRequested,
+      });
+
+      let emittedTier0Header = false;
+      const streamedTier0PlaceIds = new Set<string>();
+
+      const handleStreamedLocalRestaurant = (restaurant: VerifiedRestaurant) => {
+        if (aborted()) return;
+        if (!emittedTier0Header) {
+          emittedTier0Header = true;
+          // Never emit a premature `local_index` expansion when `req.refresh === true`
+          // because refresh always falls into Keep & Backfill + Stage 1 live expansion.
+          if (!req.refresh) {
+            emit({
+              type: 'expansion',
+              expansion: preliminaryExpansion,
+              mockMode: false,
+              searchSource: 'local_index',
+            });
+          }
+          if (bestRadius > requestedRadius) {
+            emit({
+              type: 'widened',
+              fromMiles: requestedRadius,
+              toMiles: bestRadius,
+              reason: req.refresh
+                ? `Found local menu matches up to ${bestRadius} mi — searching live web & reviews for more.`
+                : `Fewer than ${minMatches} confirmed local menu matches within ${requestedRadius} mi — widened straight-line radius to ${bestRadius} mi.`,
+            });
+            emittedWidenedUpTo = Math.max(emittedWidenedUpTo, bestRadius);
+          }
+        }
+        // Seed seenPlaceIds & seenVenues inside onHydrated so Keep & Backfill never duplicates
+        // already-streamed Tier 0 spots if CLOSED_PERMANENTLY drops confirmed count < minMatches.
+        markVenueSeen(restaurant);
+        streamedTier0PlaceIds.add(restaurant.placeId);
+        tallyAndEmit(restaurant);
+      };
+
       const hydrated = await hydrateLocalRestaurants(
         bestLocal.restaurants,
         cache,
@@ -340,11 +530,13 @@ export async function runDishSearchStream(
           openLateRequested,
           modifiers: tier0Modifiers,
           signal,
+          onHydrated: handleStreamedLocalRestaurant,
           ...deps.hydrateOptions,
         },
       );
       if (aborted()) return;
 
+      deps.onUpdateHydrateSessionCount?.(hydrated.initialNetworkHydratedCount);
       stats.placesApiCalls += hydrated.placesApiCalls;
       stats.cacheHits += hydrated.cacheHits;
 
@@ -364,51 +556,31 @@ export async function runDishSearchStream(
         stats.checkedCount = hydrated.restaurants.length;
         stats.remainingUnchecked = 0;
 
-        const chipLabels = remappedChips.map((c) => c.label);
-        const expansion: DishExpansion = {
-          rawQuery: req.query,
-          queryType: hasSelectedDishes
-            ? 'dish'
-            : bestLocal.isVibeQuery
-              ? 'vibe'
-              : 'dish',
-          canonicalName: hasSelectedDishes
-            ? req.dishes!.join(' · ')
-            : bestLocal.canonicalTitle || req.query.trim(),
-          variants:
-            chipLabels.length > 0
-              ? chipLabels
-              : hydrated.restaurants
-                  .slice(0, 5)
-                  .map(
-                    (r) =>
-                      r.matchedDishes?.[0]?.canonicalName ??
-                      r.matchedDishes?.[0]?.name ??
-                      req.query,
-                  ),
-          suggestedDishes: chipLabels,
-          selectedDishes: req.dishes,
-          modifiers: tier0Modifiers,
-          inferredCuisine: bestLocal.indexLabel || 'Local Menu Index',
-          relatedCousins: [],
-          openLateRequested,
-          searchQueries: [req.query],
-        };
-
-        emit({
-          type: 'expansion',
-          expansion,
-          mockMode: false,
-          searchSource: 'local_index',
-        });
-
-        if (bestRadius > requestedRadius) {
-          emit({
-            type: 'widened',
-            fromMiles: requestedRadius,
-            toMiles: bestRadius,
-            reason: `Fewer than ${minMatches} confirmed local menu matches within ${requestedRadius} mi — widened straight-line radius to ${bestRadius} mi.`,
+        if (!emittedTier0Header) {
+          emittedTier0Header = true;
+          const finalExpansion = buildTier0Expansion({
+            req,
+            hasSelectedDishes,
+            bestLocal,
+            tier0Modifiers,
+            openLateRequested,
+            chipLabels: remappedChips.map((c) => c.label),
           });
+          emit({
+            type: 'expansion',
+            expansion: finalExpansion,
+            mockMode: false,
+            searchSource: 'local_index',
+          });
+          if (bestRadius > requestedRadius) {
+            emit({
+              type: 'widened',
+              fromMiles: requestedRadius,
+              toMiles: bestRadius,
+              reason: `Fewer than ${minMatches} confirmed local menu matches within ${requestedRadius} mi — widened straight-line radius to ${bestRadius} mi.`,
+            });
+            emittedWidenedUpTo = Math.max(emittedWidenedUpTo, bestRadius);
+          }
         }
 
         emit({
@@ -419,6 +591,7 @@ export async function runDishSearchStream(
           currentRadiusMiles: bestRadius,
         });
 
+        // Emit grounded chips ONCE post-hydration so activeDishChipId is never reset mid-interaction
         if (remappedChips.length > 0) {
           emit({
             type: 'chips',
@@ -429,7 +602,11 @@ export async function runDishSearchStream(
 
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
-          tallyAndEmit(restaurant);
+          if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
+            markVenueSeen(restaurant);
+            streamedTier0PlaceIds.add(restaurant.placeId);
+            tallyAndEmit(restaurant);
+          }
         }
 
         emit({
@@ -446,9 +623,8 @@ export async function runDishSearchStream(
 
       // Keep & Backfill: when surviving post-hydration confirmed_menu hits are 1..(minMatches-1)
       // (either natively or after CLOSED_PERMANENTLY / cross-shard placeId dedupe), OR when the
-      // user explicitly clicked "Check again live" (req.refresh === true), stream surviving Tier 0
-      // hits immediately, seed seenPlaceIds to prevent duplicates, and continue into one bounded
-      // live Places + web-grounding wave to discover unindexed spots.
+      // user explicitly clicked "Check again live" (req.refresh === true), keep streamed Tier 0
+      // hits and continue into bounded live Places + web-grounding discovery.
       if (hydratedConfirmedCount >= 1) {
         if (telemetryCtx) {
           telemetryCtx.usedHybridBackfill = true;
@@ -457,13 +633,14 @@ export async function runDishSearchStream(
         stats.checkedCount += hydrated.restaurants.length;
         keptTier0Radius = bestRadius;
 
-        if (bestRadius > requestedRadius) {
+        if (bestRadius > emittedWidenedUpTo) {
           emit({
             type: 'widened',
-            fromMiles: requestedRadius,
+            fromMiles: emittedWidenedUpTo,
             toMiles: bestRadius,
             reason: `Found ${hydratedConfirmedCount} confirmed local menu match${hydratedConfirmedCount === 1 ? '' : 'es'} up to ${bestRadius} mi — searching live web & reviews for more.`,
           });
+          emittedWidenedUpTo = bestRadius;
         }
 
         const isExplicitLiveAugment =
@@ -488,8 +665,11 @@ export async function runDishSearchStream(
 
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
-          markVenueSeen(restaurant);
-          tallyAndEmit(restaurant);
+          if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
+            markVenueSeen(restaurant);
+            streamedTier0PlaceIds.add(restaurant.placeId);
+            tallyAndEmit(restaurant);
+          }
         }
       }
       // If hydratedConfirmedCount === 0 (e.g. all local confirmed matches were CLOSED_PERMANENTLY),
@@ -556,32 +736,109 @@ export async function runDishSearchStream(
     return;
   }
 
-  // Auto-widen only applies on initial search (offset === 0).
-  // When Keep-and-Backfill retained Tier 0 hits after widening, start live discovery at
-  // keptTier0Radius so live coverage, status updates, done.effectiveRadiusMiles, and
-  // loadMore pagination all operate on the same radius.
+  // L7b: Collapse live fallback to a single wave at autoWidenMaxMiles (15 mi) when Tier 0
+  // already exhausted the indexed area up to 15 mi without reaching minMatches.
   const liveStartRadius = Math.max(requestedRadius, keptTier0Radius);
+  const collapseToSingleMaxWave =
+    req.offset === 0 &&
+    !mockMode &&
+    inIndexedCoverage &&
+    !isBroadCuisine &&
+    tier0ExhaustedAtMaxRadius &&
+    liveStartRadius < config.autoWidenMaxMiles;
+
   const radiusSteps =
     req.offset === 0
-      ? buildAutoWidenSteps(liveStartRadius, config.autoWidenMaxMiles)
+      ? collapseToSingleMaxWave
+        ? [config.autoWidenMaxMiles]
+        : buildAutoWidenSteps(liveStartRadius, config.autoWidenMaxMiles)
       : [requestedRadius];
 
   const liveSeenPlaceIds = new Set<string>();
   let liveCheckedCount = 0;
   let effectiveRadius = liveStartRadius;
   let totalCandidatesAtEffectiveRadius = 0;
+  let nextRawOffset = req.offset;
+
+  // L7c eligibility: skip already-indexed spots with >= minDishes when Tier 0 actually ran (offset === 0)
+  // (disabled on Load More offset > 0 so vectorScanCapped / refreshLive pagination never silently skips spots,
+  // and disabled on explicit req.refresh, mock mode, broad cuisines, or outside coverage).
+  const canApplyL7cSkip =
+    !mockMode &&
+    req.offset === 0 &&
+    config.liveFallbackSkipIndexed &&
+    !req.refresh &&
+    inIndexedCoverage &&
+    Boolean(localIndex) &&
+    !isBroadCuisine &&
+    expansion.queryType !== 'cuisine';
+
+  const filterL7cCandidates = (candidates: CandidatePlace[]): Set<string> => {
+    const skipIds = new Set<string>();
+    if (!canApplyL7cSkip || !localIndex || candidates.length === 0) {
+      return skipIds;
+    }
+    const minDishes = config.liveFallbackSkipIndexedMinDishes;
+    const isScannedAllowed = (restKey: string) =>
+      !tier0VectorScanCapped || tier0ScanState.scannedRestaurantKeys.has(restKey);
+
+    const placeIds = candidates.map((c) => c.placeId);
+    const linksByPlaceId = cache.getRestaurantKeysByGooglePlaceIds(placeIds);
+    const allLinkedKeys: string[] = [];
+    for (const keys of linksByPlaceId.values()) {
+      for (const k of keys) allLinkedKeys.push(k);
+    }
+    const dishCountsByKey =
+      allLinkedKeys.length > 0
+        ? localIndex.getIndexedDishCountsByKeys(allLinkedKeys)
+        : new Map<string, number>();
+
+    for (const c of candidates) {
+      const linkedKeys = linksByPlaceId.get(c.placeId);
+      if (linkedKeys && linkedKeys.length > 0) {
+        const shouldSkip = linkedKeys.some(
+          (k) => (dishCountsByKey.get(k) ?? 0) >= minDishes && isScannedAllowed(k),
+        );
+        if (shouldSkip) {
+          skipIds.add(c.placeId);
+          continue;
+        }
+      }
+      // Fallback geo + Jaccard name overlap within 0.05 mi (with 1-token generic stop-name guard)
+      const nearKeys = localIndex.findIndexedRestaurantKeysNear(
+        c.lat,
+        c.lng,
+        c.name,
+        0.05,
+        minDishes,
+      );
+      if (nearKeys.some((k) => isScannedAllowed(k))) {
+        skipIds.add(c.placeId);
+      }
+    }
+
+    return skipIds;
+  };
 
   for (let stepIdx = 0; stepIdx < radiusSteps.length; stepIdx++) {
     if (aborted()) return;
 
+    // L7b: Stop widening immediately if the strict waveSize (18) budget is exhausted
+    if (req.offset === 0 && !mockMode && waveSize - liveCheckedCount <= 0) {
+      break;
+    }
+
     const currentRadius = radiusSteps[stepIdx];
-    if (stepIdx > 0 && currentRadius > keptTier0Radius) {
+    // L7b Adjustment #4: Emit `widened` whenever currentRadius exceeds emittedWidenedUpTo
+    // (covers collapsed single-[15] waves where stepIdx === 0 as well as progressive steps).
+    if (currentRadius > emittedWidenedUpTo) {
       emit({
         type: 'widened',
-        fromMiles: Math.max(effectiveRadius, keptTier0Radius),
+        fromMiles: emittedWidenedUpTo,
         toMiles: currentRadius,
-        reason: `Fewer than ${MIN_VERIFIED_BEFORE_WIDEN} verified matches within ${Math.max(effectiveRadius, keptTier0Radius)} mi — widening straight-line radius to ${currentRadius} mi (auto-widen cap: ${config.autoWidenMaxMiles} mi).`,
+        reason: `Fewer than ${MIN_VERIFIED_BEFORE_WIDEN} verified matches within ${emittedWidenedUpTo} mi — widening straight-line radius to ${currentRadius} mi (auto-widen cap: ${config.autoWidenMaxMiles} mi).`,
       });
+      emittedWidenedUpTo = currentRadius;
     }
     effectiveRadius = currentRadius;
 
@@ -612,7 +869,10 @@ export async function runDishSearchStream(
               .filter((r) => !hasSeenVenue(r))
               .slice(0, waveSize);
 
-      const stepTotal = req.offset > 0 ? slice.length : Math.min(totalCandidatesAtEffectiveRadius, waveSize);
+      const stepTotal =
+        req.offset > 0
+          ? slice.length
+          : Math.min(totalCandidatesAtEffectiveRadius, waveSize);
 
       for (const item of slice) {
         if (aborted()) return;
@@ -630,6 +890,7 @@ export async function runDishSearchStream(
           currentRadiusMiles: currentRadius,
         });
       }
+      nextRawOffset = req.offset + liveSeenPlaceIds.size;
     } else {
       const discoverStart = performance.now();
       const discoverWallStart = Date.now();
@@ -659,68 +920,144 @@ export async function runDishSearchStream(
       stats.placesApiCalls += discovered.placesApiCalls;
       totalCandidatesAtEffectiveRadius = discovered.candidates.length;
 
-      const remainingBudget = Math.max(
-        0,
-        waveSize - (req.offset === 0 ? liveCheckedCount : 0),
-      );
-      const rawCandidates =
-        req.offset > 0
-          ? discovered.candidates.slice(req.offset, req.offset + waveSize)
-          : discovered.candidates;
-      const batchLimit =
-        req.offset > 0 ? waveSize : Math.max(remainingBudget, 8);
-      const batch: CandidatePlace[] = [];
-      for (const c of rawCandidates) {
-        if (batch.length >= batchLimit) break;
-        if (hasSeenVenue(c)) continue;
-        markVenueSeen(c);
-        liveSeenPlaceIds.add(c.placeId);
-        batch.push(c);
+      const remainingBudget =
+        req.offset > 0 ? waveSize : Math.max(0, waveSize - liveCheckedCount);
+      if (remainingBudget === 0) {
+        break;
       }
 
-      const counters = {
-        cacheHits: stats.cacheHits,
-        bedrockCalls: stats.bedrockCalls,
-        geminiGroundingCalls: stats.geminiGroundingCalls,
-      };
+      // L7b: Partition the strict 18-cap across steps when running progressive multi-step widening
+      // (e.g. non-indexed San Mateo [5, 10, 15]) so Step 0 never starves Steps 1 & 2.
+      let stepCap = remainingBudget;
+      if (req.offset === 0 && radiusSteps.length > 1) {
+        const stepsRemainingAfterThis = radiusSteps.length - 1 - stepIdx;
+        if (stepsRemainingAfterThis > 0) {
+          const reservePerLaterStep = Math.min(
+            4,
+            Math.floor(waveSize / radiusSteps.length),
+          );
+          stepCap = Math.max(
+            1,
+            remainingBudget - stepsRemainingAfterThis * reservePerLaterStep,
+          );
+        }
+      }
 
-      // Accurate progress total for both initial wave and loadMore (offset > 0)
-      const targetTotal =
-        req.offset > 0
-          ? batch.length
-          : Math.max(
-              stats.checkedCount + batch.length,
-              Math.min(totalCandidatesAtEffectiveRadius, seenPlaceIds.size),
-            );
+      // L7c: Filter out already-indexed spots BEFORE applying stepCap so skips never starve the wave.
+      const l7cSkipIds = filterL7cCandidates(discovered.candidates);
+      const indexedBatch: Array<{ candidate: CandidatePlace; rawIdx: number }> = [];
+      let lastScannedRawIdx = req.offset - 1;
 
-      await verifyWaveFn({
-        candidates: batch,
-        expansion,
-        cache,
-        refresh: req.refresh,
-        counters,
-        signal,
-        onResult: (restaurant) => {
-          if (!aborted()) tallyAndEmit(restaurant);
-        },
-        onProgress: (delta, message) => {
-          stats.checkedCount += delta;
-          liveCheckedCount += delta;
-          if (!aborted()) {
-            emit({
-              type: 'status',
-              message,
-              checked: stats.checkedCount,
-              total: Math.max(targetTotal, stats.checkedCount),
-              currentRadiusMiles: currentRadius,
-            });
+      const startRawIdx = req.offset > 0 ? req.offset : 0;
+      for (
+        let rawIdx = startRawIdx;
+        rawIdx < discovered.candidates.length && indexedBatch.length < stepCap;
+        rawIdx++
+      ) {
+        lastScannedRawIdx = rawIdx;
+        const c = discovered.candidates[rawIdx];
+        if (hasSeenVenue(c) || l7cSkipIds.has(c.placeId)) {
+          continue;
+        }
+        markVenueSeen(c);
+        liveSeenPlaceIds.add(c.placeId);
+        indexedBatch.push({ candidate: c, rawIdx });
+      }
+
+      const batch = indexedBatch.map((item) => item.candidate);
+
+      if (batch.length === 0) {
+        nextRawOffset = Math.max(nextRawOffset, lastScannedRawIdx + 1);
+      } else {
+        const counters = {
+          cacheHits: stats.cacheHits,
+          bedrockCalls: stats.bedrockCalls,
+          geminiGroundingCalls: stats.geminiGroundingCalls,
+        };
+
+        const targetTotal =
+          req.offset > 0
+            ? batch.length
+            : Math.max(
+                stats.checkedCount + batch.length,
+                Math.min(
+                  totalCandidatesAtEffectiveRadius,
+                  seenPlaceIds.size + batch.length,
+                ),
+              );
+
+        let stepProgressDelta = 0;
+        const waveOutcome = await verifyWaveFn({
+          candidates: batch,
+          expansion,
+          cache,
+          refresh: req.refresh,
+          counters,
+          signal,
+          // Disable early-stop on Load More (offset > 0) so cached hits never loop pagination
+          earlyStopMinVerified:
+            req.offset > 0 ? 0 : config.liveEarlyStopMinVerified,
+          onResult: (restaurant) => {
+            if (!aborted()) tallyAndEmit(restaurant);
+          },
+          onProgress: (delta, message) => {
+            stepProgressDelta += delta;
+            stats.checkedCount += delta;
+            liveCheckedCount += delta;
+            if (!aborted()) {
+              emit({
+                type: 'status',
+                message,
+                checked: stats.checkedCount,
+                total: Math.max(targetTotal, stats.checkedCount),
+                currentRadiusMiles: currentRadius,
+              });
+            }
+          },
+        });
+
+        stats.cacheHits = counters.cacheHits;
+        stats.bedrockCalls = counters.bedrockCalls;
+        stats.geminiGroundingCalls = counters.geminiGroundingCalls;
+
+        // L7d Adjustment #6: Only mark actually-verified candidates in seenPlaceIds/liveSeenPlaceIds
+        // and advance nextRawOffset to the first unverified candidate so Load More skips zero spots.
+        let verifiedInWave = batch.length;
+        if (
+          waveOutcome &&
+          !Array.isArray(waveOutcome) &&
+          typeof waveOutcome === 'object' &&
+          'nextOffset' in waveOutcome
+        ) {
+          verifiedInWave = waveOutcome.verifiedPlaceIds.length;
+          for (const pid of waveOutcome.verifiedPlaceIds) {
+            seenPlaceIds.add(pid);
+            liveSeenPlaceIds.add(pid);
           }
-        },
-      });
+          const batchNextIdx = Math.max(
+            0,
+            Math.min(batch.length, waveOutcome.nextOffset),
+          );
+          if (batchNextIdx < indexedBatch.length) {
+            nextRawOffset = indexedBatch[batchNextIdx].rawIdx;
+          } else {
+            nextRawOffset = lastScannedRawIdx + 1;
+          }
+        } else {
+          // Backward compatibility for legacy test mocks returning VerifiedRestaurant[] | void
+          for (const c of batch) {
+            seenPlaceIds.add(c.placeId);
+            liveSeenPlaceIds.add(c.placeId);
+          }
+          nextRawOffset = lastScannedRawIdx + 1;
+        }
 
-      stats.cacheHits = counters.cacheHits;
-      stats.bedrockCalls = counters.bedrockCalls;
-      stats.geminiGroundingCalls = counters.geminiGroundingCalls;
+        if (verifiedInWave > stepProgressDelta) {
+          const missingDelta = verifiedInWave - stepProgressDelta;
+          stats.checkedCount += missingDelta;
+          liveCheckedCount += missingDelta;
+        }
+      }
     }
 
     if (aborted()) return;
@@ -741,7 +1078,10 @@ export async function runDishSearchStream(
     totalCandidatesAtEffectiveRadius,
     seenPlaceIds.size,
   );
-  const totalProcessed = req.offset + liveSeenPlaceIds.size;
+  const totalProcessed = Math.min(
+    totalCandidatesAtEffectiveRadius,
+    Math.max(req.offset, nextRawOffset),
+  );
   stats.remainingUnchecked = Math.max(
     0,
     totalCandidatesAtEffectiveRadius - totalProcessed,

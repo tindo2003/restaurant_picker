@@ -6,6 +6,7 @@ import {
   cleanProofSnippet,
   normalizeDishKey,
 } from '../../../shared/cardFormat';
+import { resolveRestaurantOpenState } from '../../../shared/hours';
 import type { VerifiedRestaurant } from '../../../shared/types';
 import { trackClientEvent } from '../telemetry/telemetry';
 
@@ -16,6 +17,9 @@ interface RestaurantCardProps {
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
+  nowMs?: number;
+  isHydrating?: boolean;
+  cardRef?: (el: HTMLElement | null) => void;
   onSelect: (placeId: string) => void;
 }
 
@@ -118,10 +122,14 @@ export function RestaurantCard({
   selected,
   modifiers,
   activeDishChipId = null,
+  nowMs,
+  isHydrating = false,
+  cardRef,
   onSelect,
 }: RestaurantCardProps) {
   const [showExtraDishes, setShowExtraDishes] = useState(false);
   const { evidence } = restaurant;
+  const openState = resolveRestaurantOpenState(restaurant, nowMs);
   const matchedDishes = restaurant.matchedDishes ?? [];
 
   // When a Choice C3 dish chip is active, surface that restaurant's matching item in the top dish band
@@ -230,7 +238,13 @@ export function RestaurantCard({
 
   return (
     <article
+      ref={cardRef}
       id={`card-${restaurant.placeId}`}
+      data-hydrate-key={
+        restaurant.placesHydrated === false
+          ? restaurant.indexerRestaurantKey
+          : undefined
+      }
       className={`clipping ${selected ? 'selected' : ''}`}
       onClick={() => onSelect(restaurant.placeId)}
     >
@@ -261,13 +275,19 @@ export function RestaurantCard({
             </span>
           )}
           {restaurant.priceLevel && <span>{restaurant.priceLevel}</span>}
-          {restaurant.isOpenNow !== null && (
-            <span className={restaurant.isOpenNow ? 'open-text' : 'closed-text'}>
-              {restaurant.isOpenNow ? 'Open now' : 'Closed'}
+          {openState.statusLabel && (
+            <span className={openState.isOpenNow ? 'open-text' : 'closed-text'}>
+              {openState.statusLabel}
             </span>
           )}
-          {restaurant.todayHours && (
-            <span className="place-hours">{restaurant.todayHours}</span>
+          {openState.hoursText && (
+            <span className="place-hours">{openState.hoursText}</span>
+          )}
+          {isHydrating && restaurant.placesHydrated === false && (
+            <span
+              className="meta-shimmer"
+              aria-label="Loading rating and hours"
+            />
           )}
         </div>
 
