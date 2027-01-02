@@ -15,6 +15,7 @@ import {
   getTelemetrySessionId,
   trackClientEvent,
 } from '../telemetry/telemetry';
+import { resolveRefreshLiveParams } from '../utils/radiusSync';
 import {
   applyPlacesHydrationResult,
   chunkHydrationKeys,
@@ -480,6 +481,18 @@ export function useDishSearch(
                 loadingMore: false,
                 effectiveRadiusMiles: event.effectiveRadiusMiles,
                 requestedRadiusMiles: event.requestedRadiusMiles,
+                widenNotice: event.widened
+                  ? prev.widenNotice
+                    ? {
+                        ...prev.widenNotice,
+                        toMiles: event.effectiveRadiusMiles,
+                      }
+                    : {
+                        fromMiles: event.requestedRadiusMiles,
+                        toMiles: event.effectiveRadiusMiles,
+                        reason: '',
+                      }
+                  : null,
                 stats: event.stats,
                 searchSource: event.stats.searchSource ?? prev.searchSource,
                 hasMore: event.hasMore,
@@ -593,6 +606,8 @@ export function useDishSearch(
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
+        requestedRadiusMiles: params.radiusMiles,
+        effectiveRadiusMiles: params.radiusMiles,
         widenNotice: null,
         statusMessage: `Understanding "${params.query}"…`,
       }));
@@ -848,22 +863,30 @@ export function useDishSearch(
     [search, state.vibePicker],
   );
 
-  const refreshLive = useCallback(() => {
-    if (!lastParamsRef.current) return;
-    trackClientEvent(
-      'refresh_live_click',
-      {
-        priorSource: state.searchSource,
-        priorCount: state.restaurants.length,
-      },
-      activeSearchIdRef.current,
-    );
-    startStream(lastParamsRef.current, {
-      refresh: true,
-      offset: 0,
-      append: false,
-    });
-  }, [startStream, state.restaurants.length, state.searchSource]);
+  const refreshLive = useCallback(
+    (radiusOverride?: number) => {
+      if (!lastParamsRef.current) return;
+      const nextParams = resolveRefreshLiveParams(
+        lastParamsRef.current,
+        radiusOverride,
+      );
+      trackClientEvent(
+        'refresh_live_click',
+        {
+          priorSource: state.searchSource,
+          priorCount: state.restaurants.length,
+          radiusMiles: nextParams.radiusMiles,
+        },
+        activeSearchIdRef.current,
+      );
+      startStream(nextParams, {
+        refresh: true,
+        offset: 0,
+        append: false,
+      });
+    },
+    [startStream, state.restaurants.length, state.searchSource],
+  );
 
   const loadMore = useCallback(() => {
     if (!lastParamsRef.current || state.loadingMore || !state.hasMore) return;
