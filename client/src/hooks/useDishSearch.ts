@@ -30,6 +30,8 @@ export interface ActiveSearchParams {
   lng: number;
   radiusMiles: number;
   presetId?: string | null;
+  locationLabel?: string;
+  isBayArea?: boolean;
 }
 
 export interface WidenNotice {
@@ -59,7 +61,7 @@ export interface DishSearchState {
   error: string | null;
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
-  mockMode: boolean;
+  mockMode: boolean | null;
   searchSource: 'local_index' | 'live_pipeline' | 'mock' | null;
   groundedChips: GroundedDishChip[];
   activeDishChipId: string | null;
@@ -74,6 +76,8 @@ export interface DishSearchState {
   hasMore: boolean;
   nextOffset: number;
   hasSearched: boolean;
+  locationLabel: string | null;
+  isBayArea: boolean | null;
   hydratingKeys: ReadonlySet<string>;
   attemptedKeys: ReadonlySet<string>;
   lastHydrationSync: HydrationSelectionSync | null;
@@ -89,7 +93,7 @@ const INITIAL_STATE: DishSearchState = {
   error: null,
   expansion: null,
   vibePicker: null,
-  mockMode: true,
+  mockMode: null,
   searchSource: null,
   groundedChips: [],
   activeDishChipId: null,
@@ -104,6 +108,8 @@ const INITIAL_STATE: DishSearchState = {
   hasMore: false,
   nextOffset: 0,
   hasSearched: false,
+  locationLabel: null,
+  isBayArea: null,
   hydratingKeys: EMPTY_KEY_SET,
   attemptedKeys: EMPTY_KEY_SET,
   lastHydrationSync: null,
@@ -204,6 +210,14 @@ export function useDishSearch(
     }
     abortInFlightHydrations();
   }, [abortInFlightHydrations]);
+
+  const clearResults = useCallback(() => {
+    closeStream();
+    activeSearchIdRef.current = null;
+    pendingVibeSearchIdRef.current = null;
+    lastParamsRef.current = null;
+    setState(INITIAL_STATE);
+  }, [closeStream]);
 
   useEffect(() => closeStream, [closeStream]);
 
@@ -332,6 +346,7 @@ export function useDishSearch(
         offset?: number;
         append?: boolean;
         searchId?: string;
+        initialMockMode?: boolean | null;
       } = {},
     ) => {
       closeStream();
@@ -365,9 +380,13 @@ export function useDishSearch(
         error: null,
         vibePicker: null,
         hasSearched: true,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         ...(append
           ? {}
           : {
+              expansion: null,
+              mockMode: options.initialMockMode ?? null,
               restaurants: [],
               searchSource: null,
               groundedChips: [],
@@ -602,13 +621,24 @@ export function useDishSearch(
         loading: false,
         loadingMore: false,
         error: null,
+        expansion: null,
         vibePicker: null,
+        mockMode: null,
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
         requestedRadiusMiles: params.radiusMiles,
         effectiveRadiusMiles: params.radiusMiles,
         widenNotice: null,
+        restaurants: [],
+        stats: null,
+        hasMore: false,
+        nextOffset: 0,
+        checked: 0,
+        total: 0,
+        hasSearched: false,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         statusMessage: `Understanding "${params.query}"…`,
       }));
 
@@ -659,6 +689,8 @@ export function useDishSearch(
             total: 0,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
             error: null,
           }));
@@ -684,10 +716,26 @@ export function useDishSearch(
             searchId: resolvedSearchId,
             expanding: false,
             loading: false,
+            loadingMore: false,
+            hasSearched: false,
             expansion: data.expansion,
+            restaurants: [],
+            groundedChips: [],
+            activeDishChipId: null,
+            widenNotice: null,
+            stats: null,
+            hasMore: false,
+            nextOffset: 0,
+            checked: 0,
+            total: 0,
+            requestedRadiusMiles: params.radiusMiles,
+            effectiveRadiusMiles: params.radiusMiles,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
+            error: null,
             vibePicker: {
               expansion: data.expansion,
               selectedDishes: [suggested[0]],
@@ -704,6 +752,7 @@ export function useDishSearch(
           offset: 0,
           append: false,
           searchId: resolvedSearchId,
+          initialMockMode: data.mockMode,
         });
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -805,10 +854,16 @@ export function useDishSearch(
           radiusMiles: nextRadius,
           dishes: selectedDishes,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const searchVibeAsLiteral = useCallback(
@@ -832,10 +887,16 @@ export function useDishSearch(
           dishes: undefined,
           literal: true,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const refreshVibeIdeas = useCallback(
@@ -920,6 +981,7 @@ export function useDishSearch(
   return {
     state,
     search,
+    clearResults,
     selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,
