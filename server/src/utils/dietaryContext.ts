@@ -80,15 +80,21 @@ const VIETNAMESE_CHAY_NFC_REGEX =
 const NON_VEG_TONAL_CHAY_HOMOGRAPH_REGEX =
   /(?:^|[^\p{L}\p{N}])ch[áàảãạ]y(?:$|[^\p{L}\p{N}])/iu;
 
-// Paired unaccented ASCII transliteration echoes (e.g. "Com Chay / Cơm Cháy Chà Bông",
-// "Cơm Cháy (Com Chay) Chà Bông", "Banh Bao Trung Muoi Chay / Bánh Bao Trứng Muối Chảy")
-// stripped ONLY inside fields already carrying tonal "cháy"/"chảy", while preserving
-// trailing literal "chay" in genuine vegetarian dishes like "Com Chay Chay / Cơm Cháy Chay".
-const ASCII_CHAY_HOMOGRAPH_ECHO_REGEX =
-  /(?:^|[^\p{L}\p{N}])(?:com|banh[\s-]+bao(?:[\s-]+trung[\s-]+muoi)?|trung[\s-]+muoi|kim[\s-]+sa|chao|mi|pho(?:[\s-]+mai)?|banh[\s-]+mi|bun)[\s-]+chay(?=$|[^\p{L}\p{N}])/giu;
+const VIETNAMESE_DIACRITIC_REGEX =
+  /[àáảãạăằắẳẵặâầấẩẫậèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵđ]/iu;
 
-const ACCENTED_VIETNAMESE_VEG_CATEGORY_NFC_REGEX =
-  /(?:^|[^\p{L}\p{N}])(?:món|đồ|thực\s+đơn)\s+chay(?:$|[^\p{L}\p{N}])/iu;
+const TONAL_CHAY_WORD_REGEX = /^ch[áàảãạ]y$/iu;
+const ASCII_CHAY_WORD_REGEX = /^chay$/i;
+const WORD_OR_SEP_TOKEN_REGEX = /[\p{L}\p{N}]+|[^\p{L}\p{N}]+/gu;
+const WORD_JOIN_SEP_REGEX = /^(?:[ \t]+|-)$/;
+const LETTER_WORD_REGEX = /^\p{L}+$/u;
+
+interface TonalChayContext {
+  hasTonal: boolean;
+  hasBareTonal: boolean;
+  prevWords: Set<string>;
+  nextWords: Set<string>;
+}
 
 const CJK_VEG_REGEX =
   /(?:素食|全素|蛋奶素|纯素|純素|蔬食|斋菜|齋菜|素菜|素(?:蟹|肉|鸡|雞|鸭|鴨|牛|猪|豬|鱼|魚|虾|蝦|汤|湯|面|麵|粉|羹|饺|餃|包|烧|燒))|(?:^|[\s,(（·•\-/])素(?:$|[\s,)）·•\-/])/u;
@@ -288,11 +294,21 @@ function hasNonVegTonalChayHomograph(text: string): boolean {
   );
 }
 
+function foldAsciiWord(word: string): string {
+  return word
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
 /**
  * Folds Vietnamese `đ`/`Đ`, combining diacritics, case, and apostrophes while
  * preserving clause/list punctuation (`,`, `.`, `;`, `:`, `|`, `—`, `–`, `(`, `)`,
- * `/`, `&`) so compound mock-meat / veggie-substitute patterns do not bridge across
- * ingredient delimiters (e.g., "Silken Tofu, Crab & Corn Soup" or
+ * `/`, `&`) and converting line breaks to ` | ` so compound mock-meat /
+ * veggie-substitute patterns do not bridge across ingredient delimiters or newlines
+ * (e.g., "Silken Tofu, Crab & Corn Soup", "Silken Tofu\nCrab & Corn Soup", or
  * "Mixed Veggie — Chicken & Shrimp Stir Fry").
  */
 function foldForCompoundMatch(text: string): string {
@@ -303,24 +319,129 @@ function foldForCompoundMatch(text: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .toLowerCase()
     .replace(/['’`]/g, '')
+    .replace(/[\r\n\u2028\u2029]+/g, ' | ')
     .replace(/\s+/g, ' ')
     .trim();
 }
 
-function stripPairedAsciiChayHomographEcho(text: string): string {
-  if (!text) return '';
-  ASCII_CHAY_HOMOGRAPH_ECHO_REGEX.lastIndex = 0;
-  return text.normalize('NFC').replace(ASCII_CHAY_HOMOGRAPH_ECHO_REGEX, ' ');
+/**
+ * Dynamically extracts immediate preceding/following folded ASCII words around
+ * every tonal `ch[áàảãạ]y` occurrence across fields in a single O(n) pass.
+ * Excludes `'chay'` itself so genuine vegetarian forms like
+ * "Com Chay Chay / Cơm Cháy Chay" never strip their trailing literal `chay`.
+ */
+function extractTonalChayContext(fields: string[]): TonalChayContext {
+  const prevWords = new Set<string>();
+  const nextWords = new Set<string>();
+  let hasTonal = false;
+  let hasBareTonal = false;
+
+  for (const field of fields) {
+    const nfc = field.normalize('NFC');
+    const tokens = nfc.match(WORD_OR_SEP_TOKEN_REGEX);
+    if (!tokens) continue;
+
+    for (let i = 0; i < tokens.length; i++) {
+      if (!TONAL_CHAY_WORD_REGEX.test(tokens[i])) continue;
+      hasTonal = true;
+
+      let matchedPrev = false;
+      if (
+        i >= 2 &&
+        WORD_JOIN_SEP_REGEX.test(tokens[i - 1]) &&
+        LETTER_WORD_REGEX.test(tokens[i - 2])
+      ) {
+        const foldedPrev = foldAsciiWord(tokens[i - 2]);
+        if (/^[a-z]+$/.test(foldedPrev)) {
+          matchedPrev = true;
+          if (foldedPrev !== 'chay') {
+            prevWords.add(foldedPrev);
+          }
+        }
+      }
+
+      let matchedNext = false;
+      if (
+        i + 2 < tokens.length &&
+        WORD_JOIN_SEP_REGEX.test(tokens[i + 1]) &&
+        LETTER_WORD_REGEX.test(tokens[i + 2])
+      ) {
+        const foldedNext = foldAsciiWord(tokens[i + 2]);
+        if (/^[a-z]+$/.test(foldedNext)) {
+          matchedNext = true;
+          if (foldedNext !== 'chay') {
+            nextWords.add(foldedNext);
+          }
+        }
+      }
+
+      if (!matchedPrev && !matchedNext) {
+        hasBareTonal = true;
+      }
+    }
+  }
+
+  return { hasTonal, hasBareTonal, prevWords, nextWords };
 }
 
-function hasExplicitAccentedVegCategory(
-  text: string | null | undefined,
-): boolean {
-  if (!text || !text.trim()) return false;
-  const cleaned = stripVeggieAccompaniment(
-    stripOptionalVegPhrases(text),
-  ).normalize('NFC');
-  return ACCENTED_VIETNAMESE_VEG_CATEGORY_NFC_REGEX.test(cleaned);
+/**
+ * Strips ONLY unaccented ASCII `chay` tokens whose immediate preceding or
+ * following unaccented ASCII word matches a tonal `cháy`/`chảy` neighbor pair
+ * (or bare ASCII `chay` when a bare tonal `cháy`/`chảy` exists). Never strips
+ * `chay` adjacent to an accented Vietnamese word (e.g. "Cơm Chay"). Strictly O(n).
+ */
+function stripTonalChayAsciiEchoes(
+  text: string,
+  tonalCtx: TonalChayContext,
+): string {
+  if (
+    !text ||
+    (!tonalCtx.hasBareTonal &&
+      tonalCtx.prevWords.size === 0 &&
+      tonalCtx.nextWords.size === 0)
+  ) {
+    return text;
+  }
+
+  const nfc = text.normalize('NFC');
+  const tokens = nfc.match(WORD_OR_SEP_TOKEN_REGEX);
+  if (!tokens) return nfc;
+
+  const out = tokens.slice();
+  for (let i = 0; i < tokens.length; i++) {
+    if (!ASCII_CHAY_WORD_REGEX.test(tokens[i])) continue;
+
+    const hasPrevWord =
+      i >= 2 &&
+      WORD_JOIN_SEP_REGEX.test(tokens[i - 1]) &&
+      LETTER_WORD_REGEX.test(tokens[i - 2]);
+    const hasNextWord =
+      i + 2 < tokens.length &&
+      WORD_JOIN_SEP_REGEX.test(tokens[i + 1]) &&
+      LETTER_WORD_REGEX.test(tokens[i + 2]);
+
+    const prevHasDiacritic =
+      hasPrevWord && VIETNAMESE_DIACRITIC_REGEX.test(tokens[i - 2]);
+    if (prevHasDiacritic) {
+      continue;
+    }
+    const nextHasDiacritic =
+      hasNextWord && VIETNAMESE_DIACRITIC_REGEX.test(tokens[i + 2]);
+
+    const prevEcho =
+      hasPrevWord && tonalCtx.prevWords.has(tokens[i - 2].toLowerCase());
+    const nextEcho =
+      hasNextWord &&
+      !nextHasDiacritic &&
+      tonalCtx.nextWords.has(tokens[i + 2].toLowerCase());
+    const bareEcho = tonalCtx.hasBareTonal && !hasPrevWord && !hasNextWord;
+
+    if (prevEcho || nextEcho || bareEcho) {
+      out[i] = ' ';
+    }
+  }
+
+  return out.join('');
 }
 
 function stripVeggieAccompaniment(text: string): string {
@@ -332,14 +453,14 @@ function stripVeggieAccompaniment(text: string): string {
   VEGGIE_BEFORE_PROTEIN_REGEX.lastIndex = 0;
   VEGGIE_ADJ_BEFORE_PROTEIN_REGEX.lastIndex = 0;
   let cleaned = nfc
-    .replace(NON_VEG_NEGATION_REGEX, ' ')
-    .replace(VEGGIE_NEGATED_PREP_REGEX, ' ')
-    .replace(VEGGIE_ACCOMPANIMENT_PREP_REGEX, ' ')
-    .replace(VEGGIE_BEFORE_PROTEIN_REGEX, ' ')
-    .replace(VEGGIE_ADJ_BEFORE_PROTEIN_REGEX, ' ');
+    .replace(NON_VEG_NEGATION_REGEX, ' , ')
+    .replace(VEGGIE_NEGATED_PREP_REGEX, ' , ')
+    .replace(VEGGIE_ACCOMPANIMENT_PREP_REGEX, ' , ')
+    .replace(VEGGIE_BEFORE_PROTEIN_REGEX, ' , ')
+    .replace(VEGGIE_ADJ_BEFORE_PROTEIN_REGEX, ' , ');
   if (textImpliesAnimalProtein(nfc)) {
     VEGGIE_ACCOMPANIMENT_CONJ_REGEX.lastIndex = 0;
-    cleaned = cleaned.replace(VEGGIE_ACCOMPANIMENT_CONJ_REGEX, ' ');
+    cleaned = cleaned.replace(VEGGIE_ACCOMPANIMENT_CONJ_REGEX, ' , ');
   }
   return cleaned;
 }
@@ -444,7 +565,7 @@ function stripOptionalVegPhrases(text: string): string {
   let cleaned = text;
   for (const rx of OPTIONAL_VEG_PHRASES) {
     rx.lastIndex = 0;
-    cleaned = cleaned.replace(rx, ' ');
+    cleaned = cleaned.replace(rx, ' , ');
   }
   OPTIONAL_CHOICE_VEG_LIST_REGEX.lastIndex = 0;
   cleaned = cleaned.replace(
@@ -464,7 +585,7 @@ function stripOptionalVegPhrases(text: string): string {
         textImpliesAnimalProtein(
           stripOptionalProteinAddonsAndNegations(followingSpan),
         );
-      return hasAnimalProtein ? ' ' : match;
+      return hasAnimalProtein ? ' , ' : match;
     },
   );
   return cleaned;
@@ -484,12 +605,13 @@ export function detectVegetarianContext(
   let isVegetarianRestaurant = false;
   let isMockMeat = false;
 
-  // When any Vietnamese text field (dishName / nativeName / description) contains a tonal
-  // non-veg homograph like "cháy" ("Cơm Cháy Chà Bông") or "chảy" ("Trứng Muối Chảy")
-  // WITHOUT also containing a real literal "chay" (after stripping paired ASCII echoes such
-  // as "Com Chay / Cơm Cháy Chà Bông" or "Cơm Cháy (Com Chay) Chà Bông"), suppress ASCII
-  // "chay" triggers across dish/canonical/native/category/tag/description fields (while
-  // still honoring explicit accented Vietnamese veg section headers like "Món Chay" / "Đồ Chay").
+  // When any Vietnamese context field (dishName / nativeName / description) contains a
+  // tonal non-veg homograph like "cháy" ("Cơm Cháy Chà Bông", "Cua Cháy Tỏi", "Xôi Cháy",
+  // "Bánh Xèo Cháy Cạnh") or "chảy" ("Trứng Muối Chảy", "Phô Mai Chảy"), extract its
+  // dynamic neighbor pairs so unaccented ASCII transliteration echoes are stripped
+  // per-field while preserving genuine accented Vietnamese vegetarian fields
+  // (e.g. "Súp Măng Cua Chay", "Phở Chay", "Cơm Chay", "Đồ Ăn Chay") and unrelated
+  // vegetarian titles (e.g. "Sup Mang Cua Chay" with "cơm cháy" in description).
   const vietnameseContextFields = [
     input.dishName,
     input.nativeName,
@@ -498,37 +620,47 @@ export function detectVegetarianContext(
   const tonalHomographFields = vietnameseContextFields.filter((f) =>
     hasNonVegTonalChayHomograph(f),
   );
-  const suppressAsciiChayTransliteration =
-    tonalHomographFields.length > 0 &&
-    !tonalHomographFields.some((f) =>
-      hasVietnameseChay(
-        stripPairedAsciiChayHomographEcho(
-          stripVeggieAccompaniment(stripOptionalVegPhrases(f)),
-        ),
-      ),
-    );
+  const titleTonalHomographFields = [input.dishName, input.nativeName].filter(
+    (v): v is string => Boolean(v && v.trim() && hasNonVegTonalChayHomograph(v)),
+  );
+  const tonalCtx = extractTonalChayContext(tonalHomographFields);
+
+  const fieldHasGenuineVietnameseChay = (
+    cleanedField: string,
+    role: 'title' | 'canonical' | 'category' | 'description',
+  ): boolean => {
+    const nfc = cleanedField.normalize('NFC');
+    if (!tonalCtx.hasTonal) {
+      return hasVietnameseChay(nfc);
+    }
+    // Unaccented ASCII category or canonicalName under a tonal dish title
+    // (e.g. "Bánh Bao Trứng Muối Chảy" with category "Banh Chay" or
+    // "Cơm Cháy" with category "Com Chay") is a transliteration, whereas
+    // accented Vietnamese section headers ("Món Chay", "Đồ Chay", "Đồ Ăn Chay",
+    // "Món Ăn Chay", "Thức Ăn Chay") retain literal "chay".
+    if (
+      (role === 'category' || role === 'canonical') &&
+      titleTonalHomographFields.length > 0 &&
+      !VIETNAMESE_DIACRITIC_REGEX.test(nfc)
+    ) {
+      return false;
+    }
+    return hasVietnameseChay(stripTonalChayAsciiEchoes(nfc, tonalCtx));
+  };
 
   // 1. Check dish title / canonical / native / category
-  const titleFieldEntries: Array<{ value: string; allowChay: boolean }> = [
-    {
-      value: input.dishName ?? '',
-      allowChay: !suppressAsciiChayTransliteration,
-    },
-    {
-      value: input.canonicalName ?? '',
-      allowChay: !suppressAsciiChayTransliteration,
-    },
-    {
-      value: input.nativeName ?? '',
-      allowChay: !suppressAsciiChayTransliteration,
-    },
-    {
-      value: input.category ?? '',
-      allowChay:
-        !suppressAsciiChayTransliteration ||
-        hasExplicitAccentedVegCategory(input.category),
-    },
-  ].filter((entry) => Boolean(entry.value.trim()));
+  const rawTitleFieldEntries: Array<{
+    value: string;
+    role: 'title' | 'canonical' | 'category';
+  }> = [
+    { value: input.dishName ?? '', role: 'title' },
+    { value: input.canonicalName ?? '', role: 'canonical' },
+    { value: input.nativeName ?? '', role: 'title' },
+    { value: input.category ?? '', role: 'category' },
+  ];
+  const titleFieldEntries = rawTitleFieldEntries.filter((entry) =>
+    Boolean(entry.value.trim()),
+  );
   const titleFields = titleFieldEntries.map((entry) => entry.value);
 
   let cachedHasCoreAnimalProtein: boolean | null = null;
@@ -545,7 +677,9 @@ export function detectVegetarianContext(
     return cachedHasCoreAnimalProtein;
   };
 
-  for (const { value: field, allowChay } of titleFieldEntries) {
+  let hasGenuineChayInContext = false;
+
+  for (const { value: field, role } of titleFieldEntries) {
     const cleanedField = stripVeggieAccompaniment(
       stripOptionalVegPhrases(field),
     );
@@ -553,7 +687,8 @@ export function detectVegetarianContext(
     const norm = normalizeText(cleanedField);
     const folded = foldForCompoundMatch(cleanedField);
 
-    if (allowChay && hasVietnameseChay(nfc)) {
+    if (fieldHasGenuineVietnameseChay(cleanedField, role)) {
+      hasGenuineChayInContext = true;
       isVegetarianDish = true;
       reasons.push('dish_chay');
     }
@@ -585,6 +720,20 @@ export function detectVegetarianContext(
     }
   }
 
+  // Pre-evaluate cleaned description for genuine Vietnamese "chay" so bare
+  // dietaryTags (e.g. ["chay"]) are preserved when any context field has real
+  // non-echo "chay" and suppressed when tonal "cháy"/"chảy" is the only source.
+  const cleanedDesc =
+    input.description && input.description.trim()
+      ? stripVeggieAccompaniment(stripOptionalVegPhrases(input.description))
+      : '';
+  const descHasGenuineChay = cleanedDesc
+    ? fieldHasGenuineVietnameseChay(cleanedDesc, 'description')
+    : false;
+  if (descHasGenuineChay) {
+    hasGenuineChayInContext = true;
+  }
+
   // 2. Check structured dietary_tags (ignoring optional/customizable or negated tags)
   const tags = parseDietaryTags(input.dietaryTags);
   for (const tag of tags) {
@@ -593,8 +742,13 @@ export function detectVegetarianContext(
     const normTag = normalizeText(cleanedTag);
     if (!normTag) continue;
     if (DIETARY_TAG_OPTIONAL_REGEX.test(normTag)) continue;
+    const allowChayTag =
+      !tonalCtx.hasTonal ||
+      hasGenuineChayInContext ||
+      (VIETNAMESE_DIACRITIC_REGEX.test(cleanedTag) &&
+        !hasNonVegTonalChayHomograph(cleanedTag));
     if (
-      (!suppressAsciiChayTransliteration && hasVietnameseChay(cleanedTag)) ||
+      (allowChayTag && hasVietnameseChay(cleanedTag)) ||
       CJK_VEG_REGEX.test(cleanedTag) ||
       DIETARY_TAG_VEG_REGEX.test(normTag)
     ) {
@@ -604,15 +758,12 @@ export function detectVegetarianContext(
   }
 
   // 3. Check description (stripping conditional "vegetarian/vegan option available" & veggie accompaniment phrases)
-  if (input.description && input.description.trim()) {
-    const cleanedDesc = stripVeggieAccompaniment(
-      stripOptionalVegPhrases(input.description),
-    );
+  if (cleanedDesc) {
     const nfcDesc = cleanedDesc.normalize('NFC');
     const normDesc = normalizeText(cleanedDesc);
     const foldedDesc = foldForCompoundMatch(cleanedDesc);
 
-    if (!suppressAsciiChayTransliteration && hasVietnameseChay(nfcDesc)) {
+    if (descHasGenuineChay) {
       isVegetarianDish = true;
       reasons.push('desc_chay');
     }
