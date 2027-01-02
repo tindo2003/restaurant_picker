@@ -242,7 +242,7 @@ describe('SearchBar.tsx and index.css mobile header contracts', () => {
     expect(searchBarTsx).toContain("event.key === 'Escape'");
     expect(searchBarTsx).toMatch(/dish-banner\$\{hasSearched \? ' is-searched' : ''\}/);
     expect(searchBarTsx).toMatch(
-      /const handleFormSubmit\s*=\s*\(e:\s*FormEvent\)\s*=>\s*\{[\s\S]*?if\s*\(loading\s*\|\|\s*!query\.trim\(\)\)\s*return;[\s\S]*?dispatchMobileForm\(\{\s*type:\s*'search_submitted'\s*\}\);/,
+      /const handleFormSubmit\s*=\s*\(e:\s*FormEvent\)\s*=>\s*\{[\s\S]*?if\s*\([^)]*loading[^)]*\)\s*return;[\s\S]*?if\s*\(!query\.trim\(\)\)\s*\{[\s\S]*?return;[\s\S]*?\}[\s\S]*?dispatchMobileForm\(\{\s*type:\s*'search_submitted'\s*\}\);/,
     );
     expect(searchBarTsx).toMatch(
       /if\s*\(query\.trim\(\)\.length\s*>\s*0\)\s*\{\s*dispatchMobileForm\(\{\s*type:\s*'preset_selected'\s*\}\);/,

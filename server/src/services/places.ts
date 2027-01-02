@@ -1,3 +1,14 @@
+import {
+  areSamePhysicalVenue,
+  cleanCardText,
+} from '../../../shared/cardFormat.js';
+import {
+  evaluateOpeningHours,
+  mergeGoogleOpeningHours,
+  parseHoursDaySchedule,
+  sanitizeUtcOffsetMinutes,
+  type OpeningPeriod,
+} from '../../../shared/hours.js';
 import type { DishExpansion, PriceLevel } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type {
@@ -16,23 +27,15 @@ import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
  */
 export function isOpenLateHours(todayHours: string | null): boolean {
   if (!todayHours) return false;
-  const lower = todayHours.toLowerCase();
-  if (lower.includes('24 hours') || lower.includes('24/7')) return true;
+  const schedule = parseHoursDaySchedule(todayHours);
+  if (schedule.kind === 'open_24h') return true;
+  if (schedule.kind !== 'intervals') return false;
 
-  const rangeRegex =
-    /(\d{1,2})(?::(\d{2}))?\s*(am|pm)?\s*[–—-]\s*(\d{1,2})(?::(\d{2}))?\s*(am|pm)/gi;
-  let match: RegExpExecArray | null;
-  while ((match = rangeRegex.exec(lower)) !== null) {
-    const closeHourRaw = Number.parseInt(match[4], 10);
-    const closeMin = Number.parseInt(match[5] ?? '0', 10);
-    const closePeriod = match[6].toLowerCase();
-
-    if (Number.isNaN(closeHourRaw)) continue;
-    let close24 = closeHourRaw % 12;
-    if (closePeriod === 'pm') close24 += 12;
-
-    const closeMinutes = close24 * 60 + closeMin;
-    if (closeMinutes >= 22 * 60 || closeMinutes <= 5 * 60) {
+  for (const iv of schedule.intervals) {
+    if (iv.endMin >= 22 * 60) {
+      return true;
+    }
+    if (iv.startMin < 5 * 60 && iv.endMin <= 5 * 60 && iv.endMin > iv.startMin) {
       return true;
     }
   }
@@ -56,13 +59,16 @@ interface GooglePlaceApiItem {
   websiteUri?: string;
   googleMapsUri?: string;
   primaryTypeDisplayName?: { text?: string };
+  utcOffsetMinutes?: number;
   currentOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
   regularOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
   reviews?: Array<{
     text?: { text?: string };
@@ -84,6 +90,7 @@ const PLACES_FIELD_MASK = [
   'places.websiteUri',
   'places.googleMapsUri',
   'places.primaryTypeDisplayName',
+  'places.utcOffsetMinutes',
   'places.currentOpeningHours',
   'places.regularOpeningHours',
   'places.reviews',
@@ -121,21 +128,27 @@ export function extractCityFromAddress(address: string): string {
   return 'Bay Area';
 }
 
-function extractTodayHours(weekdayDescriptions?: string[]): string | null {
-  if (!weekdayDescriptions || weekdayDescriptions.length === 0) return null;
-  // JS getDay(): 0 = Sunday, 1 = Monday ... Google weekdayDescriptions starts on Monday (index 0)
-  const jsDay = new Date().getDay();
-  const googleIdx = jsDay === 0 ? 6 : jsDay - 1;
-  const line = weekdayDescriptions[googleIdx];
-  if (!line) return null;
-  const colon = line.indexOf(':');
-  return colon !== -1 ? line.slice(colon + 1).trim() : line;
-}
-
-function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
+function toCachedPlace(
+  item: GooglePlaceApiItem,
+  nowMs: number = Date.now(),
+): CachedPlace | null {
   if (!item.id || !item.displayName?.text || !item.location) return null;
 
-  const hours = item.currentOpeningHours ?? item.regularOpeningHours;
+  const hours = mergeGoogleOpeningHours(
+    item.currentOpeningHours,
+    item.regularOpeningHours,
+  );
+  const utcOffsetMinutes = sanitizeUtcOffsetMinutes(item.utcOffsetMinutes);
+  const evaluatedHours = evaluateOpeningHours({
+    periods: hours.periods,
+    weekdayDescriptions: hours.weekdayDescriptions,
+    utcOffsetMinutes,
+    lat: item.location.latitude,
+    lng: item.location.longitude,
+    fallbackOpenNow: typeof hours.openNow === 'boolean' ? hours.openNow : null,
+    nowMs,
+  });
+
   const reviews: CachedPlaceReview[] = (item.reviews ?? [])
     .filter((r) => Boolean(r.text?.text))
     .map((r) => ({
@@ -144,10 +157,10 @@ function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
       authorName: r.authorAttribution?.displayName ?? null,
     }));
 
-  const address = item.formattedAddress ?? '';
+  const address = cleanCardText(item.formattedAddress ?? '');
   return {
     placeId: item.id,
-    name: item.displayName.text,
+    name: cleanCardText(item.displayName.text) || item.displayName.text,
     address,
     city: extractCityFromAddress(address),
     lat: item.location.latitude,
@@ -155,15 +168,92 @@ function toCachedPlace(item: GooglePlaceApiItem): CachedPlace | null {
     rating: typeof item.rating === 'number' ? item.rating : null,
     ratingCount: item.userRatingCount ?? 0,
     priceLevel: mapPriceLevel(item.priceLevel),
-    isOpenNow: typeof hours?.openNow === 'boolean' ? hours.openNow : null,
-    todayHours: extractTodayHours(hours?.weekdayDescriptions),
+    isOpenNow: evaluatedHours.isOpenNow,
+    todayHours: evaluatedHours.todayHours,
+    weekdayDescriptions: hours.weekdayDescriptions ?? null,
+    openingPeriods: hours.periods ?? null,
+    utcOffsetMinutes,
     websiteUri: item.websiteUri ?? null,
     googleMapsUri:
       item.googleMapsUri ??
       `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(item.id)}`,
-    cuisineLabel: item.primaryTypeDisplayName?.text ?? 'Restaurant',
+    cuisineLabel:
+      cleanCardText(item.primaryTypeDisplayName?.text) || 'Restaurant',
     reviews,
     updatedAt: Date.now(),
+  };
+}
+
+export interface PlacesTextSearchOptions {
+  useCircularBias?: boolean;
+}
+
+export type PlacesTextSearchFn = (
+  textQuery: string,
+  lat: number,
+  lng: number,
+  radiusMiles: number,
+  externalSignal?: AbortSignal,
+  options?: PlacesTextSearchOptions,
+) => Promise<GooglePlaceApiItem[]>;
+
+/**
+ * Builds concentric discovery radii so wide searches (> 10 mi) always capture inner-core
+ * matches in addition to outer-ring spots rather than relying on a single 20-place box.
+ */
+export function buildDiscoveryRings(radiusMiles: number): number[] {
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
+  const clamped = Math.max(1, Math.min(25, Math.round(safeRadius)));
+  if (clamped <= 10) return [clamped];
+  if (clamped <= 15) return [5, clamped];
+  return [5, 12, clamped];
+}
+
+/**
+ * Builds the Google Places Text Search request body.
+ * - Tight radii (<= 10 mi): uses `locationRestriction.rectangle`.
+ * - Wide outer rings (> 10 mi, `useCircularBias: true`): uses `locationBias.circle`
+ *   (up to Google's 50,000m cap = 31.07 mi) combined with strict Haversine post-filtering
+ *   so 37-mi square corners never starve the 20-result budget.
+ */
+export function buildPlacesSearchRequestBody(params: {
+  textQuery: string;
+  lat: number;
+  lng: number;
+  radiusMiles: number;
+  useCircularBias?: boolean;
+}): Record<string, unknown> {
+  const safeRadius =
+    Number.isFinite(params.radiusMiles) && params.radiusMiles > 0
+      ? params.radiusMiles
+      : 5;
+
+  if (params.useCircularBias) {
+    return {
+      textQuery: params.textQuery,
+      maxResultCount: 20,
+      locationBias: {
+        circle: {
+          center: {
+            latitude: params.lat,
+            longitude: params.lng,
+          },
+          radius: Math.min(
+            50_000,
+            Math.max(500, Math.round(safeRadius * 1609.344)),
+          ),
+        },
+      },
+    };
+  }
+
+  return {
+    textQuery: params.textQuery,
+    maxResultCount: 20,
+    locationRestriction: {
+      rectangle: circleToBoundingBox(params.lat, params.lng, safeRadius),
+    },
   };
 }
 
@@ -173,6 +263,7 @@ async function runTextSearch(
   lng: number,
   radiusMiles: number,
   externalSignal?: AbortSignal,
+  options?: PlacesTextSearchOptions,
 ): Promise<GooglePlaceApiItem[]> {
   if (!config.googlePlacesApiKey || externalSignal?.aborted) return [];
 
@@ -181,7 +272,13 @@ async function runTextSearch(
   const onAbort = () => controller.abort(externalSignal?.reason);
   externalSignal?.addEventListener('abort', onAbort, { once: true });
 
-  const rectangle = circleToBoundingBox(lat, lng, radiusMiles);
+  const requestBody = buildPlacesSearchRequestBody({
+    textQuery,
+    lat,
+    lng,
+    radiusMiles,
+    useCircularBias: options?.useCircularBias,
+  });
   const startedAt = performance.now();
 
   try {
@@ -195,13 +292,7 @@ async function runTextSearch(
           'X-Goog-Api-Key': config.googlePlacesApiKey,
           'X-Goog-FieldMask': PLACES_FIELD_MASK,
         },
-        body: JSON.stringify({
-          textQuery,
-          maxResultCount: 20,
-          locationRestriction: {
-            rectangle,
-          },
-        }),
+        body: JSON.stringify(requestBody),
       },
     );
 
@@ -323,8 +414,9 @@ function buildCandidatePoolKey(params: {
 
 /**
  * Discovers candidate restaurants strictly within straight-line `radiusMiles`
- * using parallel Google Places Text Search calls with tight bounding-box
- * `locationRestriction` and short-TTL candidate-pool caching for stable `loadMore`.
+ * using parallel Google Places Text Search calls with concentric inner-ring + circular-bias
+ * outer-ring discovery for wide radii (> 10 mi) and short-TTL candidate-pool caching
+ * for stable `loadMore`.
  */
 export async function discoverCandidatesFromPlaces(params: {
   expansion: DishExpansion;
@@ -334,8 +426,14 @@ export async function discoverCandidatesFromPlaces(params: {
   cache: DishCacheStore;
   refresh?: boolean;
   signal?: AbortSignal;
+  searchTextFn?: PlacesTextSearchFn;
+  nowMs?: number;
 }): Promise<DiscoverCandidatesResult> {
   const { expansion, lat, lng, radiusMiles, cache, refresh, signal } = params;
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
+  const searchTextFn = params.searchTextFn ?? runTextSearch;
+  const evalNowMs = params.nowMs ?? Date.now();
   const maxQueries =
     expansion.selectedDishes && expansion.selectedDishes.length > 1 ? 3 : 2;
   const queries = expansion.searchQueries.slice(0, maxQueries);
@@ -344,15 +442,36 @@ export async function discoverCandidatesFromPlaces(params: {
     queries,
     lat,
     lng,
-    radiusMiles,
+    radiusMiles: safeRadius,
     openLateRequested: expansion.openLateRequested,
   });
 
   if (!refresh) {
     const cachedPool = await cache.getCandidatePool<CandidatePlace>(poolKey);
     if (cachedPool) {
+      const refreshedCandidates = cachedPool.map((candidate) => {
+        const utcOffsetMinutes = sanitizeUtcOffsetMinutes(
+          candidate.utcOffsetMinutes,
+        );
+        const evaluatedHours = evaluateOpeningHours({
+          periods: candidate.openingPeriods,
+          weekdayDescriptions: candidate.weekdayDescriptions,
+          utcOffsetMinutes,
+          lat: candidate.lat,
+          lng: candidate.lng,
+          fallbackOpenNow: candidate.isOpenNow,
+          fallbackTodayHours: candidate.todayHours,
+          nowMs: evalNowMs,
+        });
+        return {
+          ...candidate,
+          utcOffsetMinutes,
+          isOpenNow: evaluatedHours.isOpenNow,
+          todayHours: evaluatedHours.todayHours,
+        };
+      });
       return {
-        candidates: cachedPool,
+        candidates: refreshedCandidates,
         placesApiCalls: 0,
         fromPoolCache: true,
       };
@@ -367,48 +486,128 @@ export async function discoverCandidatesFromPlaces(params: {
     expansion.selectedDishes && expansion.selectedDishes.length > 1,
   );
 
-  // Execute all Places Text Search calls in parallel
-  const queryResults = await Promise.all(
-    queries.map((q) => runTextSearch(q, lat, lng, radiusMiles, signal)),
+  const rings = buildDiscoveryRings(safeRadius);
+  const callSpecs: Array<{
+    query: string;
+    ringRadius: number;
+    isDishQuery: boolean;
+    useCircularBias: boolean;
+  }> = [];
+
+  for (const ringRadius of rings) {
+    const isOuterRing = ringRadius === rings[rings.length - 1];
+    const ringQueries =
+      isOuterRing || isMultiDish ? queries : queries.slice(0, 1);
+    for (let idx = 0; idx < ringQueries.length; idx++) {
+      const isDishQuery =
+        isMultiDish ||
+        ((expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
+          idx === 0);
+      callSpecs.push({
+        query: ringQueries[idx],
+        ringRadius,
+        isDishQuery,
+        useCircularBias: ringRadius > 10,
+      });
+    }
+  }
+
+  // Execute all concentric Places Text Search calls in parallel.
+  // Use Promise.allSettled so a transient failure on one outer/mid ring never discards
+  // inner-ring winners (skipping candidate-pool caching when any ring fails).
+  const settledResults = await Promise.allSettled(
+    callSpecs.map((spec) =>
+      searchTextFn(spec.query, lat, lng, spec.ringRadius, signal, {
+        useCircularBias: spec.useCircularBias,
+      }),
+    ),
   );
-  const placesApiCalls = queries.length;
+  const placesApiCalls = callSpecs.length;
 
-  const byId = new Map<string, CandidatePlace>();
+  let succeededCalls = 0;
+  let hadFailure = false;
+  let firstError: unknown = null;
+  const deduped: CandidatePlace[] = [];
+  const byId = new Map<string, number>();
 
-  for (let idx = 0; idx < queryResults.length; idx++) {
-    const rawPlaces = queryResults[idx];
-    const isDishQuery =
-      isMultiDish ||
-      ((expansion.queryType === 'dish' || expansion.queryType === 'vibe') &&
-        idx === 0);
+  const candidateRichness = (c: CandidatePlace): number =>
+    (c.rating !== null ? 2 : 0) +
+    (c.ratingCount > 0 ? 1 : 0) +
+    (c.websiteUri ? 1 : 0) +
+    (c.todayHours ? 1 : 0) +
+    (c.reviews.length > 0 ? 1 : 0);
+
+  for (let idx = 0; idx < settledResults.length; idx++) {
+    const settled = settledResults[idx];
+    if (settled.status === 'rejected') {
+      hadFailure = true;
+      if (firstError === null) {
+        firstError = settled.reason;
+      }
+      continue;
+    }
+
+    succeededCalls += 1;
+    const rawPlaces = settled.value;
+    const isDishQuery = callSpecs[idx].isDishQuery;
 
     for (const item of rawPlaces) {
-      const place = toCachedPlace(item);
+      const place = toCachedPlace(item, evalNowMs);
       if (!place) continue;
 
       const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
-      if (distanceMiles > radiusMiles) continue;
+      if (distanceMiles > safeRadius) continue;
 
       await cache.upsertPlace(place);
 
-      const existing = byId.get(place.placeId);
-      if (existing) {
-        existing.isDirectDishHit = existing.isDirectDishHit || isDishQuery;
+      const candidate: CandidatePlace = {
+        ...place,
+        distanceMiles,
+        isDirectDishHit: isDishQuery,
+      };
+
+      const existingIdxById = byId.get(place.placeId);
+      const existingIdx =
+        existingIdxById !== undefined
+          ? existingIdxById
+          : deduped.findIndex((existing) =>
+              areSamePhysicalVenue(existing, candidate),
+            );
+
+      if (existingIdx !== -1) {
+        const existing = deduped[existingIdx];
+        const mergedDirectHit = existing.isDirectDishHit || isDishQuery;
+        const preferIncoming =
+          candidateRichness(candidate) > candidateRichness(existing) ||
+          (candidateRichness(candidate) === candidateRichness(existing) &&
+            candidate.ratingCount > existing.ratingCount);
+        if (preferIncoming) {
+          deduped[existingIdx] = {
+            ...candidate,
+            isDirectDishHit: mergedDirectHit,
+          };
+          byId.set(candidate.placeId, existingIdx);
+        } else {
+          existing.isDirectDishHit = mergedDirectHit;
+          byId.set(candidate.placeId, existingIdx);
+        }
       } else {
-        byId.set(place.placeId, {
-          ...place,
-          distanceMiles,
-          isDirectDishHit: isDishQuery,
-        });
+        const nextIdx = deduped.length;
+        deduped.push(candidate);
+        byId.set(place.placeId, nextIdx);
       }
     }
   }
 
-  const ranked = rankCandidates(Array.from(byId.values()), radiusMiles, {
+  if (succeededCalls === 0 && firstError !== null && !signal?.aborted) {
+    throw firstError;
+  }
+
+  const ranked = rankCandidates(deduped, safeRadius, {
     openLateRequested: expansion.openLateRequested,
   });
 
-  if (!signal?.aborted) {
+  if (!signal?.aborted && !hadFailure) {
     await cache.setCandidatePool(poolKey, ranked);
   }
 
