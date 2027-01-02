@@ -3,6 +3,7 @@ import type {
   DishExpansion,
   GeocodeResult,
 } from '../../../shared/types';
+import { resolveDisplayedQuery } from './searchRace';
 
 export interface CommittedLocation {
   label: string;
@@ -117,16 +118,20 @@ export function formatShortCityLabel(
 
 export interface HeroHeadingInput {
   query: string;
+  activeQuery?: string | null;
   committedLocation: CommittedLocation;
   expansion: DishExpansion | null;
   hasSearched: boolean;
+  loading?: boolean;
 }
 
 export function buildHeroHeading({
   query,
+  activeQuery,
   committedLocation,
   expansion,
   hasSearched,
+  loading = false,
 }: HeroHeadingInput): string {
   const cityShort = formatShortCityLabel(
     committedLocation.label,
@@ -138,8 +143,14 @@ export function buildHeroHeading({
     }
     return `${expansion.canonicalName} near ${cityShort}`;
   }
+  const displayedQuery = resolveDisplayedQuery({
+    draftQuery: query,
+    activeQuery,
+    hasSearched,
+    loading,
+  });
   const dishLabel =
-    query.trim() ||
+    displayedQuery ||
     (committedLocation.isBayArea ? 'Bay Area dishes' : 'Nearby dishes');
   return `${dishLabel} near ${cityShort}`;
 }

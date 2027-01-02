@@ -21,6 +21,10 @@ import {
   chunkHydrationKeys,
   FILTER_HYDRATE_MAX_BATCH,
 } from '../utils/placesHydration';
+import {
+  createSearchRequestCoordinator,
+  type SearchRequestToken,
+} from '../utils/searchRace';
 
 export interface ActiveSearchParams {
   query: string;
@@ -55,6 +59,8 @@ export interface HydrationSelectionSync {
 
 export interface DishSearchState {
   searchId: string | null;
+  activeQuery: string | null;
+  requestSeq: number;
   expanding: boolean;
   loading: boolean;
   loadingMore: boolean;
@@ -87,6 +93,8 @@ const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 const INITIAL_STATE: DishSearchState = {
   searchId: null,
+  activeQuery: null,
+  requestSeq: 0,
   expanding: false,
   loading: false,
   loadingMore: false,
@@ -127,6 +135,7 @@ export function applyCancelSearchState(
     return {
       ...prev,
       searchId: null,
+      activeQuery: null,
       expanding: false,
       loading: false,
       loadingMore: false,
@@ -200,6 +209,7 @@ export function useDishSearch(
   options?: UseDishSearchOptions,
 ) {
   const [state, setState] = useState<DishSearchState>(INITIAL_STATE);
+  const requestCoordinatorRef = useRef(createSearchRequestCoordinator());
   const eventSourceRef = useRef<EventSource | null>(null);
   const expandAbortRef = useRef<AbortController | null>(null);
   const hydrateControllersRef = useRef<Set<AbortController>>(new Set());
@@ -244,6 +254,7 @@ export function useDishSearch(
   }, [abortInFlightHydrations]);
 
   const closeStream = useCallback(() => {
+    requestCoordinatorRef.current.cancel();
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
       eventSourceRef.current = null;
@@ -392,9 +403,35 @@ export function useDishSearch(
         searchId?: string;
         initialChipId?: string | null;
         initialMockMode?: boolean | null;
+        requestToken?: SearchRequestToken;
       } = {},
     ) => {
-      closeStream();
+      let token = options.requestToken;
+      if (token) {
+        if (!requestCoordinatorRef.current.isCurrent(token.id)) {
+          return;
+        }
+        if (eventSourceRef.current) {
+          eventSourceRef.current.close();
+          eventSourceRef.current = null;
+        }
+        if (!options.append) {
+          abortInFlightHydrations();
+        }
+      } else {
+        token = requestCoordinatorRef.current.begin(params.query, () => {
+          if (eventSourceRef.current) {
+            eventSourceRef.current.close();
+            eventSourceRef.current = null;
+          }
+          if (expandAbortRef.current) {
+            expandAbortRef.current.abort();
+            expandAbortRef.current = null;
+          }
+          abortInFlightHydrations();
+        });
+      }
+      const reqId = token.id;
       lastParamsRef.current = params;
 
       const refresh = Boolean(options.refresh);
@@ -417,11 +454,13 @@ export function useDishSearch(
       const labelText =
         params.dishes && params.dishes.length > 0
           ? params.dishes.join(', ')
-          : params.query;
+          : params.query.trim();
 
       setState((prev) => ({
         ...prev,
         searchId,
+        activeQuery: params.query.trim(),
+        requestSeq: reqId,
         expanding: false,
         loading: !append,
         loadingMore: append,
@@ -473,8 +512,22 @@ export function useDishSearch(
 
       const es = new EventSource(url.toString());
       eventSourceRef.current = es;
+      requestCoordinatorRef.current.attachCleanup(reqId, () => {
+        es.close();
+        if (eventSourceRef.current === es) {
+          eventSourceRef.current = null;
+        }
+      });
+
+      const isStaleStream = () =>
+        !requestCoordinatorRef.current.isCurrent(reqId) ||
+        eventSourceRef.current !== es;
 
       es.onmessage = (msg) => {
+        if (isStaleStream()) {
+          es.close();
+          return;
+        }
         try {
           const event = JSON.parse(msg.data) as SearchSSEEvent;
           switch (event.type) {
@@ -482,13 +535,16 @@ export function useDishSearch(
               if (!append && event.searchId) {
                 activeSearchIdRef.current = event.searchId;
               }
-              setState((prev) => ({
-                ...prev,
-                searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
-                expansion: event.expansion,
-                mockMode: event.mockMode,
-                searchSource: event.searchSource ?? prev.searchSource,
-              }));
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
+                  expansion: event.expansion,
+                  mockMode: event.mockMode,
+                  searchSource: event.searchSource ?? prev.searchSource,
+                };
+              });
               break;
             case 'chips': {
               const desiredChipId = pendingChipIdRef.current;
@@ -496,35 +552,45 @@ export function useDishSearch(
               const matchedChip = desiredChipId
                 ? event.chips.find((c) => c.id === desiredChipId) ?? null
                 : null;
-              setState((prev) => ({
-                ...prev,
-                groundedChips: event.chips,
-                activeDishChipId: matchedChip ? matchedChip.id : null,
-              }));
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  groundedChips: event.chips,
+                  activeDishChipId: matchedChip ? matchedChip.id : null,
+                };
+              });
               break;
             }
             case 'status':
-              setState((prev) => ({
-                ...prev,
-                statusMessage: event.message,
-                checked: event.checked,
-                total: event.total,
-                effectiveRadiusMiles: event.currentRadiusMiles,
-              }));
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  statusMessage: event.message,
+                  checked: event.checked,
+                  total: event.total,
+                  effectiveRadiusMiles: event.currentRadiusMiles,
+                };
+              });
               break;
             case 'widened':
-              setState((prev) => ({
-                ...prev,
-                effectiveRadiusMiles: event.toMiles,
-                widenNotice: {
-                  fromMiles: prev.widenNotice?.fromMiles ?? event.fromMiles,
-                  toMiles: event.toMiles,
-                  reason: event.reason,
-                },
-              }));
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  effectiveRadiusMiles: event.toMiles,
+                  widenNotice: {
+                    fromMiles: prev.widenNotice?.fromMiles ?? event.fromMiles,
+                    toMiles: event.toMiles,
+                    reason: event.reason,
+                  },
+                };
+              });
               break;
             case 'restaurant':
               setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
                 const exists = prev.restaurants.some(
                   (r) => r.placeId === event.restaurant.placeId,
                 );
@@ -543,45 +609,55 @@ export function useDishSearch(
               break;
             case 'done':
               es.close();
-              eventSourceRef.current = null;
+              if (eventSourceRef.current === es) {
+                eventSourceRef.current = null;
+              }
               if (!append && event.searchId) {
                 activeSearchIdRef.current = event.searchId;
               }
-              setState((prev) => ({
-                ...prev,
-                searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
-                loading: false,
-                loadingMore: false,
-                effectiveRadiusMiles: event.effectiveRadiusMiles,
-                requestedRadiusMiles: event.requestedRadiusMiles,
-                widenNotice: event.widened
-                  ? prev.widenNotice
-                    ? {
-                        ...prev.widenNotice,
-                        toMiles: event.effectiveRadiusMiles,
-                      }
-                    : {
-                        fromMiles: event.requestedRadiusMiles,
-                        toMiles: event.effectiveRadiusMiles,
-                        reason: '',
-                      }
-                  : null,
-                stats: event.stats,
-                searchSource: event.stats.searchSource ?? prev.searchSource,
-                hasMore: event.hasMore,
-                nextOffset: event.nextOffset,
-                statusMessage: '',
-              }));
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
+                  loading: false,
+                  loadingMore: false,
+                  effectiveRadiusMiles: event.effectiveRadiusMiles,
+                  requestedRadiusMiles: event.requestedRadiusMiles,
+                  widenNotice: event.widened
+                    ? prev.widenNotice
+                      ? {
+                          ...prev.widenNotice,
+                          toMiles: event.effectiveRadiusMiles,
+                        }
+                      : {
+                          fromMiles: event.requestedRadiusMiles,
+                          toMiles: event.effectiveRadiusMiles,
+                          reason: '',
+                        }
+                    : null,
+                  stats: event.stats,
+                  searchSource: event.stats.searchSource ?? prev.searchSource,
+                  hasMore: event.hasMore,
+                  nextOffset: event.nextOffset,
+                  statusMessage: '',
+                };
+              });
               break;
             case 'error':
               es.close();
-              eventSourceRef.current = null;
-              setState((prev) => ({
-                ...prev,
-                loading: false,
-                loadingMore: false,
-                error: event.message,
-              }));
+              if (eventSourceRef.current === es) {
+                eventSourceRef.current = null;
+              }
+              setState((prev) => {
+                if (prev.requestSeq !== reqId) return prev;
+                return {
+                  ...prev,
+                  loading: false,
+                  loadingMore: false,
+                  error: event.message,
+                };
+              });
               break;
           }
         } catch {
@@ -591,8 +667,10 @@ export function useDishSearch(
 
       es.onerror = () => {
         es.close();
+        if (isStaleStream()) return;
         eventSourceRef.current = null;
         const snapshot = stateRef.current;
+        if (snapshot.requestSeq !== reqId) return;
         if (!snapshot.loading && !snapshot.loadingMore) return;
         trackClientEvent(
           'sse_client_error',
@@ -603,6 +681,7 @@ export function useDishSearch(
           activeSearchIdRef.current,
         );
         setState((prev) => {
+          if (prev.requestSeq !== reqId) return prev;
           if (!prev.loading && !prev.loadingMore) return prev;
           return {
             ...prev,
@@ -614,7 +693,7 @@ export function useDishSearch(
         });
       };
     },
-    [closeStream, resetHydrationTracking],
+    [abortInFlightHydrations, resetHydrationTracking],
   );
 
   /**
@@ -642,7 +721,18 @@ export function useDishSearch(
         pendingVibeSearchIdRef.current = null;
       }
 
-      closeStream();
+      const token = requestCoordinatorRef.current.begin(params.query, () => {
+        if (eventSourceRef.current) {
+          eventSourceRef.current.close();
+          eventSourceRef.current = null;
+        }
+        if (expandAbortRef.current) {
+          expandAbortRef.current.abort();
+          expandAbortRef.current = null;
+        }
+        abortInFlightHydrations();
+      });
+      const reqId = token.id;
       lastParamsRef.current = params;
       const searchId = options.searchId ?? createClientSearchId();
       activeSearchIdRef.current = searchId;
@@ -667,16 +757,25 @@ export function useDishSearch(
           append: false,
           searchId,
           initialChipId: options.initialChipId ?? null,
+          requestToken: token,
         });
         return;
       }
 
       const controller = new AbortController();
       expandAbortRef.current = controller;
+      requestCoordinatorRef.current.attachCleanup(reqId, () => {
+        controller.abort();
+        if (expandAbortRef.current === controller) {
+          expandAbortRef.current = null;
+        }
+      });
 
       setState((prev) => ({
         ...prev,
         searchId,
+        activeQuery: params.query.trim(),
+        requestSeq: reqId,
         expanding: true,
         loading: false,
         loadingMore: false,
@@ -699,7 +798,7 @@ export function useDishSearch(
         hasSearched: false,
         locationLabel: params.locationLabel ?? prev.locationLabel,
         isBayArea: params.isBayArea ?? prev.isBayArea,
-        statusMessage: `Understanding "${params.query}"…`,
+        statusMessage: `Understanding "${params.query.trim()}"…`,
       }));
 
       try {
@@ -715,45 +814,61 @@ export function useDishSearch(
         const res = await fetch(expandUrl.toString(), {
           signal: controller.signal,
         });
+        if (
+          controller.signal.aborted ||
+          !requestCoordinatorRef.current.isCurrent(reqId)
+        ) {
+          return;
+        }
         if (!res.ok) {
           throw new Error('Could not analyze query; falling back to direct search.');
         }
         const data = (await res.json()) as ExpandResponse;
-        if (controller.signal.aborted) return;
+        if (
+          controller.signal.aborted ||
+          !requestCoordinatorRef.current.isCurrent(reqId)
+        ) {
+          return;
+        }
 
-        expandAbortRef.current = null;
+        if (expandAbortRef.current === controller) {
+          expandAbortRef.current = null;
+        }
         const resolvedSearchId = data.searchId ?? searchId;
         activeSearchIdRef.current = resolvedSearchId;
         const suggested = data.expansion.suggestedDishes ?? [];
 
         if (data.expansion.queryType === 'non_food') {
-          setState((prev) => ({
-            ...prev,
-            searchId: resolvedSearchId,
-            hasSearched: true,
-            expanding: false,
-            loading: false,
-            loadingMore: false,
-            expansion: data.expansion,
-            restaurants: [],
-            groundedChips: [],
-            activeDishChipId: null,
-            effectiveRadiusMiles: params.radiusMiles,
-            requestedRadiusMiles: params.radiusMiles,
-            widenNotice: null,
-            vibePicker: null,
-            stats: null,
-            hasMore: false,
-            nextOffset: 0,
-            checked: 0,
-            total: 0,
-            mockMode: data.mockMode,
-            searchSource: data.mockMode ? 'mock' : 'live_pipeline',
-            locationLabel: params.locationLabel ?? prev.locationLabel,
-            isBayArea: params.isBayArea ?? prev.isBayArea,
-            statusMessage: '',
-            error: null,
-          }));
+          setState((prev) => {
+            if (prev.requestSeq !== reqId) return prev;
+            return {
+              ...prev,
+              searchId: resolvedSearchId,
+              hasSearched: true,
+              expanding: false,
+              loading: false,
+              loadingMore: false,
+              expansion: data.expansion,
+              restaurants: [],
+              groundedChips: [],
+              activeDishChipId: null,
+              effectiveRadiusMiles: params.radiusMiles,
+              requestedRadiusMiles: params.radiusMiles,
+              widenNotice: null,
+              vibePicker: null,
+              stats: null,
+              hasMore: false,
+              nextOffset: 0,
+              checked: 0,
+              total: 0,
+              mockMode: data.mockMode,
+              searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+              locationLabel: params.locationLabel ?? prev.locationLabel,
+              isBayArea: params.isBayArea ?? prev.isBayArea,
+              statusMessage: '',
+              error: null,
+            };
+          });
           return;
         }
 
@@ -771,38 +886,41 @@ export function useDishSearch(
             },
             resolvedSearchId,
           );
-          setState((prev) => ({
-            ...prev,
-            searchId: resolvedSearchId,
-            expanding: false,
-            loading: false,
-            loadingMore: false,
-            hasSearched: false,
-            expansion: data.expansion,
-            restaurants: [],
-            groundedChips: [],
-            activeDishChipId: null,
-            widenNotice: null,
-            stats: null,
-            hasMore: false,
-            nextOffset: 0,
-            checked: 0,
-            total: 0,
-            requestedRadiusMiles: params.radiusMiles,
-            effectiveRadiusMiles: params.radiusMiles,
-            mockMode: data.mockMode,
-            searchSource: data.mockMode ? 'mock' : 'live_pipeline',
-            locationLabel: params.locationLabel ?? prev.locationLabel,
-            isBayArea: params.isBayArea ?? prev.isBayArea,
-            statusMessage: '',
-            error: null,
-            vibePicker: {
-              expansion: data.expansion,
-              selectedDishes: [suggested[0]],
-              pendingParams: params,
+          setState((prev) => {
+            if (prev.requestSeq !== reqId) return prev;
+            return {
+              ...prev,
               searchId: resolvedSearchId,
-            },
-          }));
+              expanding: false,
+              loading: false,
+              loadingMore: false,
+              hasSearched: false,
+              expansion: data.expansion,
+              restaurants: [],
+              groundedChips: [],
+              activeDishChipId: null,
+              widenNotice: null,
+              stats: null,
+              hasMore: false,
+              nextOffset: 0,
+              checked: 0,
+              total: 0,
+              requestedRadiusMiles: params.radiusMiles,
+              effectiveRadiusMiles: params.radiusMiles,
+              mockMode: data.mockMode,
+              searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+              locationLabel: params.locationLabel ?? prev.locationLabel,
+              isBayArea: params.isBayArea ?? prev.isBayArea,
+              statusMessage: '',
+              error: null,
+              vibePicker: {
+                expansion: data.expansion,
+                selectedDishes: [suggested[0]],
+                pendingParams: params,
+                searchId: resolvedSearchId,
+              },
+            };
+          });
           return;
         }
 
@@ -814,10 +932,18 @@ export function useDishSearch(
           searchId: resolvedSearchId,
           initialChipId: options.initialChipId ?? null,
           initialMockMode: data.mockMode,
+          requestToken: token,
         });
       } catch (err) {
-        if (controller.signal.aborted) return;
-        expandAbortRef.current = null;
+        if (
+          controller.signal.aborted ||
+          !requestCoordinatorRef.current.isCurrent(reqId)
+        ) {
+          return;
+        }
+        if (expandAbortRef.current === controller) {
+          expandAbortRef.current = null;
+        }
         // Graceful fallback: start direct stream if /api/expand failed
         console.warn('[useDishSearch] Expand step failed, streaming directly:', err);
         startStream(params, {
@@ -826,10 +952,11 @@ export function useDishSearch(
           append: false,
           searchId,
           initialChipId: options.initialChipId ?? null,
+          requestToken: token,
         });
       }
     },
-    [closeStream, startStream],
+    [abortInFlightHydrations, startStream],
   );
 
   const selectDishChip = useCallback(

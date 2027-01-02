@@ -31,6 +31,7 @@ import {
   shouldShowCompactMobileBar,
 } from '../utils/mobileHeader';
 import { formatRadiusSliderLabel } from '../utils/radiusSync';
+import { resolveDisplayedQuery } from '../utils/searchRace';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -45,6 +46,7 @@ const EXAMPLE_DISHES = [
 
 interface SearchBarProps {
   query: string;
+  activeQuery?: string | null;
   onQueryChange: (v: string) => void;
   locationInput: string;
   onLocationInputChange: (v: string) => void;
@@ -73,6 +75,7 @@ interface SearchBarProps {
 
 export function SearchBar({
   query,
+  activeQuery = null,
   onQueryChange,
   locationInput,
   onLocationInputChange,
@@ -129,12 +132,19 @@ export function SearchBar({
     return () => window.removeEventListener('keydown', handleKeyDown);
   }, [hasSearched, mobileFormExpanded]);
 
+  const displayedQuery = resolveDisplayedQuery({
+    draftQuery: query,
+    activeQuery,
+    hasSearched,
+    loading,
+  });
+
   const isMobileCompact = shouldShowCompactMobileBar(
     hasSearched,
     mobileFormExpanded,
   );
   const mobileSummary = formatMobileHeaderSummary({
-    query,
+    query: displayedQuery,
     locationLabel: committedLocation.label,
     radiusMiles,
   });
@@ -193,7 +203,6 @@ export function SearchBar({
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (geocoding || loading) return;
     if (!query.trim()) {
       dishInputRef.current?.focus();
       return;
@@ -205,9 +214,11 @@ export function SearchBar({
   const regionWord = committedLocation.isBayArea ? 'Bay Area' : 'nearby';
   const heroHeading = buildHeroHeading({
     query,
+    activeQuery,
     committedLocation,
     expansion,
     hasSearched,
+    loading,
   });
 
   const heroSubtitle =
@@ -222,8 +233,13 @@ export function SearchBar({
             : expansion.queryType === 'cuisine'
               ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
               : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
-      : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
+      : loading && displayedQuery
+        ? `Checking real ${regionWord} menus and diner mentions for "${displayedQuery}"…`
+        : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
 
+  const draftQueryDirty =
+    Boolean(activeQuery?.trim()) &&
+    query.trim().toLowerCase() !== (activeQuery ?? '').trim().toLowerCase();
   const draftDirty = isDraftLocationDirty(locationInput, committedLocation);
   const committedShort = formatShortCityLabel(
     committedLocation.label,
@@ -467,14 +483,14 @@ export function SearchBar({
               id="search-submit-btn"
               type="submit"
               className="zine-go"
-              disabled={loading || geocoding || !query.trim()}
+              disabled={!query.trim()}
             >
-              {geocoding ? (
+              {geocoding && !draftQueryDirty && !draftDirty ? (
                 <>
                   <Loader2 size={16} className="spin" aria-hidden="true" />
                   Locating…
                 </>
-              ) : loading ? (
+              ) : loading && !draftQueryDirty && !draftDirty ? (
                 <>
                   <Loader2 size={16} className="spin" aria-hidden="true" />
                   Checking
@@ -514,12 +530,12 @@ export function SearchBar({
             <div className="chip-set" role="group" aria-label="Example dishes and cravings">
               <span className="chip-caption">Try</span>
               {EXAMPLE_DISHES.map((dish) => {
-                const isActive = query.trim().toLowerCase() === dish.toLowerCase();
+                const isActive =
+                  displayedQuery.trim().toLowerCase() === dish.toLowerCase();
                 return (
                   <button
                     key={dish}
                     type="button"
-                    disabled={geocoding}
                     aria-pressed={isActive}
                     className={`zine-chip ${isActive ? 'active' : ''}`}
                     onClick={() => {

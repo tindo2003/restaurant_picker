@@ -292,6 +292,7 @@ export function App() {
   const presetsRef = useRef<BayAreaPreset[]>(presets);
   presetsRef.current = presets;
   const committedSearchRef = useRef<CommittedSearchSnapshot | null>(null);
+  const executeSearchSeqRef = useRef(0);
   const copyTimerRef = useRef<number | null>(null);
   const initialAutoSearchPendingRef = useRef<boolean>(
     initialHydration.parsed.hasSearchParams,
@@ -358,7 +359,7 @@ export function App() {
       if (!committed && !hasSearchedRef.current && !hasQueryInUrl) return;
 
       const base: CommittedSearchSnapshot = committed ?? {
-        q: query.trim(),
+        q: (state.activeQuery ?? query).trim(),
         loc: committedLocation.label.trim(),
         preset:
           committedLocation.presetId && committedLocation.presetId !== 'gps'
@@ -397,6 +398,7 @@ export function App() {
       committedLocation.presetId,
       query,
       radiusMiles,
+      state.activeQuery,
     ],
   );
 
@@ -458,6 +460,8 @@ export function App() {
       const q = (overrides.query ?? query).trim();
       if (!q) return;
 
+      const execSeq = ++executeSearchSeqRef.current;
+
       if (!overrides.isInitialAutoSearch) {
         initialAutoSearchPendingRef.current = false;
       }
@@ -516,7 +520,10 @@ export function App() {
             validation.trimmedInput,
             guard,
           );
-          if (outcome.status === 'aborted') {
+          if (
+            outcome.status === 'aborted' ||
+            executeSearchSeqRef.current !== execSeq
+          ) {
             return;
           }
           setGeocoding(false);
@@ -563,6 +570,10 @@ export function App() {
       } else {
         setSelectedPlaceId(null);
         setShowUnverified(false);
+      }
+
+      if (executeSearchSeqRef.current !== execSeq) {
+        return;
       }
 
       const baseFilters = overrides.filters ?? filters;
@@ -825,6 +836,7 @@ export function App() {
   // Browser Back / Forward support via popstate
   useEffect(() => {
     const handlePopState = () => {
+      executeSearchSeqRef.current += 1;
       initialAutoSearchPendingRef.current = false;
       cancelGeocode();
 
@@ -887,6 +899,7 @@ export function App() {
   }, [cancelGeocode, resetSearch, setDishChip]);
 
   const handleCancelSearch = useCallback(() => {
+    executeSearchSeqRef.current += 1;
     cancelGeocode();
     cancelSearch();
   }, [cancelGeocode, cancelSearch]);
@@ -1253,7 +1266,7 @@ export function App() {
   const handleShareLink = useCallback(async () => {
     const base = committedSearchRef.current;
     const shareUrl = buildAbsoluteShareUrl({
-      q: base?.q ?? query.trim(),
+      q: base?.q ?? (state.activeQuery ?? query).trim(),
       loc: base?.loc ?? committedLocation.label.trim(),
       preset:
         base !== null
@@ -1292,6 +1305,7 @@ export function App() {
     query,
     radiusMiles,
     state.activeDishChipId,
+    state.activeQuery,
   ]);
 
   const effectiveRadius =
@@ -1335,6 +1349,7 @@ export function App() {
       </a>
       <SearchBar
         query={query}
+        activeQuery={state.activeQuery}
         onQueryChange={setQuery}
         locationInput={locationInput}
         onLocationInputChange={handleLocationInputChange}
