@@ -22,6 +22,7 @@ interface MapViewProps {
   restaurants: VerifiedRestaurant[];
   selectedPlaceId: string | null;
   onSelectPlace: (placeId: string) => void;
+  onDismissPopup?: () => void;
   mobileView?: MobileView;
   isVisible?: boolean;
 }
@@ -44,13 +45,18 @@ function getPinZIndexOffset(tier: EvidenceTier, selected: boolean): number {
   return tier === 'confirmed_menu' ? 200 : 100;
 }
 
-function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
+function createPinIcon(
+  tier: EvidenceTier,
+  selected: boolean,
+  rank: number,
+): L.DivIcon {
   const color = PIN_COLORS[tier];
   const metrics = getPinIconMetrics(selected);
   const border = selected ? '3px solid #FFD23F' : '2px solid #000000';
+  const label = Number.isFinite(rank) && rank > 0 ? String(rank) : '';
   return L.divIcon({
     className: 'dishmap-pin-wrapper',
-    html: `<span class="dishmap-pin-dot" style="width:${metrics.dotSize}px;height:${metrics.dotSize}px;background:${color};border:${border};"></span>`,
+    html: `<span class="dishmap-pin-dot" style="width:${metrics.dotSize}px;height:${metrics.dotSize}px;background:${color};border:${border};">${label}</span>`,
     iconSize: metrics.iconSize,
     iconAnchor: metrics.iconAnchor,
     popupAnchor: metrics.popupAnchor,
@@ -77,6 +83,7 @@ export function MapView({
   restaurants,
   selectedPlaceId,
   onSelectPlace,
+  onDismissPopup,
   mobileView,
   isVisible,
 }: MapViewProps) {
@@ -89,6 +96,9 @@ export function MapView({
 
   const onSelectPlaceRef = useRef(onSelectPlace);
   onSelectPlaceRef.current = onSelectPlace;
+  const onDismissPopupRef = useRef(onDismissPopup);
+  onDismissPopupRef.current = onDismissPopup;
+  const ignorePopupCloseRef = useRef(false);
   const selectedPlaceIdRef = useRef(selectedPlaceId);
   selectedPlaceIdRef.current = selectedPlaceId;
   const isVisibleRef = useRef(isVisible);
@@ -113,10 +123,14 @@ export function MapView({
       zoomControl: true,
     });
 
-    L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-      attribution: '&copy; OpenStreetMap contributors',
-      maxZoom: 19,
-    }).addTo(map);
+    L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+      {
+        attribution:
+          'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, and the GIS User Community',
+        maxZoom: 16,
+      },
+    ).addTo(map);
 
     const sizingController = createMapSizingController({
       getContainerSize: () => {
@@ -161,7 +175,16 @@ export function MapView({
     mapRef.current = map;
     sizingControllerRef.current = sizingController;
 
+    const handleEscape = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      if (!mapRef.current) return;
+      map.closePopup();
+      onDismissPopupRef.current?.();
+    };
+    window.addEventListener('keydown', handleEscape);
+
     return () => {
+      window.removeEventListener('keydown', handleEscape);
       cleanupResizeLifecycle();
       sizingControllerRef.current = null;
       map.remove();
@@ -202,7 +225,7 @@ export function MapView({
         icon: createUserOriginIcon(),
         title: 'Search center',
         alt: 'Search center',
-        zIndexOffset: 500,
+        zIndexOffset: 50,
       })
         .bindTooltip('Search center', { direction: 'top' })
         .addTo(map);
@@ -220,19 +243,20 @@ export function MapView({
     const map = mapRef.current;
     if (!map) return;
 
+    ignorePopupCloseRef.current = true;
     for (const record of markersRef.current.values()) {
       record.marker.remove();
     }
     markersRef.current.clear();
 
     const currentSelected = selectedPlaceIdRef.current;
-    for (const r of restaurants) {
+    restaurants.forEach((r, index) => {
       if (
         markersRef.current.has(r.placeId) ||
         !Number.isFinite(r.lat) ||
         !Number.isFinite(r.lng)
       ) {
-        continue;
+        return;
       }
 
       const isSelected = r.placeId === currentSelected;
@@ -243,7 +267,7 @@ export function MapView({
       ).trim();
       const markerLabel = matchedLabel ? `${r.name} — ${matchedLabel}` : r.name;
       const marker = L.marker([r.lat, r.lng], {
-        icon: createPinIcon(r.evidence.tier, isSelected),
+        icon: createPinIcon(r.evidence.tier, isSelected, index + 1),
         title: markerLabel,
         alt: markerLabel,
         zIndexOffset: getPinZIndexOffset(r.evidence.tier, isSelected),
@@ -251,12 +275,19 @@ export function MapView({
       marker.getElement()?.setAttribute('aria-label', markerLabel);
 
       marker.bindPopup(buildMapPopupHtml(r), {
-        closeButton: false,
+        closeButton: true,
+        closeOnEscapeKey: true,
         offset: [0, -6],
       });
 
       marker.on('click', () => {
         onSelectPlaceRef.current(r.placeId);
+      });
+      marker.on('popupclose', () => {
+        if (ignorePopupCloseRef.current) return;
+        if (selectedPlaceIdRef.current === r.placeId) {
+          onDismissPopupRef.current?.();
+        }
       });
 
       markersRef.current.set(r.placeId, {
@@ -264,7 +295,10 @@ export function MapView({
         tier: r.evidence.tier,
         selected: isSelected,
       });
-    }
+    });
+    requestAnimationFrame(() => {
+      ignorePopupCloseRef.current = false;
+    });
   }, [restaurants]);
 
   useEffect(() => {
@@ -274,7 +308,9 @@ export function MapView({
     for (const [placeId, record] of markersRef.current.entries()) {
       const isSelected = placeId === selectedPlaceId;
       if (record.selected !== isSelected) {
-        record.marker.setIcon(createPinIcon(record.tier, isSelected));
+        const rank =
+          restaurants.findIndex((restaurant) => restaurant.placeId === placeId) + 1;
+        record.marker.setIcon(createPinIcon(record.tier, isSelected, rank));
         record.marker.setZIndexOffset(
           getPinZIndexOffset(record.tier, isSelected),
         );
@@ -308,7 +344,7 @@ export function MapView({
     } else {
       map.closePopup();
     }
-  }, [selectedPlaceId]);
+  }, [selectedPlaceId, restaurants]);
 
   const shortLoc = locationLabel.split(',')[0]?.trim() || 'Bay Area';
   const showUnverifiedLegend = hasUnverifiedPins(restaurants);

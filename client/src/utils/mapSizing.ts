@@ -159,7 +159,7 @@ export function isMapVisibleForViewport(
  * dot sits at the exact iconAnchor center inside a generous mobile touch target.
  */
 export function getPinIconMetrics(selected: boolean): PinIconMetrics {
-  const dotSize = selected ? 20 : 14;
+  const dotSize = selected ? 26 : 22;
   const hitSize = PIN_TOUCH_TARGET_PX;
   const halfHit = hitSize / 2;
   const popupOffsetY = -(Math.ceil(dotSize / 2) + 4);

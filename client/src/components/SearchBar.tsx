@@ -13,6 +13,7 @@ import {
   useEffect,
   useReducer,
   useRef,
+  useState,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
@@ -130,6 +131,7 @@ export function SearchBar({
   expansion,
   hasSearched,
 }: SearchBarProps) {
+  const [emptyQueryError, setEmptyQueryError] = useState<string | null>(null);
   const [mobileFormExpanded, dispatchMobileForm] = useReducer(
     reduceMobileFormExpanded,
     hasSearched,
@@ -244,10 +246,12 @@ export function SearchBar({
     voice.cancel(false);
     if (!shouldAcceptSearchSubmit({ geocoding, query })) {
       if (!query.trim()) {
+        setEmptyQueryError('Enter a dish, cuisine, or craving to search.');
         dishInputRef.current?.focus();
       }
       return;
     }
+    setEmptyQueryError(null);
     dispatchMobileForm({ type: 'search_submitted' });
     onSubmit();
   };
@@ -280,12 +284,16 @@ export function SearchBar({
         ? expansion.rejectionReason ||
           `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like a dish, cuisine, or food craving. Try a dish name, cuisine, or flavor craving.`
         : expansion.selectedDishes && expansion.selectedDishes.length > 1
-          ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
+          ? loading
+            ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
+            : `Checked real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
           : expansion.queryType === 'vibe'
             ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across ${regionWord} menus.`
             : expansion.queryType === 'cuisine'
               ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
-              : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
+              : loading
+                ? `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
+                : `Checked real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
       : loading && displayedQuery.trim()
         ? `Checking real ${regionWord} menus for ${displayedQuery.trim()}.`
         : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
@@ -398,6 +406,7 @@ export function SearchBar({
                 value={query}
                 onChange={(e) => {
                   voice.cancel(false);
+                  if (emptyQueryError) setEmptyQueryError(null);
                   onQueryChange(e.target.value);
                 }}
                 onKeyDown={handleInputKeyDown}
@@ -405,6 +414,8 @@ export function SearchBar({
                 autoComplete="off"
                 enterKeyHint="search"
                 spellCheck={false}
+                maxLength={120}
+                aria-invalid={emptyQueryError ? 'true' : undefined}
               />
               {query.length > 0 && (
                 <button
@@ -602,6 +613,11 @@ export function SearchBar({
             </button>
           </form>
         </div>
+        {emptyQueryError && (
+          <p className="query-inline-error" role="alert">
+            {emptyQueryError}
+          </p>
+        )}
         {voiceMessage && (
           <p
             className={`voice-inline${voice.error ? ' voice-inline-error' : ''}`}

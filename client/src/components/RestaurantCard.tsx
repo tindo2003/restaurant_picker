@@ -390,8 +390,13 @@ export function RestaurantCard({
               }}
             >
               <span>
-                +{extraDishes.length} more matching{' '}
-                {extraDishes.length === 1 ? 'dish' : 'dishes'}
+                {showExtraDishes
+                  ? extraDishes.length === 1
+                    ? 'Hide matching dish'
+                    : 'Hide matching dishes'
+                  : `+${extraDishes.length} more matching ${
+                      extraDishes.length === 1 ? 'dish' : 'dishes'
+                    }`}
               </span>
               {showExtraDishes ? (
                 <ChevronUp size={13} aria-hidden="true" />

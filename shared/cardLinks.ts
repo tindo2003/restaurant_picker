@@ -774,7 +774,16 @@ export function classifyCardLink(
   // 6. General / official restaurant URLs
   // Gate image URLs strictly behind OCR / menu_page sourceTypes BEFORE path-token matching
   if (IMAGE_EXT_RE.test(pathname)) {
-    if (sourceType !== null && IMAGE_MENU_SOURCE_TYPES.has(sourceType)) {
+    const imageLeaf = (pathname.split('/').pop() ?? '')
+      .replace(IMAGE_EXT_RE, '')
+      .toLowerCase();
+    const imageLooksLikeMenu =
+      /(?:^|[^a-z])menus?(?:$|[^a-z0-9])/.test(imageLeaf) ||
+      /^menus?\d+$/.test(imageLeaf);
+    if (
+      imageLooksLikeMenu ||
+      (sourceType !== null && IMAGE_MENU_SOURCE_TYPES.has(sourceType))
+    ) {
       return { url, label: 'Menu', kind: 'menu' };
     }
     return { url, label: 'Website', kind: 'website' };

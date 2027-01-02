@@ -292,6 +292,16 @@ a:focus-visible {
   color: var(--ink);
 }
 
+.zine-field:has(.field-clear-btn:focus-visible) {
+  box-shadow: none;
+}
+
+.field-clear-btn:focus-visible {
+  outline: 2px solid var(--awning-btn);
+  outline-offset: 2px;
+  color: var(--ink);
+}
+
 .gps-btn {
   display: inline-flex;
   align-items: center;
@@ -489,6 +499,22 @@ a:focus-visible {
   letter-spacing: -0.04em;
   line-height: 1.06;
   color: var(--ink);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.banner-sub,
+.query-inline-error {
+  overflow-wrap: anywhere;
+  word-break: break-word;
+}
+
+.query-inline-error {
+  max-width: 1440px;
+  margin: 6px auto 0;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: #7d1a00;
 }
 
 .banner-sub {
@@ -873,11 +899,17 @@ a:focus-visible {
 }
 
 .dishmap-pin-dot {
-  display: block;
-  border-radius: 50%;
-  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.65);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 2px;
+  box-shadow: 2px 2px 0 rgba(0, 0, 0, 0.85);
   pointer-events: none;
   flex-shrink: 0;
+  color: #ffffff;
+  font-size: 11px;
+  font-weight: 900;
+  line-height: 1;
 }
 
 .dishmap-origin-dot {

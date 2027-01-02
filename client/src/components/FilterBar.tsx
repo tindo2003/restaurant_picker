@@ -69,19 +69,22 @@ export function FilterBar({
 }: FilterBarProps) {
   const hasActiveFilters = activeFilterCount > 0;
   const normalizedActiveDishChipId = normalizeDishChipId(activeDishChipId);
-  const summaryText = formatResultSummary({
-    verifiedCount,
-    similarCount,
-    unfilteredVerifiedCount,
-    unfilteredSimilarCount,
-    hasActiveFilters,
-  });
+  const summaryText =
+    loading && verifiedCount + similarCount === 0
+      ? 'Searching…'
+      : formatResultSummary({
+          verifiedCount,
+          similarCount,
+          unfilteredVerifiedCount,
+          unfilteredSimilarCount,
+          hasActiveFilters,
+        });
 
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
         <h2 className="result-summary" aria-live="polite" aria-atomic="true">
-          {summaryText}
+          {summaryText}{' '}
           <span className="result-submeta">
             {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
           </span>

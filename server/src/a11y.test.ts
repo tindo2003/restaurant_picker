@@ -271,16 +271,18 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(mapAside).not.toBeNull();
     expect(mapAside!).toMatch(/aria-label="Restaurant map"/);
 
-    // Mobile toggle uses role="group" + aria-pressed (not incomplete role="tablist")
-    expect(appSrc).not.toMatch(/role="tablist"/);
+    // Mobile toggle uses complete tab semantics
     const mobileBar = appSrc.match(
       /<div\s+className="mobile-toggle-bar"[\s\S]*?<\/div>/,
     );
     expect(mobileBar).not.toBeNull();
-    expect(mobileBar![0]).toMatch(/role="group"/);
+    expect(mobileBar![0]).toMatch(/role="tablist"/);
     expect(mobileBar![0]).toMatch(/aria-label="View mode"/);
-    const pressedMatches = mobileBar![0].match(/aria-pressed=\{mobileView === '(?:list|map)'\}/g);
-    expect(pressedMatches).toHaveLength(2);
+    expect(mobileBar![0]).toMatch(/role="tab"/);
+    expect(mobileBar![0]).toMatch(/aria-selected=\{mobileView === 'list'\}/);
+    expect(mobileBar![0]).toMatch(/aria-selected=\{mobileView === 'map'\}/);
+    expect(mobileBar![0]).toMatch(/aria-controls="results-section"/);
+    expect(mobileBar![0]).toMatch(/aria-controls="bay-area-map"/);
   });
 
   it('RestaurantCard.tsx provides keyboard card trigger without nested buttons and descriptive outbound links', () => {
