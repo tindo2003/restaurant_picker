@@ -17,6 +17,11 @@ import {
   bindHealthRefreshLifecycle,
   createHealthRefresher,
 } from './utils/healthRefresh';
+import {
+  getPrioritizedUnhydratedKeys,
+  needsPlacesFilterHydration,
+  passesMinRatingWithPendingHydration,
+} from './utils/placesHydration';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
   { id: 'san-jose', label: 'San Jose, CA', shortLabel: 'San Jose', lat: 37.3382, lng: -121.8863 },
@@ -54,6 +59,17 @@ export function App() {
     sortBy: 'best',
   });
 
+  const handleHydrationSelectionSync = useCallback(
+    (placeIdRemap: Map<string, string>, removedPlaceIds: Set<string>) => {
+      setSelectedPlaceId((prev) => {
+        if (!prev) return null;
+        if (removedPlaceIds.has(prev)) return null;
+        return placeIdRemap.get(prev) ?? prev;
+      });
+    },
+    [],
+  );
+
   const {
     state,
     search,
@@ -64,7 +80,10 @@ export function App() {
     refreshVibeIdeas,
     refreshLive,
     loadMore,
-  } = useDishSearch(localIndexStatus);
+    requestHydration,
+  } = useDishSearch(localIndexStatus, {
+    onHydrationSelectionSync: handleHydrationSelectionSync,
+  });
 
   useEffect(() => {
     fetch('/api/presets')
@@ -213,7 +232,16 @@ export function App() {
       const passesCommonFilters = (r: VerifiedRestaurant) => {
         if (filters.openNow && r.isOpenNow === false) return false;
         if (filters.price !== 'all' && r.priceLevel !== filters.price) return false;
-        if (filters.minRating > 0 && (r.rating ?? 0) < filters.minRating) return false;
+        if (
+          !passesMinRatingWithPendingHydration(
+            r,
+            filters.minRating,
+            state.attemptedKeys,
+            state.hydratingKeys,
+          )
+        ) {
+          return false;
+        }
         return true;
       };
 
@@ -267,10 +295,35 @@ export function App() {
       filters,
       showUnverified,
       state.activeDishChipId,
+      state.attemptedKeys,
       state.groundedChips,
+      state.hydratingKeys,
       state.restaurants,
       state.searchSource,
     ]);
+
+  // Trigger (d): Hydrate unhydrated restaurants when Places-dependent filters/sort are active
+  // (also handles filters carried over from a prior search once the new search finishes loading).
+  useEffect(() => {
+    if (state.loading || !state.searchId || state.restaurants.length === 0) return;
+    if (!needsPlacesFilterHydration(filters)) return;
+    const keysToHydrate = getPrioritizedUnhydratedKeys(
+      state.restaurants,
+      state.attemptedKeys,
+      state.hydratingKeys,
+    );
+    if (keysToHydrate.length > 0) {
+      requestHydration(keysToHydrate);
+    }
+  }, [
+    filters,
+    requestHydration,
+    state.attemptedKeys,
+    state.hydratingKeys,
+    state.loading,
+    state.restaurants,
+    state.searchId,
+  ]);
 
   const handleSelectPlaceFromSource = useCallback(
     (placeId: string, source: 'card' | 'map_pin') => {
@@ -278,6 +331,9 @@ export function App() {
       const displayed = [...verified, ...similar, ...unverified];
       const idx = displayed.findIndex((r) => r.placeId === placeId);
       const target = idx >= 0 ? displayed[idx] : null;
+      if (target?.placesHydrated === false && target.indexerRestaurantKey) {
+        requestHydration([target.indexerRestaurantKey]);
+      }
       trackClientEvent(
         'card_select',
         {
@@ -293,7 +349,7 @@ export function App() {
         cardEl.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
       }
     },
-    [similar, state.searchId, unverified, verified],
+    [requestHydration, similar, state.searchId, unverified, verified],
   );
 
   const handleFiltersChange = useCallback(
@@ -322,7 +378,16 @@ export function App() {
         }
         if (next.openNow && r.isOpenNow === false) return false;
         if (next.price !== 'all' && r.priceLevel !== next.price) return false;
-        if (next.minRating > 0 && (r.rating ?? 0) < next.minRating) return false;
+        if (
+          !passesMinRatingWithPendingHydration(
+            r,
+            next.minRating,
+            state.attemptedKeys,
+            state.hydratingKeys,
+          )
+        ) {
+          return false;
+        }
         return true;
       }).length;
 
@@ -337,7 +402,13 @@ export function App() {
       );
       setFilters(next);
     },
-    [filters, state.restaurants, state.searchId],
+    [
+      filters,
+      state.attemptedKeys,
+      state.hydratingKeys,
+      state.restaurants,
+      state.searchId,
+    ],
   );
 
   const effectiveRadius =
@@ -441,6 +512,7 @@ export function App() {
               activeDishChipId={state.activeDishChipId}
               totalGroundedCount={totalGroundedCount}
               onSelectDishChip={selectDishChip}
+              isHydratingPlaces={state.hydratingKeys.size > 0}
             />
           )}
 
@@ -453,6 +525,8 @@ export function App() {
               selectedPlaceId={selectedPlaceId}
               activeDishChipId={state.activeDishChipId}
               searchId={state.searchId}
+              hydratingKeys={state.hydratingKeys}
+              onHydrateKeys={requestHydration}
               onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'card')}
               showUnverified={showUnverified}
               onToggleUnverified={() => {
