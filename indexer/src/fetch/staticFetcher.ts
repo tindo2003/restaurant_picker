@@ -164,6 +164,7 @@ const SPA_SHELL_SIGNALS = [
   /id=["'](?:root|app|__next|__nuxt)["']/i,
   /window\.__INITIAL_STATE__/i,
   /menufy/i,
+  /mealkeyway|menusifu/i,
   /toasttab/i,
   /squareup|square\.site/i,
   /clover\.com/i,
@@ -172,11 +173,32 @@ const SPA_SHELL_SIGNALS = [
   /bentobox/i,
   /chownow/i,
   /popmenu/i,
+  /order\.online/i,
+  /spoton|spothopper/i,
+  /olo\.com/i,
+  /gloriafood/i,
+  /beyondmenu/i,
+  /upserve|touchbistro/i,
   /enable javascript to run this app/i,
 ];
 
+const UNHYDRATED_SPA_TEXT_SIGNALS = [
+  /COUNTRY_STATES_PROVINCE_TERRITORY/,
+  /ENABLE_ROUND_DISH_TAX/,
+  /IS_CHARGE_TAX/,
+  /enable javascript to run this app/i,
+  /you need to enable javascript/i,
+];
+
+export function looksLikeUnhydratedSpaText(text: string): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return true;
+  return UNHYDRATED_SPA_TEXT_SIGNALS.some((re) => re.test(trimmed));
+}
+
 export function htmlLooksLikeSpaShell(html: string, cleanText: string): boolean {
   if (cleanText.length < 300) return true;
+  if (looksLikeUnhydratedSpaText(cleanText)) return true;
   // Detect pages that render only boilerplate navigation with SPA markers and no prices
   const hasPrices = /\$\s*\d{1,3}(?:\.\d{2})?/.test(cleanText);
   if (!hasPrices && cleanText.length < 1500) {

@@ -82,7 +82,12 @@ import {
   runSerpApiBackfillStage,
   type FetchLike,
 } from './fetch/serpapiFallback.js';
-import { detectMediaKind, extractTextFromHtml } from './fetch/staticFetcher.js';
+import {
+  detectMediaKind,
+  extractTextFromHtml,
+  htmlLooksLikeSpaShell,
+  looksLikeUnhydratedSpaText,
+} from './fetch/staticFetcher.js';
 import {
   chunkMenuText,
   dedupeDishesAcrossSnapshots,
@@ -5189,3 +5194,203 @@ describe('R2 — Tier 2.5 Cloud Browser (BaseCloudBrowserProvider, BrightDataBro
     }
   });
 });
+
+describe('Issue #81: Deterministic POS/SPA menu capture', () => {
+  it('detects MealKeyway/Menusifu unhydrated i18n shells and additional POS SPA markers', () => {
+    const mealKeywayText =
+      'COUNTRY_STATES_PROVINCE_TERRITORY — Country-State/Province/Territory ENABLE_ROUND_DISH_TAX — Enable round dish tax IS_CHARGE_TAX — Tax charged ' +
+      'padding '.repeat(60);
+    assert.equal(looksLikeUnhydratedSpaText(mealKeywayText), true);
+    assert.equal(
+      htmlLooksLikeSpaShell(
+        '<html><head><meta name="menusifu-version" content="3.9.36.2"/></head><body></body></html>',
+        mealKeywayText,
+      ),
+      true,
+    );
+
+    const orderOnlineHtml =
+      '<html><body><script src="https://cdn.order.online/app.js"></script><div>Home About Contact</div></body></html>';
+    assert.equal(
+      htmlLooksLikeSpaShell(orderOnlineHtml, 'Home About Contact '.repeat(25)),
+      true,
+    );
+
+    const hydratedMenuText =
+      'Appetizers\nCrispy Pork Egg Rolls $8.50\nSpecial Beef Pho $16.95\n' +
+      'Grilled Lemongrass Pork Vermicelli Bowl with fresh herbs $17.50\n'.repeat(8);
+    assert.equal(looksLikeUnhydratedSpaText(hydratedMenuText), false);
+    assert.equal(
+      htmlLooksLikeSpaShell(
+        '<html><body><div id="root">menu</div></body></html>',
+        hydratedMenuText,
+      ),
+      false,
+    );
+  });
+
+  it('extractDishesFromJsonPayload extracts MealKeyway/Menusifu, Square Catalog, ToastTab, and explicit cents schemas', () => {
+    const mealKeywayPayload = {
+      subCategories: [
+        {
+          englishName: 'Signature Noodles',
+          saleItems: [
+            {
+              englishName: 'Braised Beef Noodle Soup',
+              salePrice: 16.5,
+              englishDescription: 'Slow-braised beef shank with hand-pulled wheat noodles',
+            },
+            {
+              enName: 'Dan Dan Noodles',
+              onlinePrice: '13.75',
+              enDescription: 'Sichuan chili oil sesame noodles with minced pork',
+            },
+          ],
+        },
+      ],
+    };
+    const mkLines = extractDishesFromJsonPayload(mealKeywayPayload);
+    assert.ok(mkLines.some((l) => l === '\n## Signature Noodles'));
+    assert.ok(mkLines.some((l) => l.includes('Braised Beef Noodle Soup — $16.50')));
+    assert.ok(mkLines.some((l) => l.includes('Dan Dan Noodles — $13.75')));
+
+    const squareCatalogPayload = {
+      objects: [
+        {
+          type: 'ITEM',
+          item_data: {
+            name: 'Matcha Einspanner Latte',
+            description: 'Ceremonial Uji matcha topped with sweet cream',
+            variations: [
+              {
+                item_variation_data: {
+                  price_money: { amount: 725, currency: 'USD' },
+                },
+              },
+            ],
+          },
+        },
+      ],
+    };
+    const sqLines = extractDishesFromJsonPayload(squareCatalogPayload);
+    assert.ok(sqLines.some((l) => l.includes('Matcha Einspanner Latte — $7.25')));
+
+    const toastAndCentsPayload = {
+      menuGroups: [
+        {
+          displayName: 'Tacos & Sides',
+          menuItems: [
+            {
+              item_name: 'Birria Quesataco',
+              priceInfo: { price: 5.5 },
+              item_description: 'Crispy corn tortilla with slow-cooked beef birria',
+            },
+            {
+              dish_name: 'Extra Salsa Verde',
+              priceCents: 75,
+              short_description: 'Roasted tomatillo salsa side cup',
+            },
+            {
+              display_name: 'Carne Asada Burrito',
+              price_cents: 1495,
+              itemDescription: 'Chargrilled steak with rice, beans, and guacamole',
+            },
+          ],
+        },
+      ],
+    };
+    const toastLines = extractDishesFromJsonPayload(toastAndCentsPayload);
+    assert.ok(toastLines.some((l) => l === '\n## Tacos & Sides'));
+    assert.ok(toastLines.some((l) => l.includes('Birria Quesataco — $5.50')));
+    assert.ok(toastLines.some((l) => l.includes('Extra Salsa Verde — $0.75')));
+    assert.ok(toastLines.some((l) => l.includes('Carne Asada Burrito — $14.95')));
+  });
+
+  it('collectPageMenuOutcome waits for late SPA hydration, intercepts text/plain JSON, and dismisses modals before menu clicks', async () => {
+    const responseListeners: Array<(res: unknown) => Promise<void> | void> = [];
+    const clicked: string[] = [];
+    let domReadCount = 0;
+
+    const textPlainPosPayload = {
+      subCategories: [
+        {
+          englishName: 'Banh Mi',
+          saleItems: [
+            { englishName: 'Grilled Pork Banh Mi', salePrice: 9.5, englishDescription: 'House baguette with pickled daikon and carrot' },
+            { englishName: 'Special Combo Banh Mi', salePrice: 10.25, englishDescription: 'Vietnamese cold cuts with house pate' },
+            { englishName: 'Lemongrass Chicken Banh Mi', salePrice: 9.75, englishDescription: 'Chargrilled lemongrass chicken thigh' },
+            { englishName: 'Crispy Tofu Banh Mi', salePrice: 9.25, englishDescription: 'Five-spice tofu with jalapeno and cilantro' },
+            { englishName: 'Vietnamese Iced Coffee', salePrice: 5.5, englishDescription: 'Dark roast phin coffee with condensed milk' },
+          ],
+        },
+      ],
+    };
+
+    const hydratedDom =
+      'Banh Mi House\n' +
+      'Grilled Pork Banh Mi $9.50\n'.repeat(15);
+
+    const buttons = [
+      { label: 'Accept All' },
+      { label: 'Dine-In Menu' },
+      { label: 'Food' },
+    ];
+
+    const fakePage = {
+      context: () => ({ on: () => {}, off: () => {} }),
+      route: async () => {},
+      unroute: async () => {},
+      on: (ev: string, fn: (arg: unknown) => Promise<void> | void) => {
+        if (ev === 'response') responseListeners.push(fn);
+      },
+      off: () => {},
+      goto: async () => ({ status: () => 200, headers: () => ({}) }),
+      url: () => 'https://banhmihouseorder.example.com/',
+      waitForLoadState: async () => {},
+      waitForTimeout: async () => {
+        // Simulate late text/plain POS JSON response arriving during hydration wait
+        if (domReadCount === 1) {
+          for (const fn of responseListeners) {
+            await fn({
+              url: () => 'https://banhmihouseorder.example.com/api/menu',
+              headers: () => ({ 'content-type': 'text/plain; charset=utf-8' }),
+              text: async () => JSON.stringify(textPlainPosPayload),
+            });
+          }
+        }
+      },
+      content: async () => '<html><body><div>Banh Mi House</div></body></html>',
+      evaluate: async () => {
+        domReadCount++;
+        if (domReadCount === 1) {
+          return 'COUNTRY_STATES_PROVINCE_TERRITORY — ENABLE_ROUND_DISH_TAX';
+        }
+        return hydratedDom;
+      },
+      locator: () => ({
+        count: async () => buttons.length,
+        nth: (i: number) => ({
+          isVisible: async () => true,
+          innerText: async () => buttons[i].label,
+          getAttribute: async () => null,
+          click: async () => {
+            clicked.push(buttons[i].label);
+          },
+        }),
+      }),
+    } as unknown as Page;
+
+    const outcome = await collectPageMenuOutcome(
+      fakePage,
+      'https://banhmihouseorder.example.com/',
+      { settleMs: 0, spaHydrationWaitMs: 1000, skipSsrfCheck: true },
+    );
+
+    assert.match(outcome.interceptedMenuJsonText, /Grilled Pork Banh Mi — \$9\.50/);
+    assert.match(outcome.renderedText, /Grilled Pork Banh Mi \$9\.50/);
+    assert.equal(clicked[0], 'Accept All');
+    assert.ok(clicked.includes('Dine-In Menu'));
+    assert.ok(clicked.includes('Food'));
+  });
+});
+
