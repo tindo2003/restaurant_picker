@@ -7,6 +7,8 @@ import {
 } from '../utils/placesHydration';
 import { RestaurantCard } from './RestaurantCard';
 
+const SKELETON_CARD_COUNT = 4;
+
 interface ResultListProps {
   verified: VerifiedRestaurant[];
   similar: VerifiedRestaurant[];
@@ -22,6 +24,8 @@ interface ResultListProps {
   onToggleUnverified: () => void;
   hasMore: boolean;
   remainingUnchecked: number;
+  geocoding?: boolean;
+  expanding?: boolean;
   loading: boolean;
   loadingMore: boolean;
   hasSearched: boolean;
@@ -50,6 +54,8 @@ export function ResultList({
   onToggleUnverified,
   hasMore,
   remainingUnchecked,
+  geocoding = false,
+  expanding = false,
   loading,
   loadingMore,
   hasSearched,
@@ -64,6 +70,7 @@ export function ResultList({
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
   const showSimilarSection = similar.length > 0;
+  const isInitialLoading = geocoding || expanding || loading;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<ScrollArmedHydrationController | null>(null);
@@ -120,6 +127,46 @@ export function ResultList({
     return cb;
   }, []);
 
+  if (isInitialLoading && verified.length === 0 && similar.length === 0) {
+    return (
+      <div
+        className="clippings-grid"
+        role="status"
+        aria-busy="true"
+        aria-label="Loading restaurant matches"
+      >
+        {Array.from({ length: SKELETON_CARD_COUNT }, (_, idx) => (
+          <article
+            key={idx}
+            className="clipping clipping-skeleton"
+            aria-hidden="true"
+          >
+            <div className="skeleton-band">
+              <span className="skeleton-bar skeleton-bar--title" />
+              <span className="skeleton-bar skeleton-bar--price" />
+            </div>
+            <div className="clipping-body">
+              <div className="place-row">
+                <span className="skeleton-bar skeleton-bar--place" />
+                <span className="skeleton-bar skeleton-bar--dist" />
+              </div>
+              <div className="skeleton-meta-row">
+                <span className="skeleton-bar skeleton-bar--meta" />
+                <span className="skeleton-bar skeleton-bar--meta-short" />
+              </div>
+              <span className="skeleton-bar skeleton-bar--line" />
+              <span className="skeleton-bar skeleton-bar--line-short" />
+              <div className="clipping-foot">
+                <span className="skeleton-bar skeleton-bar--stamp" />
+                <span className="skeleton-bar skeleton-bar--link" />
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    );
+  }
+
   if (!hasSearched) {
     return (
       <div className="empty-state">
@@ -134,7 +181,7 @@ export function ResultList({
     );
   }
 
-  if (!loading && expansion?.queryType === 'non_food') {
+  if (!isInitialLoading && expansion?.queryType === 'non_food') {
     return (
       <div className="empty-state">
         <h2>That doesn&apos;t look like a food search</h2>
@@ -146,7 +193,7 @@ export function ResultList({
     );
   }
 
-  if (!loading && verified.length === 0 && similar.length === 0) {
+  if (!isInitialLoading && verified.length === 0 && similar.length === 0) {
     return (
       <div className="status-stack" ref={containerRef}>
         {isFilterEmpty ? (

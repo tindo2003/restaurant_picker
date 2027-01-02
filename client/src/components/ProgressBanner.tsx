@@ -1,4 +1,4 @@
-import { Check, Compass, Info, Moon, RefreshCw, Search } from 'lucide-react';
+import { Check, Compass, Info, Moon, RefreshCw, Search, X } from 'lucide-react';
 import type { DishExpansion } from '../../../shared/types';
 import type { VibePickerState, WidenNotice } from '../hooks/useDishSearch';
 import { formatWidenNoticeText } from '../utils/radiusSync';
@@ -16,6 +16,7 @@ interface ProgressBannerProps {
   checked: number;
   total: number;
   error: string | null;
+  onCancel?: () => void;
   isLocationError?: boolean;
   onFocusLocation?: () => void;
   onResetBayAreaLocation?: () => void;
@@ -39,6 +40,7 @@ export function ProgressBanner({
   checked,
   total,
   error,
+  onCancel,
   isLocationError = false,
   onFocusLocation,
   onResetBayAreaLocation,
@@ -52,9 +54,11 @@ export function ProgressBanner({
   const pct =
     !geocoding && total > 0
       ? Math.min(100, Math.round((checked / total) * 100))
-      : geocoding || expanding || loading
-        ? 18
-        : 0;
+      : geocoding
+        ? 12
+        : expanding || loading
+          ? 18
+          : 0;
 
   return (
     <div className="status-stack">
@@ -214,11 +218,24 @@ export function ProgressBanner({
                     ? 'Matching your craving to nearby dishes…'
                     : 'Checking nearby restaurant menus')}
             </span>
-            {!geocoding && !expanding && total > 0 && (
-              <span>
-                {checked} of {total} checked
-              </span>
-            )}
+            <div className="progress-row-right">
+              {!geocoding && !expanding && total > 0 && (
+                <span>
+                  {checked} of {total} checked
+                </span>
+              )}
+              {onCancel && (
+                <button
+                  id="cancel-search-btn"
+                  type="button"
+                  className="progress-cancel-btn"
+                  onClick={onCancel}
+                >
+                  <X size={13} aria-hidden="true" />
+                  Cancel
+                </button>
+              )}
+            </div>
           </div>
           <div className="progress-track">
             <div className="progress-fill" style={{ width: `${pct}%` }} />

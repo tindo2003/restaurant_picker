@@ -115,6 +115,49 @@ const INITIAL_STATE: DishSearchState = {
   lastHydrationSync: null,
 };
 
+export interface CancelSearchOptions {
+  clearResults?: boolean;
+}
+
+export function applyCancelSearchState(
+  prev: DishSearchState,
+  options?: CancelSearchOptions,
+): DishSearchState {
+  if (options?.clearResults) {
+    return {
+      ...prev,
+      searchId: null,
+      expanding: false,
+      loading: false,
+      loadingMore: false,
+      error: null,
+      expansion: null,
+      vibePicker: null,
+      searchSource: null,
+      groundedChips: [],
+      activeDishChipId: null,
+      statusMessage: '',
+      checked: 0,
+      total: 0,
+      widenNotice: null,
+      restaurants: [],
+      stats: null,
+      hasMore: false,
+      nextOffset: 0,
+    };
+  }
+  if (!prev.expanding && !prev.loading && !prev.loadingMore && !prev.statusMessage) {
+    return prev;
+  }
+  return {
+    ...prev,
+    expanding: false,
+    loading: false,
+    loadingMore: false,
+    statusMessage: '',
+  };
+}
+
 const MAX_SELECTED_DISHES = 3;
 
 function createEphemeralId(): string {
@@ -165,6 +208,7 @@ export function useDishSearch(
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
   const pendingVibeSearchIdRef = useRef<string | null>(null);
+  const pendingChipIdRef = useRef<string | null>(null);
   const onHydrationSelectionSyncRef = useRef(options?.onHydrationSelectionSync);
   onHydrationSelectionSyncRef.current = options?.onHydrationSelectionSync;
   const lastConsumedSyncRevRef = useRef(0);
@@ -346,6 +390,7 @@ export function useDishSearch(
         offset?: number;
         append?: boolean;
         searchId?: string;
+        initialChipId?: string | null;
         initialMockMode?: boolean | null;
       } = {},
     ) => {
@@ -365,6 +410,9 @@ export function useDishSearch(
           : createClientSearchId());
       activeSearchIdRef.current = searchId;
       pendingVibeSearchIdRef.current = null;
+      if (!append) {
+        pendingChipIdRef.current = options.initialChipId ?? null;
+      }
 
       const labelText =
         params.dishes && params.dishes.length > 0
@@ -442,13 +490,19 @@ export function useDishSearch(
                 searchSource: event.searchSource ?? prev.searchSource,
               }));
               break;
-            case 'chips':
+            case 'chips': {
+              const desiredChipId = pendingChipIdRef.current;
+              pendingChipIdRef.current = null;
+              const matchedChip = desiredChipId
+                ? event.chips.find((c) => c.id === desiredChipId) ?? null
+                : null;
               setState((prev) => ({
                 ...prev,
                 groundedChips: event.chips,
-                activeDishChipId: null,
+                activeDishChipId: matchedChip ? matchedChip.id : null,
               }));
               break;
+            }
             case 'status':
               setState((prev) => ({
                 ...prev,
@@ -573,7 +627,11 @@ export function useDishSearch(
   const search = useCallback(
     async (
       params: ActiveSearchParams,
-      options: { refreshExpand?: boolean; searchId?: string } = {},
+      options: {
+        refreshExpand?: boolean;
+        searchId?: string;
+        initialChipId?: string | null;
+      } = {},
     ) => {
       if (pendingVibeSearchIdRef.current && !options.refreshExpand) {
         trackClientEvent(
@@ -588,6 +646,7 @@ export function useDishSearch(
       lastParamsRef.current = params;
       const searchId = options.searchId ?? createClientSearchId();
       activeSearchIdRef.current = searchId;
+      pendingChipIdRef.current = options.initialChipId ?? null;
 
       const inLocalBounds =
         !options.refreshExpand &&
@@ -607,6 +666,7 @@ export function useDishSearch(
           offset: 0,
           append: false,
           searchId,
+          initialChipId: options.initialChipId ?? null,
         });
         return;
       }
@@ -752,6 +812,7 @@ export function useDishSearch(
           offset: 0,
           append: false,
           searchId: resolvedSearchId,
+          initialChipId: options.initialChipId ?? null,
           initialMockMode: data.mockMode,
         });
       } catch (err) {
@@ -764,6 +825,7 @@ export function useDishSearch(
           offset: 0,
           append: false,
           searchId,
+          initialChipId: options.initialChipId ?? null,
         });
       }
     },
@@ -817,6 +879,41 @@ export function useDishSearch(
     },
     [requestHydration],
   );
+
+  const setDishChip = useCallback((chipId: string | null) => {
+    setState((prev) => {
+      if (!chipId) {
+        return prev.activeDishChipId === null ? prev : { ...prev, activeDishChipId: null };
+      }
+      const matched = prev.groundedChips.find((c) => c.id === chipId) ?? null;
+      const nextId = matched ? matched.id : null;
+      return prev.activeDishChipId === nextId ? prev : { ...prev, activeDishChipId: nextId };
+    });
+  }, []);
+
+  const cancelSearch = useCallback(
+    (options?: CancelSearchOptions) => {
+      closeStream();
+      pendingChipIdRef.current = null;
+      if (options?.clearResults) {
+        pendingVibeSearchIdRef.current = null;
+      }
+      setState((prev) => applyCancelSearchState(prev, options));
+    },
+    [closeStream],
+  );
+
+  const resetSearch = useCallback(() => {
+    closeStream();
+    pendingChipIdRef.current = null;
+    pendingVibeSearchIdRef.current = null;
+    lastParamsRef.current = null;
+    activeSearchIdRef.current = null;
+    setState((prev) => ({
+      ...INITIAL_STATE,
+      mockMode: prev.mockMode,
+    }));
+  }, [closeStream]);
 
   const toggleVibeDish = useCallback((dish: string) => {
     setState((prev) => {
@@ -989,8 +1086,11 @@ export function useDishSearch(
   return {
     state,
     search,
+    cancelSearch,
+    resetSearch,
     clearResults,
     selectDishChip,
+    setDishChip,
     toggleVibeDish,
     confirmVibeSelection,
     searchVibeAsLiteral,

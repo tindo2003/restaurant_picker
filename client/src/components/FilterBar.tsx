@@ -1,4 +1,4 @@
-import { RefreshCw, RotateCcw } from 'lucide-react';
+import { Check, RefreshCw, RotateCcw, Share2 } from 'lucide-react';
 import type { WidenNotice } from '../hooks/useDishSearch';
 import {
   formatResultSummary,
@@ -26,6 +26,8 @@ interface FilterBarProps {
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
+  onShare?: () => void;
+  linkCopied?: boolean;
   groundedChips?: GroundedDishChipWithCount[];
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
@@ -50,6 +52,8 @@ export function FilterBar({
   onRefreshLive,
   loading,
   showRefresh,
+  onShare,
+  linkCopied = false,
   groundedChips = [],
   activeDishChipId = null,
   totalGroundedCount = 0,
@@ -86,6 +90,26 @@ export function FilterBar({
         </h2>
 
         <div className="filter-top-actions">
+          {onShare && (
+            <button
+              id="share-search-btn"
+              type="button"
+              className={`share-link-btn ${linkCopied ? 'copied' : ''}`}
+              onClick={onShare}
+              title="Copy shareable link to this search"
+            >
+              {linkCopied ? (
+                <Check size={13} aria-hidden="true" />
+              ) : (
+                <Share2 size={13} aria-hidden="true" />
+              )}
+              {linkCopied ? 'Link copied!' : 'Copy link'}
+            </button>
+          )}
+          <span className="sr-only" role="status" aria-live="polite">
+            {linkCopied ? 'Link copied to clipboard.' : ''}
+          </span>
+
           {hasActiveFilters && (
             <button
               id="reset-filters-btn"
@@ -107,7 +131,7 @@ export function FilterBar({
               disabled={loading}
               title="Search live web & Google Maps for additional spots and fresh menu checks"
             >
-              <RefreshCw size={13} className={loading ? 'spin' : ''} />
+              <RefreshCw size={13} className={loading ? 'spin' : ''} aria-hidden="true" />
               Check again live
             </button>
           )}
