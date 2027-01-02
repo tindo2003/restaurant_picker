@@ -1364,10 +1364,14 @@ export function App() {
         hasSearched={state.hasSearched}
       />
 
-      <div className="mobile-toggle-bar" role="group" aria-label="View mode">
+      <div className="mobile-toggle-bar" role="tablist" aria-label="View mode">
         <button
           type="button"
-          aria-pressed={mobileView === 'list'}
+          role="tab"
+          id="mobile-tab-dishes"
+          aria-selected={mobileView === 'list'}
+          aria-controls="results-section"
+          tabIndex={mobileView === 'list' ? 0 : -1}
           className={`mobile-tab-btn ${mobileView === 'list' ? 'active' : ''}`}
           onClick={() => {
             setMobileView('list');
@@ -1378,7 +1382,11 @@ export function App() {
         </button>
         <button
           type="button"
-          aria-pressed={mobileView === 'map'}
+          role="tab"
+          id="mobile-tab-map"
+          aria-selected={mobileView === 'map'}
+          aria-controls="bay-area-map"
+          tabIndex={mobileView === 'map' ? 0 : -1}
           className={`mobile-tab-btn ${mobileView === 'map' ? 'active' : ''}`}
           onClick={() => {
             setMobileView('map');
@@ -1390,7 +1398,13 @@ export function App() {
       </div>
 
       <main className={`zine-ledger mobile-show-${mobileView}`}>
-        <aside className="map-side" aria-label="Restaurant map">
+        <aside
+          className="map-side"
+          aria-label="Restaurant map"
+          role="tabpanel"
+          id="mobile-panel-map"
+          aria-labelledby="mobile-tab-map"
+        >
           <MapView
             centerLat={committedLocation.lat}
             centerLng={committedLocation.lng}
@@ -1399,6 +1413,7 @@ export function App() {
             restaurants={mapRestaurants}
             selectedPlaceId={selectedPlaceId}
             onSelectPlace={(placeId) => handleSelectPlaceFromSource(placeId, 'map_pin')}
+            onDismissPopup={() => setSelectedPlaceId(null)}
             mobileView={mobileView}
           />
         </aside>
@@ -1408,6 +1423,8 @@ export function App() {
           tabIndex={-1}
           className="clippings-side"
           aria-label="Verified dish matches"
+          role="tabpanel"
+          aria-labelledby="mobile-tab-dishes"
         >
           <ProgressBanner
             expansion={state.expansion}

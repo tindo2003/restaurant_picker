@@ -523,6 +523,9 @@ describe('classifyCardLink', () => {
     expect(
       classifyCardLink('https://phospot.example.com/images/food-hero.jpg'),
     ).toMatchObject({ label: 'Website', kind: 'website' });
+    expect(
+      classifyCardLink('http://houseofphomenu.com/menu3.jpg'),
+    ).toMatchObject({ label: 'Menu', kind: 'menu' });
   });
 
   it('returns null for Google Maps URLs, invalid schemes, and exact Maps duplicates', () => {
