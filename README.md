@@ -2,7 +2,7 @@
 
 A single-page web app for finding Bay Area restaurants that actually serve a **specific dish** (like *súp cua*, *bún bò huế*, *khao soi*, or *xiao long bao*), a **broad cuisine**, or a **descriptive dish vibe** (like *"something noodle soup and spicy"*) within a straight-line radius ($N$ miles).
 
-- **Live HTTPS App (AWS EC2):** https://dishmap-50-112-93-136.sslip.io
+- **Live HTTPS App (AWS EC2):** https://onthemenu.dev
 - **Engineering Case Study & Benchmarks:** See [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md)
 - **Architecture & Roadmap:** See [docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md) & [indexer/IMPLEMENTATION_PLAN.md](./indexer/IMPLEMENTATION_PLAN.md)
 
@@ -80,7 +80,7 @@ The live app runs on a single Ubuntu 24.04 ARM64 EC2 instance in `us-west-2` wit
 - **Instance:** `i-097c6f8a89623e58b` (`t4g.small`, 16 GB `gp3`, IMDSv2 required)
 - **Elastic IP:** `50.112.93.136` (`eipalloc-05e9d24c8769d6bd0`)
 - **Security Group:** `sg-0823f929130159865` (`dishmap-sg`, TCP `80` & `443` open, SSH `22` closed)
-- **Reverse Proxy & TLS:** Caddy ([deploy/Caddyfile](./deploy/Caddyfile)) with automatic Let's Encrypt HTTPS (`https://dishmap-50-112-93-136.sslip.io`) and `flush_interval -1` for unbuffered SSE streaming.
+- **Reverse Proxy & TLS:** Caddy ([deploy/Caddyfile](./deploy/Caddyfile)) with automatic Let's Encrypt HTTPS (`https://onthemenu.dev`) and `flush_interval -1` for unbuffered SSE streaming.
 - **Process Manager:** `systemd` ([deploy/dishmap.service](./deploy/dishmap.service)) serving the built SPA and API on `127.0.0.1:3001`, backed by SQLite at `/opt/dishmap/data/cache.db`.
 - **Redeploy Helper:** [deploy/ec2-redeploy.sh](./deploy/ec2-redeploy.sh) (also includes [deploy/nginx-dishmap.conf](./deploy/nginx-dishmap.conf) if you ever prefer Nginx).
 - **Operations & Runbooks:** [docs/TIER0_LATENCY_AND_PLACES_COST.md](./docs/TIER0_LATENCY_AND_PLACES_COST.md) · [docs/MULTI_SHARD_OPERATIONS.md](./docs/MULTI_SHARD_OPERATIONS.md) · [docs/TELEMETRY_ADMIN_GUIDE.md](./docs/TELEMETRY_ADMIN_GUIDE.md) · [docs/EVAL_FAILURE_RUNBOOK.md](./docs/EVAL_FAILURE_RUNBOOK.md) · [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md).

@@ -8,7 +8,7 @@ on:
       base_url:
         description: 'Target DishMap base URL to probe'
         required: false
-        default: 'https://dishmap-50-112-93-136.sslip.io'
+        default: 'https://onthemenu.dev'
 
 permissions:
   contents: read
@@ -40,7 +40,7 @@ jobs:
         id: canary
         continue-on-error: true
         env:
-          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
+          TARGET: ${{ inputs.base_url || 'https://onthemenu.dev' }}
         run: |
           npm run eval:canary -- --base-url "$TARGET" --step-summary
 
@@ -48,7 +48,7 @@ jobs:
         if: steps.canary.outcome == 'failure'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TARGET: ${{ inputs.base_url || 'https://dishmap-50-112-93-136.sslip.io' }}
+          TARGET: ${{ inputs.base_url || 'https://onthemenu.dev' }}
         run: |
           RUN_URL="${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
           BODY="DishMap 6-hourly live canary FAILED against ${TARGET}. Inspect probe output: ${RUN_URL}"

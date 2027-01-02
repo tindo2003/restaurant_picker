@@ -345,7 +345,7 @@ export async function runLiveCanary(options: {
 }
 
 function parseArgs(argv: string[]) {
-  let baseUrl = process.env.DISHMAP_CANARY_URL ?? 'https://dishmap-50-112-93-136.sslip.io';
+  let baseUrl = process.env.DISHMAP_CANARY_URL ?? 'https://onthemenu.dev';
   let timeoutMs = 20_000;
   let appendHistoryPath: string | null = null;
   const stepSummary = argv.includes('--step-summary');
