@@ -2689,6 +2689,7 @@ export class LocalMenuIndex {
     ): Promise<{
       dedupedPool: LocalMatchedRestaurant[];
       dietaryRankByRestKey: Map<string, number>;
+      modifierRankByRestKey: Map<string, number>;
       totalDishesMatched: number;
       stageBMetrics: Parameters<typeof recordStageBMetrics>[0] | null;
     }> => {
