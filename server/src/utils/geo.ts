@@ -32,24 +32,35 @@ export function circleToBoundingBox(
   lng: number,
   radiusMiles: number,
   padFactor = 1.05,
+  minRadiusMiles = 0.5,
 ): GeoBoundingBox {
+  const safeLat = Number.isFinite(lat) ? Math.max(-89.9, Math.min(89.9, lat)) : 0;
+  const safeLng = Number.isFinite(lng) ? Math.max(-179.9, Math.min(179.9, lng)) : 0;
+  const effectiveMin = Number.isFinite(minRadiusMiles)
+    ? Math.max(0, minRadiusMiles)
+    : 0.5;
   const safeRadius =
     Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
   const safePad =
     Number.isFinite(padFactor) && padFactor > 0 ? padFactor : 1.05;
-  const paddedMiles = Math.max(0.5, safeRadius) * safePad;
+  const paddedMiles = Math.max(effectiveMin, safeRadius) * safePad;
   const latDelta = paddedMiles / 69.0548;
-  const cosLat = Math.max(0.1, Math.cos((lat * Math.PI) / 180));
+  const cosLat = Math.max(0.1, Math.cos((safeLat * Math.PI) / 180));
   const lngDelta = paddedMiles / (69.172 * cosLat);
+
+  const clampLat = (v: number): number =>
+    Math.max(-89.9, Math.min(89.9, Number(v.toFixed(6)))) || 0;
+  const clampLng = (v: number): number =>
+    Math.max(-179.9, Math.min(179.9, Number(v.toFixed(6)))) || 0;
 
   return {
     low: {
-      latitude: Math.max(-89.9, Number((lat - latDelta).toFixed(6))),
-      longitude: Math.max(-179.9, Number((lng - lngDelta).toFixed(6))),
+      latitude: clampLat(safeLat - latDelta),
+      longitude: clampLng(safeLng - lngDelta),
     },
     high: {
-      latitude: Math.min(89.9, Number((lat + latDelta).toFixed(6))),
-      longitude: Math.min(179.9, Number((lng + lngDelta).toFixed(6))),
+      latitude: clampLat(safeLat + latDelta),
+      longitude: clampLng(safeLng + lngDelta),
     },
   };
 }

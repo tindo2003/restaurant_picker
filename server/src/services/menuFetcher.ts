@@ -286,6 +286,114 @@ export function htmlToCleanText(html: string): {
   return { text, menuLinks, menuImages };
 }
 
+function extractCharsetFromHeader(contentType?: string | null): string | null {
+  if (!contentType) return null;
+  const m = contentType.match(/charset\s*=\s*["']?([^"';\s]+)/i);
+  return m?.[1]?.trim() || null;
+}
+
+function extractCharsetsFromHtmlMeta(bytes: Uint8Array): string[] {
+  const headLen = Math.min(bytes.byteLength, 2048);
+  let head = '';
+  for (let i = 0; i < headLen; i++) {
+    head += String.fromCharCode(bytes[i]);
+  }
+
+  const charsets: string[] = [];
+  const metaTagRegex = /<meta\b([^>]*)>/gi;
+  const attrRegex =
+    /([a-zA-Z_:][a-zA-Z0-9_.:-]*)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/g;
+
+  for (const tagMatch of head.matchAll(metaTagRegex)) {
+    const attrSource = tagMatch[1] ?? '';
+    const attrs: Record<string, string> = {};
+    for (const attrMatch of attrSource.matchAll(attrRegex)) {
+      const key = attrMatch[1].toLowerCase();
+      const val = attrMatch[2] ?? attrMatch[3] ?? attrMatch[4] ?? '';
+      if (!(key in attrs)) {
+        attrs[key] = val;
+      }
+    }
+
+    if (attrs['charset']) {
+      const m = attrs['charset'].trim().match(/^([a-zA-Z0-9._-]+)/);
+      if (m?.[1]) {
+        charsets.push(m[1]);
+        continue;
+      }
+    }
+
+    if (
+      attrs['http-equiv']?.trim().toLowerCase() === 'content-type' &&
+      attrs['content']
+    ) {
+      const m = attrs['content'].match(/charset\s*=\s*["']?\s*([a-zA-Z0-9._-]+)/i);
+      if (m?.[1]) {
+        charsets.push(m[1]);
+      }
+    }
+  }
+
+  return charsets;
+}
+
+function detectBomCharset(bytes: Uint8Array): string | null {
+  if (
+    bytes.byteLength >= 3 &&
+    bytes[0] === 0xef &&
+    bytes[1] === 0xbb &&
+    bytes[2] === 0xbf
+  ) {
+    return 'utf-8';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+    return 'utf-16le';
+  }
+  if (bytes.byteLength >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+    return 'utf-16be';
+  }
+  return null;
+}
+
+/**
+ * Decodes an HTML byte buffer using the byte-order mark, HTTP `Content-Type`
+ * header, or `<meta charset>` / `<meta http-equiv="Content-Type">` tag in
+ * priority order, falling through invalid/unsupported labels and defaulting
+ * gracefully to UTF-8.
+ */
+export function decodeHtmlBuffer(
+  buffer: Buffer | Uint8Array,
+  contentType?: string | null,
+): string {
+  const bytes =
+    buffer instanceof Uint8Array
+      ? new Uint8Array(buffer.buffer, buffer.byteOffset, buffer.byteLength)
+      : new Uint8Array(buffer);
+
+  const tryDecode = (label: string | null | undefined): string | null => {
+    const normalized = label?.trim().toLowerCase();
+    if (!normalized) return null;
+    try {
+      return new TextDecoder(normalized, { fatal: false }).decode(bytes);
+    } catch {
+      return null;
+    }
+  };
+
+  const byBom = tryDecode(detectBomCharset(bytes));
+  if (byBom !== null) return byBom;
+
+  const byHeader = tryDecode(extractCharsetFromHeader(contentType));
+  if (byHeader !== null) return byHeader;
+
+  for (const metaCharset of extractCharsetsFromHtmlMeta(bytes)) {
+    const byMeta = tryDecode(metaCharset);
+    if (byMeta !== null) return byMeta;
+  }
+
+  return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+}
+
 function resolveUrl(base: string, candidate: string): string | null {
   try {
     const u = new URL(candidate, base);
@@ -420,7 +528,7 @@ export async function fetchRestaurantMenu(
     return handlePdfBuffer(root.buffer, root.finalUrl);
   }
 
-  const html = root.buffer.toString('utf8');
+  const html = decodeHtmlBuffer(root.buffer, root.contentType);
   const { text: homeText, menuLinks, menuImages } = htmlToCleanText(html);
 
   const combinedTextParts: string[] = [];
@@ -458,7 +566,9 @@ export async function fetchRestaurantMenu(
         }
       }
     } else if (sub.contentType.includes('text/html')) {
-      const parsed = htmlToCleanText(sub.buffer.toString('utf8'));
+      const parsed = htmlToCleanText(
+        decodeHtmlBuffer(sub.buffer, sub.contentType),
+      );
       if (parsed.text.length > 80) {
         combinedTextParts.push(parsed.text.slice(0, 25000));
         if (!hasSubPageUrl) {

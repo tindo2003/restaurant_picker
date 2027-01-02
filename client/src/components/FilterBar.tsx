@@ -26,6 +26,7 @@ interface FilterBarProps {
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
   onSelectDishChip?: (chipId: string | null) => void;
+  isHydratingPlaces?: boolean;
 }
 
 export function FilterBar({
@@ -41,6 +42,7 @@ export function FilterBar({
   activeDishChipId = null,
   totalGroundedCount = 0,
   onSelectDishChip,
+  isHydratingPlaces = false,
 }: FilterBarProps) {
   return (
     <section className="filter-bar" aria-label="Result filters">
@@ -50,6 +52,15 @@ export function FilterBar({
           <span className="result-submeta">
             {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
           </span>
+          {isHydratingPlaces && (
+            <span
+              className="filter-hydrating-indicator"
+              role="status"
+              aria-live="polite"
+            >
+              Checking hours &amp; ratings…
+            </span>
+          )}
         </h2>
 
         {showRefresh && (

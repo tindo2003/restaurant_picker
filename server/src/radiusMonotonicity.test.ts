@@ -807,11 +807,11 @@ describe('Issue 6 — Backend Radius Monotonicity & Frontend Radius Sync', () =>
       expect(done2).toBeDefined();
       expect(done25).toBeDefined();
 
-      // 2 mi widened to 10 mi and backfilled: 2 local + 2 live = 4 confirmed
+      // 2 mi widened (L7b collapses live backfill to 15 mi after Tier 0 exhausts 15 mi): 2 local + 3 live = 5 confirmed
       expect(done2!.requestedRadiusMiles).toBe(2);
-      expect(done2!.effectiveRadiusMiles).toBe(10);
+      expect(done2!.effectiveRadiusMiles).toBe(15);
       expect(done2!.widened).toBe(true);
-      expect(done2!.stats.confirmedCount).toBe(4);
+      expect(done2!.stats.confirmedCount).toBe(5);
 
       // 25 mi MUST NOT drop below 2 mi due to the >= 3 Keep-and-Backfill cliff!
       expect(done25!.requestedRadiusMiles).toBe(25);
@@ -1656,7 +1656,7 @@ describe('Issue 6 — Backend Radius Monotonicity & Frontend Radius Sync', () =>
     const events: SearchSSEEvent[] = [];
     await runDishSearchStream(
       {
-        query: 'iphone 16 charger', // deterministic non-food fast path
+        query: '12345', // deterministic offline non-food fast path (zero LLM calls)
         ...SAN_JOSE,
         radiusMiles: Number.NaN,
         refresh: false,
