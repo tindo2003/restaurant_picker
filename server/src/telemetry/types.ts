@@ -109,6 +109,13 @@ export interface SearchRunEvent {
   errorMessage: string | null;
 }
 
+export interface SearchRunHydrateDeltaEvent {
+  searchId: string;
+  estCostUsdDelta: number;
+  placesReconcileCallsDelta: number;
+  placesDetailsCallsDelta: number;
+}
+
 export interface PipelineSpanEvent {
   searchId: string;
   sourceApp: TelemetrySourceApp;
@@ -170,6 +177,7 @@ export interface TelemetryBackupResult {
 
 export interface TelemetrySink {
   recordSearchRun(event: SearchRunEvent): void;
+  recordSearchRunHydrateDelta(event: SearchRunHydrateDeltaEvent): void;
   recordSpan(event: PipelineSpanEvent): void;
   recordApiUsage(event: ApiUsageEvent): void;
   recordClientEvent(event: ClientEventRecord): void;

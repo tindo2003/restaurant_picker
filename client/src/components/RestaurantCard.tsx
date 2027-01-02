@@ -1,6 +1,17 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
+import {
+  cleanCardText,
+  cleanDishTitleAndPrice,
+  cleanProofSnippet,
+  normalizeDishKey,
+} from '../../../shared/cardFormat';
+import { resolveRestaurantOpenState } from '../../../shared/hours';
 import type { VerifiedRestaurant } from '../../../shared/types';
+import {
+  resolveCardMapsLink,
+  resolveCardSourceLink,
+} from '../../../shared/cardLinks';
 import { trackClientEvent } from '../telemetry/telemetry';
 
 interface RestaurantCardProps {
@@ -10,6 +21,9 @@ interface RestaurantCardProps {
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
+  nowMs?: number;
+  isHydrating?: boolean;
+  cardRef?: (el: HTMLElement | null) => void;
   onSelect: (placeId: string) => void;
 }
 
@@ -39,19 +53,10 @@ function sendClickBeacon(payload: {
   }
 }
 
-function normalizeDishLabel(text: string): string {
-  return text
-    .normalize('NFD')
-    .replace(/[\u0300-\u036f]/g, '')
-    .replace(/đ/g, 'd')
-    .replace(/Đ/g, 'd')
-    .toLowerCase()
-    .replace(/\s+/g, ' ')
-    .trim();
-}
-
 function formatDisplayAddress(address: string): string {
-  return address.replace(/,\s*(?:USA|United States)\s*$/i, '').trim();
+  return cleanCardText(address)
+    .replace(/,\s*(?:USA|United States)\s*$/i, '')
+    .trim();
 }
 
 function isBoilerplateIndexSnippet(snippet: string | null | undefined): boolean {
@@ -121,10 +126,14 @@ export function RestaurantCard({
   selected,
   modifiers,
   activeDishChipId = null,
+  nowMs,
+  isHydrating = false,
+  cardRef,
   onSelect,
 }: RestaurantCardProps) {
   const [showExtraDishes, setShowExtraDishes] = useState(false);
   const { evidence } = restaurant;
+  const openState = resolveRestaurantOpenState(restaurant, nowMs);
   const matchedDishes = restaurant.matchedDishes ?? [];
 
   // When a Choice C3 dish chip is active, surface that restaurant's matching item in the top dish band
@@ -135,17 +144,38 @@ export function RestaurantCard({
           : undefined) ?? matchedDishes[0]
       : null;
 
-  // Deduplicate extra dishes against the primary dish and each other by normalized display name
+  const cleanedCuisineLabel =
+    cleanCardText(restaurant.cuisineLabel) || restaurant.cuisineLabel;
+  const cleanedRestaurantName =
+    cleanCardText(restaurant.name) || restaurant.name;
+
+  const cleanedPrimary = primaryDish
+    ? cleanDishTitleAndPrice(primaryDish.name, primaryDish.price)
+    : null;
+
+  // Deduplicate extra dishes against the primary dish and each other by cleaned normalized display name
   const extraDishes = (() => {
-    if (!primaryDish) return [];
-    const seenNames = new Set<string>([normalizeDishLabel(primaryDish.name)]);
-    const deduped: typeof matchedDishes = [];
+    if (!primaryDish || !cleanedPrimary) return [];
+    const seenNames = new Set<string>(
+      [normalizeDishKey(cleanedPrimary.title)].filter(Boolean),
+    );
+    const deduped: Array<{
+      dishId: number;
+      title: string;
+      price: string | null;
+    }> = [];
     for (const dish of matchedDishes) {
       if (dish.dishId === primaryDish.dishId) continue;
-      const key = normalizeDishLabel(dish.name);
-      if (seenNames.has(key)) continue;
-      seenNames.add(key);
-      deduped.push(dish);
+      const cleaned = cleanDishTitleAndPrice(dish.name, dish.price);
+      const title = cleaned.title || cleanCardText(dish.name) || dish.name;
+      const key = normalizeDishKey(title);
+      if (key && seenNames.has(key)) continue;
+      if (key) seenNames.add(key);
+      deduped.push({
+        dishId: dish.dishId,
+        title,
+        price: cleaned.price,
+      });
       if (deduped.length >= 2) break;
     }
     return deduped;
@@ -160,28 +190,34 @@ export function RestaurantCard({
           ? 'Similar dish'
           : 'Unverified nearby';
 
-  const bandTitle =
+  const cleanedBand =
     evidence.tier === 'cuisine_only'
-      ? restaurant.cuisineLabel
-      : primaryDish?.name || evidence.matchedItemName || restaurant.cuisineLabel;
+      ? { title: cleanedCuisineLabel, price: null }
+      : cleanDishTitleAndPrice(
+          primaryDish?.name || evidence.matchedItemName || cleanedCuisineLabel,
+          primaryDish?.price ?? evidence.price,
+        );
 
-  const bandPrice = (primaryDish?.price ?? evidence.price)?.trim() || null;
+  const bandTitle = cleanedBand.title || cleanedCuisineLabel;
+  const bandPrice = cleanedBand.price;
   const stackBandPrice = isLongPrice(bandPrice);
 
   const displayAddress = formatDisplayAddress(restaurant.address);
 
-  const proofText =
+  const rawProofText =
     primaryDish?.description?.trim() ||
     (evidence.tier !== 'cuisine_only' && !isBoilerplateIndexSnippet(evidence.snippet)
       ? evidence.snippet
       : null);
+  const proofText = cleanProofSnippet(rawProofText, 190);
 
-  const sourceLinkLabel =
-    evidence.sourceLabel === 'Menu Index'
-      ? 'Menu'
-      : evidence.sourceLabel || 'Menu';
+  const sourceLink = resolveCardSourceLink(restaurant, primaryDish);
+  const mapsUrl = resolveCardMapsLink(restaurant);
 
-  const emitOutboundClick = (target: 'maps' | 'menu') => {
+  const emitOutboundClick = (
+    target: 'maps' | 'menu',
+    meta?: { linkKind: string; linkLabel: string },
+  ) => {
     trackClientEvent(
       'outbound_click',
       {
@@ -190,6 +226,7 @@ export function RestaurantCard({
         tier: evidence.tier,
         placeId: restaurant.placeId,
         sourceType: evidence.sourceType,
+        ...(meta ? { linkKind: meta.linkKind, linkLabel: meta.linkLabel } : {}),
       },
       searchId,
     );
@@ -198,7 +235,7 @@ export function RestaurantCard({
         searchId,
         targetType: target,
         placeId: restaurant.placeId,
-        restaurantName: restaurant.name,
+        restaurantName: cleanedRestaurantName,
         dishName: bandTitle,
         tier: evidence.tier,
       });
@@ -207,7 +244,13 @@ export function RestaurantCard({
 
   return (
     <article
+      ref={cardRef}
       id={`card-${restaurant.placeId}`}
+      data-hydrate-key={
+        restaurant.placesHydrated === false
+          ? restaurant.indexerRestaurantKey
+          : undefined
+      }
       className={`clipping ${selected ? 'selected' : ''}`}
       onClick={() => onSelect(restaurant.placeId)}
     >
@@ -226,7 +269,7 @@ export function RestaurantCard({
 
       <div className="clipping-body">
         <div className="place-row">
-          <h4 className="place-title">{restaurant.name}</h4>
+          <h4 className="place-title">{cleanedRestaurantName}</h4>
           <span className="dist-badge">{restaurant.distanceMiles.toFixed(1)} mi</span>
         </div>
 
@@ -238,13 +281,19 @@ export function RestaurantCard({
             </span>
           )}
           {restaurant.priceLevel && <span>{restaurant.priceLevel}</span>}
-          {restaurant.isOpenNow !== null && (
-            <span className={restaurant.isOpenNow ? 'open-text' : 'closed-text'}>
-              {restaurant.isOpenNow ? 'Open now' : 'Closed'}
+          {openState.statusLabel && (
+            <span className={openState.isOpenNow ? 'open-text' : 'closed-text'}>
+              {openState.statusLabel}
             </span>
           )}
-          {restaurant.todayHours && (
-            <span className="place-hours">{restaurant.todayHours}</span>
+          {openState.hoursText && (
+            <span className="place-hours">{openState.hoursText}</span>
+          )}
+          {isHydrating && restaurant.placesHydrated === false && (
+            <span
+              className="meta-shimmer"
+              aria-label="Loading rating and hours"
+            />
           )}
         </div>
 
@@ -287,15 +336,15 @@ export function RestaurantCard({
 
             {showExtraDishes && (
               <ul className="matched-dishes-list" aria-label="More matching dishes">
-                {extraDishes.map((dish) => {
-                  const extraPrice = dish.price?.trim() || null;
+                {extraDishes.map((dish, idx) => {
+                  const extraPrice = dish.price;
                   const stackExtraPrice = isLongPrice(extraPrice);
                   return (
                     <li
-                      key={dish.dishId}
+                      key={`${dish.dishId}-${idx}`}
                       className={`matched-dish-item${stackExtraPrice ? ' matched-dish-item--stacked' : ''}`}
                     >
-                      <span className="matched-dish-name">{dish.name}</span>
+                      <span className="matched-dish-name">{dish.title}</span>
                       {extraPrice && (
                         <DishPrice
                           price={extraPrice}
@@ -315,33 +364,40 @@ export function RestaurantCard({
           <span className={`stamp ${evidence.tier}`}>{stampText}</span>
 
           <div className="links-set">
-            {(primaryDish?.sourceUrl || evidence.sourceUrl) &&
-              evidence.tier !== 'cuisine_only' && (
-                <a
-                  href={primaryDish?.sourceUrl || evidence.sourceUrl || '#'}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    emitOutboundClick('menu');
-                  }}
-                >
-                  <ExternalLink size={12} />
-                  {sourceLinkLabel}
-                </a>
-              )}
-            <a
-              href={restaurant.googleMapsUri}
-              target="_blank"
-              rel="noopener noreferrer"
-              onClick={(e) => {
-                e.stopPropagation();
-                emitOutboundClick('maps');
-              }}
-            >
-              <MapPin size={12} />
-              Maps
-            </a>
+            {sourceLink && (
+              <a
+                href={sourceLink.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  emitOutboundClick('menu', {
+                    linkKind: sourceLink.kind,
+                    linkLabel: sourceLink.label,
+                  });
+                }}
+              >
+                <ExternalLink size={12} />
+                {sourceLink.label}
+              </a>
+            )}
+            {mapsUrl && (
+              <a
+                href={mapsUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  emitOutboundClick('maps', {
+                    linkKind: 'maps',
+                    linkLabel: 'Maps',
+                  });
+                }}
+              >
+                <MapPin size={12} />
+                Maps
+              </a>
+            )}
           </div>
         </div>
       </div>

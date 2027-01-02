@@ -1,37 +1,54 @@
-import { Check, RefreshCw, Share2 } from 'lucide-react';
-import type { GroundedDishChip, PriceLevel } from '../../../shared/types';
+import { Check, RefreshCw, RotateCcw, Share2 } from 'lucide-react';
+import type { WidenNotice } from '../hooks/useDishSearch';
+import {
+  formatResultSummary,
+  normalizeDishChipId,
+  PRICE_TIERS,
+  type FilterState,
+  type GroundedDishChipWithCount,
+  type SortMode,
+} from '../utils/filterResults';
+import { formatFilterRadiusLabel } from '../utils/radiusSync';
 
-export type SortMode = 'best' | 'distance' | 'rating';
-
-export interface FilterState {
-  openNow: boolean;
-  confirmedOnly: boolean;
-  price: PriceLevel | 'all';
-  minRating: number;
-  sortBy: SortMode;
-}
+export type { FilterState, SortMode };
 
 interface FilterBarProps {
   filters: FilterState;
   onChange: (next: FilterState) => void;
+  onResetFilters: () => void;
   verifiedCount: number;
+  similarCount: number;
+  unfilteredVerifiedCount: number;
+  unfilteredSimilarCount: number;
+  activeFilterCount: number;
   effectiveRadiusMiles: number;
+  widenNotice?: WidenNotice | null;
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
   onShare?: () => void;
   linkCopied?: boolean;
-  groundedChips?: GroundedDishChip[];
+  groundedChips?: GroundedDishChipWithCount[];
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
-  onSelectDishChip?: (chipId: string | null) => void;
+  onSelectDishChip?: (
+    chipId: string | null,
+    options?: { filteredCount?: number },
+  ) => void;
+  isHydratingPlaces?: boolean;
 }
 
 export function FilterBar({
   filters,
   onChange,
+  onResetFilters,
   verifiedCount,
+  similarCount,
+  unfilteredVerifiedCount,
+  unfilteredSimilarCount,
+  activeFilterCount,
   effectiveRadiusMiles,
+  widenNotice = null,
   onRefreshLive,
   loading,
   showRefresh,
@@ -41,13 +58,35 @@ export function FilterBar({
   activeDishChipId = null,
   totalGroundedCount = 0,
   onSelectDishChip,
+  isHydratingPlaces = false,
 }: FilterBarProps) {
+  const hasActiveFilters = activeFilterCount > 0;
+  const normalizedActiveDishChipId = normalizeDishChipId(activeDishChipId);
+  const summaryText = formatResultSummary({
+    verifiedCount,
+    similarCount,
+    unfilteredVerifiedCount,
+    unfilteredSimilarCount,
+    hasActiveFilters,
+  });
+
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
         <h2 className="result-summary">
-          {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
-          <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
+          {summaryText}
+          <span className="result-submeta">
+            {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
+          </span>
+          {isHydratingPlaces && (
+            <span
+              className="filter-hydrating-indicator"
+              role="status"
+              aria-live="polite"
+            >
+              Checking hours &amp; ratings…
+            </span>
+          )}
         </h2>
 
         <div className="filter-top-actions">
@@ -70,6 +109,18 @@ export function FilterBar({
           <span className="sr-only" role="status" aria-live="polite">
             {linkCopied ? 'Link copied to clipboard.' : ''}
           </span>
+
+          {hasActiveFilters && (
+            <button
+              id="reset-filters-btn"
+              type="button"
+              className="filter-reset-btn"
+              onClick={onResetFilters}
+            >
+              <RotateCcw size={13} aria-hidden="true" />
+              Reset filters ({activeFilterCount})
+            </button>
+          )}
 
           {showRefresh && (
             <button
@@ -96,24 +147,38 @@ export function FilterBar({
           <span className="chip-caption">Dishes</span>
           <button
             type="button"
-            aria-pressed={activeDishChipId === null}
-            className={`zine-chip grounded-dish-chip ${activeDishChipId === null ? 'active' : ''}`}
-            onClick={() => onSelectDishChip(null)}
+            aria-pressed={normalizedActiveDishChipId === null}
+            className={`zine-chip grounded-dish-chip ${normalizedActiveDishChipId === null ? 'active' : ''}`}
+            onClick={() =>
+              onSelectDishChip(null, { filteredCount: totalGroundedCount })
+            }
           >
             All <span className="grounded-chip-count">({totalGroundedCount})</span>
           </button>
           {groundedChips.map((chip) => {
-            const isActive = activeDishChipId === chip.id;
+            const isActive = normalizedActiveDishChipId === chip.id;
+            const isZero = chip.filteredCount === 0;
+            const isDisabled = isZero && !isActive;
             return (
               <button
                 key={chip.id}
                 type="button"
                 aria-pressed={isActive}
-                className={`zine-chip grounded-dish-chip ${isActive ? 'active' : ''}`}
-                onClick={() => onSelectDishChip(chip.id)}
+                disabled={isDisabled}
+                title={
+                  isDisabled
+                    ? 'No spots match this dish with your current filters'
+                    : isZero && isActive
+                      ? 'No spots match with current filters — click to clear dish filter'
+                      : undefined
+                }
+                className={`zine-chip grounded-dish-chip ${isActive ? 'active' : ''} ${isZero ? 'is-zero' : ''}`}
+                onClick={() =>
+                  onSelectDishChip(chip.id, { filteredCount: chip.filteredCount })
+                }
               >
                 {chip.label}{' '}
-                <span className="grounded-chip-count">({chip.restaurantCount})</span>
+                <span className="grounded-chip-count">({chip.filteredCount})</span>
               </button>
             );
           })}
@@ -143,7 +208,7 @@ export function FilterBar({
           Open now
         </button>
 
-        {(['$', '$$', '$$$'] as const).map((tier) => (
+        {PRICE_TIERS.map((tier) => (
           <button
             key={tier}
             type="button"
