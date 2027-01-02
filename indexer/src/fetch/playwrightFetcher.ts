@@ -21,6 +21,7 @@ import {
   extractPdfLinks,
   selectMenuSubLinks,
 } from '../discover/menuLinks.js';
+import { looksLikeUnhydratedSpaText } from './staticFetcher.js';
 
 export interface PlaywrightFetchOutcome {
   finalUrl: string;
@@ -131,11 +132,102 @@ export async function closePlaywrightBrowser(): Promise<void> {
 
 /**
  * Heuristically extracts dish-like items from intercepted XHR/fetch JSON
- * payloads returned by Menufy, Toast, Square, Clover, BentoBox, Popmenu, ChowNow, etc.
+ * payloads returned by Menufy, MealKeyway/Menusifu, Toast, Square, Clover,
+ * BentoBox, Popmenu, ChowNow, etc.
  */
 export function extractDishesFromJsonPayload(payload: unknown): string[] {
   const lines: string[] = [];
   const visited = new Set<object>();
+
+  const formatDollars = (dollars: number): string =>
+    Number.isFinite(dollars) && dollars > 0 && dollars < 500
+      ? `$${dollars.toFixed(2)}`
+      : '';
+
+  const extractPriceString = (obj: Record<string, unknown>): string => {
+    // Explicit cents fields (e.g. priceCents / price_cents)
+    const explicitCents = obj.priceCents ?? obj.price_cents;
+    if (
+      typeof explicitCents === 'number' &&
+      Number.isFinite(explicitCents) &&
+      explicitCents > 0 &&
+      explicitCents < 50_000
+    ) {
+      return formatDollars(explicitCents / 100);
+    }
+
+    // Square Catalog item_variation_data.price_money or nested variations[0]
+    const variations = obj.variations;
+    if (Array.isArray(variations) && variations.length > 0) {
+      const firstVar = variations[0] as Record<string, unknown> | undefined;
+      const varData =
+        firstVar && typeof firstVar === 'object'
+          ? ((firstVar.item_variation_data ?? firstVar) as Record<string, unknown>)
+          : undefined;
+      const varPriceMoney = (varData?.price_money ?? varData?.priceMoney) as
+        | Record<string, unknown>
+        | undefined;
+      if (varPriceMoney && typeof varPriceMoney.amount === 'number') {
+        const s = formatDollars(varPriceMoney.amount / 100);
+        if (s) return s;
+      }
+    }
+
+    // ToastTab priceInfo.price or prices[0].price
+    const priceInfo = obj.priceInfo as Record<string, unknown> | undefined;
+    const pricesArr = obj.prices;
+    const firstPricesItem =
+      Array.isArray(pricesArr) && pricesArr.length > 0 && typeof pricesArr[0] === 'object'
+        ? (pricesArr[0] as Record<string, unknown>)
+        : undefined;
+
+    const rawPrice =
+      obj.price ??
+      obj.basePrice ??
+      obj.base_price ??
+      obj.salePrice ??
+      obj.sale_price ??
+      obj.onlinePrice ??
+      obj.online_price ??
+      obj.defaultPrice ??
+      obj.default_price ??
+      obj.minPrice ??
+      obj.min_price ??
+      obj.unitPrice ??
+      obj.unit_price ??
+      obj.priceMoney ??
+      obj.price_money ??
+      obj.displayPrice ??
+      obj.formattedPrice ??
+      priceInfo?.price ??
+      firstPricesItem?.price;
+
+    if (typeof rawPrice === 'number' && Number.isFinite(rawPrice) && rawPrice > 0) {
+      const dollars =
+        Number.isInteger(rawPrice) && rawPrice >= 100
+          ? rawPrice / 100
+          : rawPrice;
+      return formatDollars(dollars);
+    }
+    if (typeof rawPrice === 'string' && rawPrice.trim()) {
+      const trimmed = rawPrice.trim();
+      if (/^\d+(?:\.\d{1,2})?$/.test(trimmed)) {
+        return formatDollars(Number(trimmed));
+      }
+      return trimmed;
+    }
+    if (
+      rawPrice &&
+      typeof rawPrice === 'object' &&
+      typeof (rawPrice as Record<string, unknown>).amount === 'number'
+    ) {
+      const amt = (rawPrice as Record<string, unknown>).amount as number;
+      if (amt > 0 && amt < 50_000) {
+        return formatDollars(amt / 100);
+      }
+    }
+    return '';
+  };
 
   const walk = (node: unknown, currentSection = '', depth = 0): void => {
     if (depth > 12 || !node || typeof node !== 'object') return;
@@ -147,7 +239,13 @@ export function extractDishesFromJsonPayload(payload: unknown): string[] {
       return;
     }
 
-    const obj = node as Record<string, unknown>;
+    const rawObj = node as Record<string, unknown>;
+    // Unwrap Square Catalog `item_data` objects seamlessly
+    const obj =
+      rawObj.item_data && typeof rawObj.item_data === 'object' && !Array.isArray(rawObj.item_data)
+        ? (rawObj.item_data as Record<string, unknown>)
+        : rawObj;
+
     const nameCandidate =
       typeof obj.name === 'string'
         ? obj.name
@@ -155,17 +253,47 @@ export function extractDishesFromJsonPayload(payload: unknown): string[] {
           ? obj.title
           : typeof obj.itemName === 'string'
             ? obj.itemName
-            : typeof obj.dishName === 'string'
-              ? obj.dishName
-              : '';
+            : typeof obj.item_name === 'string'
+              ? obj.item_name
+              : typeof obj.dishName === 'string'
+                ? obj.dishName
+                : typeof obj.dish_name === 'string'
+                  ? obj.dish_name
+                  : typeof obj.displayName === 'string'
+                    ? obj.displayName
+                    : typeof obj.display_name === 'string'
+                      ? obj.display_name
+                      : typeof obj.englishName === 'string'
+                        ? obj.englishName
+                        : typeof obj.enName === 'string'
+                          ? obj.enName
+                          : typeof obj.en_name === 'string'
+                            ? obj.en_name
+                            : '';
 
     const childListKey = [
       'items',
       'menuItems',
       'menu_items',
+      'saleItems',
+      'sale_items',
+      'itemList',
+      'item_list',
+      'dishList',
+      'dish_list',
       'products',
       'dishes',
       'entries',
+      'goods',
+      'menuGroups',
+      'menu_groups',
+      'itemGroups',
+      'item_groups',
+      'subCategories',
+      'sub_categories',
+      'categories',
+      'sections',
+      'groups',
     ].find((k) => Array.isArray(obj[k]) && (obj[k] as unknown[]).length > 0);
 
     if (childListKey && nameCandidate.trim()) {
@@ -175,43 +303,24 @@ export function extractDishesFromJsonPayload(payload: unknown): string[] {
       return;
     }
 
-    const rawPrice =
-      obj.price ??
-      obj.basePrice ??
-      obj.base_price ??
-      obj.unitPrice ??
-      obj.priceMoney ??
-      obj.displayPrice ??
-      obj.formattedPrice;
-
     const desc =
       typeof obj.description === 'string'
         ? obj.description.trim()
         : typeof obj.shortDescription === 'string'
           ? obj.shortDescription.trim()
-          : '';
+          : typeof obj.short_description === 'string'
+            ? obj.short_description.trim()
+            : typeof obj.itemDescription === 'string'
+              ? obj.itemDescription.trim()
+              : typeof obj.item_description === 'string'
+                ? obj.item_description.trim()
+                : typeof obj.englishDescription === 'string'
+                  ? obj.englishDescription.trim()
+                  : typeof obj.enDescription === 'string'
+                    ? obj.enDescription.trim()
+                    : '';
 
-    let priceStr = '';
-    if (typeof rawPrice === 'number' && Number.isFinite(rawPrice) && rawPrice > 0) {
-      const dollars =
-        Number.isInteger(rawPrice) && rawPrice >= 100
-          ? rawPrice / 100
-          : rawPrice;
-      if (dollars > 0 && dollars < 500) {
-        priceStr = `$${dollars.toFixed(2)}`;
-      }
-    } else if (typeof rawPrice === 'string' && rawPrice.trim()) {
-      priceStr = rawPrice.trim();
-    } else if (
-      rawPrice &&
-      typeof rawPrice === 'object' &&
-      typeof (rawPrice as Record<string, unknown>).amount === 'number'
-    ) {
-      const amt = (rawPrice as Record<string, unknown>).amount as number;
-      if (amt > 0 && amt < 50_000) {
-        priceStr = `$${(amt / 100).toFixed(2)}`;
-      }
-    }
+    const priceStr = extractPriceString(obj);
 
     if (
       nameCandidate.trim().length >= 2 &&
@@ -239,11 +348,15 @@ export interface CollectPageMenuOutcomeOptions {
   navTimeoutMs?: number;
   networkIdleTimeoutMs?: number;
   settleMs?: number;
+  spaHydrationWaitMs?: number;
   blockMediaAndFonts?: boolean;
   skipSsrfCheck?: boolean;
   maxClicks?: number;
   mapNavigationError?: (err: unknown, url: string) => Error;
 }
+
+const MODAL_DISMISS_LABEL_RE =
+  /^(?:accept|accept all|i accept|got it|no thanks|skip|close|dismiss|continue|ok|×|✕)$/i;
 
 export async function collectPageMenuOutcome(
   page: Page,
@@ -253,6 +366,8 @@ export async function collectPageMenuOutcome(
   const navTimeoutMs = opts.navTimeoutMs ?? config.playwrightTimeoutMs;
   const networkIdleTimeoutMs = opts.networkIdleTimeoutMs ?? 6500;
   const settleMs = opts.settleMs ?? 1200;
+  const spaHydrationWaitMs =
+    opts.spaHydrationWaitMs ?? (settleMs > 0 ? 4500 : 0);
   const blockMediaAndFonts = opts.blockMediaAndFonts !== false;
   const skipSsrfCheck = opts.skipSsrfCheck === true;
   const maxClicks = opts.maxClicks ?? 6;
@@ -310,7 +425,12 @@ export async function collectPageMenuOutcome(
   }) => {
     try {
       const ct = (response.headers()['content-type'] ?? '').toLowerCase();
-      if (!ct.includes('application/json') && !ct.includes('+json')) return;
+      const isJsonCt =
+        ct.includes('application/json') ||
+        ct.includes('+json') ||
+        ct.includes('text/json');
+      const isTextPlain = ct.includes('text/plain');
+      if (!isJsonCt && !isTextPlain) return;
       const reqUrl = response.url();
       if (
         /(google-analytics|sentry|segment|facebook|doubleclick|gtag)/i.test(
@@ -323,7 +443,21 @@ export async function collectPageMenuOutcome(
       if (len > 4_000_000) return;
       const body = await response.text();
       if (body.length < 200 || body.length > 4_000_000) return;
-      if (!/(menu|item|dish|product|category|price|entree)/i.test(body)) return;
+      const trimmedBody = body.trimStart();
+      if (
+        isTextPlain &&
+        !trimmedBody.startsWith('{') &&
+        !trimmedBody.startsWith('[')
+      ) {
+        return;
+      }
+      if (
+        !/(menu|item|dish|product|category|price|entree|salePrice|menuGroup|itemGroup|dishName|itemName|price_money|item_data|englishName|enName)/i.test(
+          body,
+        )
+      ) {
+        return;
+      }
       const parsedJson = JSON.parse(body);
       const extracted = extractDishesFromJsonPayload(parsedJson);
       if (extracted.length >= 5) {
@@ -337,6 +471,16 @@ export async function collectPageMenuOutcome(
   let routeAttached = false;
   let popupAttached = false;
   let responseAttached = false;
+
+  const readVisibleDomText = async (): Promise<string> =>
+    page.evaluate(() => {
+      const clone = document.body?.cloneNode(true) as HTMLElement | null;
+      if (!clone) return '';
+      clone
+        .querySelectorAll('script, style, noscript, svg')
+        .forEach((el) => el.remove());
+      return (clone.innerText || '').trim();
+    });
 
   try {
     if (context && typeof context.on === 'function') {
@@ -387,15 +531,69 @@ export async function collectPageMenuOutcome(
       );
     }
 
+    let mainText = await readVisibleDomText();
+
+    // Bounded extra wait for slow-hydrating POS SPAs (e.g. MealKeyway/Menusifu, ToastTab, Square)
+    if (
+      spaHydrationWaitMs > 0 &&
+      jsonSnippets.length === 0 &&
+      (mainText.length < 300 || looksLikeUnhydratedSpaText(mainText))
+    ) {
+      const stepMs = 500;
+      const maxSteps = Math.max(1, Math.ceil(spaHydrationWaitMs / stepMs));
+      for (let step = 0; step < maxSteps; step++) {
+        await page.waitForTimeout(stepMs);
+        if (jsonSnippets.length > 0) break;
+        const refreshed = await readVisibleDomText().catch(() => '');
+        if (
+          refreshed.length >= 300 &&
+          !looksLikeUnhydratedSpaText(refreshed)
+        ) {
+          mainText = refreshed;
+          break;
+        }
+      }
+      html = (await page.content().catch(() => '')) || html;
+      const latestText = await readVisibleDomText().catch(() => '');
+      if (latestText && latestText.length > mainText.length) {
+        mainText = latestText;
+      }
+    }
+
+    // Dismiss blocking cookie/promo/newsletter modals before clicking menu triggers
+    const dismissLocators = page.locator(
+      [
+        '[role="dialog"] button',
+        '[aria-modal="true"] button',
+        'button[aria-label="Close" i]',
+        'button:has-text("Accept")',
+        'button:has-text("Got it")',
+        'button:has-text("No thanks")',
+        'button:has-text("Skip")',
+        'button:has-text("Dismiss")',
+      ].join(', '),
+    );
+    const dismissCandidates = Math.min(
+      await dismissLocators.count().catch(() => 0),
+      8,
+    );
+    let dismissed = 0;
+    for (let i = 0; i < dismissCandidates && dismissed < 2; i++) {
+      try {
+        const el = dismissLocators.nth(i);
+        const visible = await el.isVisible().catch(() => false);
+        if (!visible) continue;
+        const label = ((await el.innerText()) || '').trim();
+        if (!MODAL_DISMISS_LABEL_RE.test(label)) continue;
+        await el.click({ timeout: 1200 });
+        await page.waitForTimeout(300);
+        dismissed++;
+      } catch {
+        // Ignore unclickable dismiss controls
+      }
+    }
+
     const tabTexts: string[] = [];
-    const mainText = await page.evaluate(() => {
-      const clone = document.body?.cloneNode(true) as HTMLElement | null;
-      if (!clone) return '';
-      clone
-        .querySelectorAll('script, style, noscript, svg')
-        .forEach((el) => el.remove());
-      return (clone.innerText || '').trim();
-    });
     tabTexts.push(mainText);
 
     // Harvest any live rendered links pointing to first-party ordering hosts or menu pages
@@ -407,22 +605,30 @@ export async function collectPageMenuOutcome(
       recordDiscoveredUrl(link.url);
     }
 
-    // Click JS menu tabs AND multi-step Ordering / Order Online / View Menu buttons
+    // Click JS menu tabs AND multi-step Ordering / Order Online / View Menu / Food buttons & dropdowns
     const interactiveLocators = page.locator(
       [
         '[role="tab"]',
+        '[role="menuitem"]',
         'button:has-text("Ordering")',
         'button:has-text("Order Online")',
         'button:has-text("Order Now")',
         'button:has-text("View Menu")',
         'button:has-text("Full Menu")',
+        'button:has-text("Dine-In Menu")',
         'button:has-text("Dinner")',
         'button:has-text("Lunch")',
+        'button:has-text("Food")',
         'button:has-text("Menu")',
         'button:has-text("Dessert")',
         'a:has-text("Ordering")',
         'a:has-text("Order Online")',
         'a:has-text("Order Now")',
+        'a:has-text("Dine-In Menu")',
+        'a:has-text("Menu")',
+        'a:has-text("Food")',
+        'a:has-text("Dinner")',
+        'a:has-text("Lunch")',
       ].join(', '),
     );
 
