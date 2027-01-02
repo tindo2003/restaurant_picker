@@ -699,6 +699,37 @@ describe('Stage 4 & 5 — Dish dedupe, Dual FTS5 (Vietnamese + CJK), and Budget 
     assert.equal(deduped[0].source_urls?.length, 2);
     assert.match(deduped[0].description ?? '', /star anise/);
 
+    const addonPolluted = normalizeRawExtractedItem(
+      {
+        raw_name: 'Bun Rieu Soup',
+        canonical_name: 'Bun Rieu Soup',
+        price_raw: '$19.99 +$2 extra noodles',
+      },
+      'https://example.com/menu',
+    )!;
+    assert.equal(addonPolluted.price_min_cents, 1999);
+
+    const implausibleSoup = normalizeRawExtractedItem(
+      {
+        raw_name: 'Bun Rieu Soup',
+        canonical_name: 'Bun Rieu Soup',
+        price_raw: '$2',
+      },
+      'https://example.com/menu',
+    )!;
+    assert.equal(implausibleSoup.price_min_cents, null);
+    assert.equal(implausibleSoup.price_max_cents, null);
+
+    const cheapEggRoll = normalizeRawExtractedItem(
+      {
+        raw_name: 'Egg Roll',
+        canonical_name: 'Egg Roll',
+        price_raw: '$1.60',
+      },
+      'https://example.com/menu',
+    )!;
+    assert.equal(cheapEggRoll.price_min_cents, 160);
+
     const bigText = Array.from({ length: 400 }, (_, i) => `Dish ${i} — $12.00`).join('\n');
     const chunks = chunkMenuText(bigText, 1200);
     assert.ok(chunks.length >= 5);

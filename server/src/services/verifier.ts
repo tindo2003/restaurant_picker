@@ -2,7 +2,9 @@ import {
   cleanCardText,
   cleanDishTitleAndPrice,
   cleanProofSnippet,
+  collectShownDishPrices,
   inferPriceLevelFromPrices,
+  reconcilePriceLevelWithShownPrices,
 } from '../../../shared/cardFormat.js';
 import { sanitizeUtcOffsetMinutes } from '../../../shared/hours.js';
 import type {
@@ -136,9 +138,11 @@ function toVerifiedRestaurant(
     distanceMiles: candidate.distanceMiles,
     rating: candidate.rating,
     ratingCount: candidate.ratingCount,
-    priceLevel:
+    priceLevel: reconcilePriceLevelWithShownPrices(
       candidate.priceLevel ??
-      inferPriceLevelFromPrices([cleanEvidence.price]),
+        inferPriceLevelFromPrices([cleanEvidence.price]),
+      collectShownDishPrices({ evidencePrice: cleanEvidence.price }),
+    ),
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
     utcOffsetMinutes: sanitizeUtcOffsetMinutes(candidate.utcOffsetMinutes),

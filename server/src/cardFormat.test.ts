@@ -14,6 +14,8 @@ import {
   formatDishPrice,
   inferPriceLevelFromPrices,
   normalizeDishKey,
+  reconcilePriceLevelWithShownPrices,
+  sanitizeDishPrice,
 } from '../../shared/cardFormat.js';
 import type {
   GroundedDishChip,
@@ -752,6 +754,166 @@ describe('Issue 5 — Intra-shard deduplication, sanitization, hydrator remap & 
     }
   });
 
+  it('drops a $2 soup parse from the local index and raises a Places $ tier that contradicts $50–$70 dishes', async () => {
+    const dir = makeTempDir();
+    const dbPath = path.join(dir, 'bay-area-menus-compact.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          external_id TEXT,
+          name TEXT NOT NULL,
+          address TEXT NOT NULL DEFAULT '',
+          city TEXT NOT NULL DEFAULT '',
+          postal_code TEXT NOT NULL DEFAULT '',
+          lat REAL,
+          lng REAL,
+          phone TEXT,
+          website_url TEXT,
+          source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL,
+          native_name TEXT,
+          category TEXT,
+          description TEXT,
+          price_raw TEXT,
+          price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0,
+          flavor_tags TEXT,
+          dietary_tags TEXT,
+          source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          tokenize='unicode61 remove_diacritics 2'
+        );
+      `);
+      db.prepare(
+        `INSERT INTO restaurants (external_id, name, address, city, postal_code, lat, lng, phone, website_url, source_type)
+         VALUES ('ext:pho', 'House of Pho', '1852 Camden Ave', 'SAN JOSE', '95124', 37.2614, -121.9207, '(408) 555-0101', 'https://houseofpho.example.com', 'official_site')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, flavor_tags, dietary_tags, source_url)
+         VALUES (1, 'Bun Rieu Soup', 'Bun Rieu Soup', 'Bún Riêu', 'Soups', 'Crab noodle soup', '$2', 200, 0, '["savory"]', '[]', 'https://houseofpho.example.com/menu')`,
+      ).run();
+      db.prepare(
+        `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+         VALUES (1, 'Bun Rieu Soup', 'Bun Rieu Soup', 'Bun Rieu', 'Crab noodle soup', 'savory', '')`,
+      ).run();
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const index = new LocalMenuIndex({
+      shards: [
+        {
+          id: 'bay-area',
+          label: 'Bay Area Menu Index',
+          dbPath,
+          s3Uri: null,
+          optional: false,
+        },
+      ],
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async () => null,
+      stageBClassifyFn: async ({ candidates }) => ({
+        verdicts: new Map(
+          candidates.map((c) => [c.signatureHash, 'exact' as const]),
+        ),
+        modelId: 'test-stageb',
+      }),
+    });
+
+    try {
+      const res = await index.searchLocalIndex({
+        query: 'bun rieu',
+        lat: 37.2614,
+        lng: -121.9207,
+        radiusMiles: 5,
+        cache,
+      });
+      expect(res.restaurants).toHaveLength(1);
+      expect(res.restaurants[0].matchedDishes[0].name).toBe('Bun Rieu Soup');
+      expect(res.restaurants[0].matchedDishes[0].price).toBeNull();
+    } finally {
+      index.close();
+    }
+
+    try {
+      await cache.setPlaceLink('bay-area:1', 'ChIJ-cha-ca-long-phung');
+      await cache.upsertPlace({
+        placeId: 'ChIJ-cha-ca-long-phung',
+        name: 'Cha Ca Long Phung',
+        address: '2145 Tully Rd, San Jose, CA 95122',
+        city: 'San Jose',
+        lat: 37.3022,
+        lng: -121.8521,
+        rating: 4.4,
+        ratingCount: 150,
+        priceLevel: '$',
+        isOpenNow: true,
+        todayHours: '8:00 AM – 6:00 PM',
+        websiteUri: 'https://www.chacalongphung.com',
+        googleMapsUri: 'https://maps.google.com/?cid=300',
+        cuisineLabel: 'Vietnamese Restaurant',
+        businessStatus: 'OPERATIONAL',
+        reviews: [],
+        updatedAt: Date.now(),
+      });
+
+      const local: LocalMatchedRestaurant = {
+        shardId: 'bay-area',
+        restaurantKey: 'bay-area:1',
+        restaurantId: 1,
+        placeId: 'local:bay-area:1',
+        matchTier: 'confirmed_menu',
+        name: 'Cha Ca Long Phung',
+        address: '2145 Tully Rd',
+        city: 'San Jose',
+        postalCode: '95122',
+        lat: 37.3022,
+        lng: -121.8521,
+        phone: '(408) 254-9941',
+        websiteUrl: 'https://www.chacalongphung.com',
+        sourceType: 'official_site',
+        distanceMiles: 0.2,
+        bestRrfScore: 0.04,
+        bestVectorScore: 0.9,
+        matchedDishes: [
+          {
+            dishId: 9,
+            name: 'Soup Măng Cua – Crab Meat w/ Asparagus Soup',
+            canonicalName: 'Sup Cua',
+            nativeName: 'Súp Măng Cua',
+            price: 'Small $50.00 / Medium $60.00 / Large $70.00',
+            description: 'Party tray crab asparagus soup',
+            sourceUrl: 'https://www.chacalongphung.com',
+            clusterKey: 'sup cua',
+          },
+        ],
+        clusterLabels: new Map([['sup cua', 'Súp Cua']]),
+      };
+
+      const hydrated = await hydrateLocalRestaurants([local], cache, {
+        apiKey: '',
+      });
+      expect(hydrated.restaurants).toHaveLength(1);
+      expect(hydrated.restaurants[0].matchedDishes?.[0].price).toBe(
+        'Small $50.00 / Medium $60.00 / Large $70.00',
+      );
+      expect(hydrated.restaurants[0].priceLevel).toBe('$$$$');
+    } finally {
+      cache.close();
+    }
+  });
+
   it('prevents Keep-and-Backfill from duplicating an unhydrated local:* Tier 0 spot with a live Google Places ChIJ... candidate', async () => {
     const dir = makeTempDir();
     const dbPath = path.join(dir, 'bay-area-menus-compact.db');
@@ -1472,6 +1634,121 @@ describe('Issue 5 — Iteration 3 surgical regression suite (paren ranges, mojib
     expect(inferPriceLevelFromPrices(['15 GBP'])).toBeNull();
     // Positive USD prices still infer normally
     expect(inferPriceLevelFromPrices(['Pho - $15.00'])).toBe('$$');
+  });
+});
+
+describe('Issue 67 — outlier dish prices and tier consistency', () => {
+  it('drops implausible main-dish prices while keeping cheap sides, drinks, and party trays', () => {
+    expect(cleanDishTitleAndPrice('Bun Rieu Soup', '$2')).toEqual({
+      title: 'Bun Rieu Soup',
+      price: null,
+    });
+    expect(cleanDishTitleAndPrice('Bún Riêu Noodle Soup', '2', 200)).toEqual({
+      title: 'Bún Riêu Noodle Soup',
+      price: null,
+    });
+    expect(sanitizeDishPrice('Bun Rieu Soup', '$2 / $19.99')).toBe('$19.99');
+    expect(sanitizeDishPrice('Phở Tái', '$2.00', 1495)).toBe('$14.95');
+
+    // Genuine cheap unit-priced sides and drinks stay visible.
+    expect(cleanDishTitleAndPrice('Egg Roll', '$1.60')).toEqual({
+      title: 'Egg Roll',
+      price: '$1.60',
+    });
+    expect(cleanDishTitleAndPrice('Coca-Cola', '$2.99')).toEqual({
+      title: 'Coca-Cola',
+      price: '$2.99',
+    });
+    expect(cleanDishTitleAndPrice('Extra noodles', '+$2')).toEqual({
+      title: 'Extra noodles',
+      price: '+$2',
+    });
+
+    // Party-tray crab soup at $50–$70 is a real menu price, not an outlier.
+    expect(
+      cleanDishTitleAndPrice(
+        'Soup Măng Cua – Crab Meat w/ Asparagus Soup',
+        'Small $50.00 / Medium $60.00 / Large $70.00',
+      ),
+    ).toEqual({
+      title: 'Soup Măng Cua – Crab Meat w/ Asparagus Soup',
+      price: 'Small $50.00 / Medium $60.00 / Large $70.00',
+    });
+  });
+
+  it('raises a $ Places tier when shown menu prices are $50–$70 and never lowers a higher Places tier', () => {
+    expect(
+      reconcilePriceLevelWithShownPrices('$', [
+        'Small $50.00 / Medium $60.00 / Large $70.00',
+      ]),
+    ).toBe('$$$$');
+    expect(reconcilePriceLevelWithShownPrices('$', ['$19.99'])).toBe('$$');
+    expect(reconcilePriceLevelWithShownPrices('$$$$', ['$12.50'])).toBe('$$$$');
+    expect(reconcilePriceLevelWithShownPrices(null, ['$18.95'])).toBe('$$');
+    expect(inferPriceLevelFromPrices(['$50.00', '$60.00', '$70.00'])).toBe(
+      '$$$$',
+    );
+  });
+
+  it('does not regress $ prefixes, menu-number stripping, or dish-key dedupe', () => {
+    expect(formatDishPrice('12.95')).toBe('$12.95');
+    expect(formatDishPrice('18')).toBe('$18');
+    expect(cleanDishTitle('#38. Bánh Canh Cua')).toBe('Bánh Canh Cua');
+    expect(cleanDishTitle('21. Bun Rieu')).toBe('Bun Rieu');
+    expect(cleanDishTitle('3 Cup Chicken')).toBe('3 Cup Chicken');
+    expect(normalizeDishKey('#38. Bún Bò Huế - $10.00')).toBe('bun bo hue');
+    expect(normalizeDishKey('#38. Bún Bò Huế - $10.00')).toBe(
+      normalizeDishKey('Bún Bò Huế'),
+    );
+  });
+
+  it('dedupe prefers a plausible sibling price over a $2 soup parse', () => {
+    const cheapParse = makeVerifiedRestaurant({
+      placeId: 'local:sj:house-of-pho',
+      name: 'House of Pho',
+      priceLevel: '$',
+      evidence: {
+        ...makeVerifiedRestaurant().evidence,
+        matchedItemName: 'Bun Rieu Soup',
+        price: '$2',
+      },
+      matchedDishes: [
+        {
+          dishId: 1,
+          name: 'Bun Rieu Soup',
+          canonicalName: 'Bun Rieu Soup',
+          price: '$2',
+          sourceUrl: 'https://houseofpho.example.com/menu',
+          clusterKey: 'bun rieu soup',
+        },
+      ],
+    });
+    const realPrice = makeVerifiedRestaurant({
+      placeId: 'ChIJ-house-of-pho',
+      name: 'House of Pho',
+      priceLevel: '$',
+      evidence: {
+        ...makeVerifiedRestaurant().evidence,
+        matchedItemName: 'Bun Rieu Soup',
+        price: '$19.99',
+      },
+      matchedDishes: [
+        {
+          dishId: 2,
+          name: 'Bun Rieu Soup',
+          canonicalName: 'Bun Rieu Soup',
+          price: '$19.99',
+          sourceUrl: 'https://houseofpho.example.com/menu',
+          clusterKey: 'bun rieu soup',
+        },
+      ],
+    });
+
+    const deduped = deduplicateRestaurants([cheapParse, realPrice]);
+    expect(deduped).toHaveLength(1);
+    expect(deduped[0].matchedDishes?.[0].price).toBe('$19.99');
+    expect(deduped[0].evidence.price).toBe('$19.99');
+    expect(deduped[0].priceLevel).toBe('$$');
   });
 });
 

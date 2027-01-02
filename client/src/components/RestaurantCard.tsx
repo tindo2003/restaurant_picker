@@ -4,7 +4,9 @@ import {
   cleanCardText,
   cleanDishTitleAndPrice,
   cleanProofSnippet,
+  collectShownDishPrices,
   normalizeDishKey,
+  reconcilePriceLevelWithShownPrices,
 } from '../../../shared/cardFormat';
 import { resolveRestaurantOpenState } from '../../../shared/hours';
 import type { VerifiedRestaurant } from '../../../shared/types';
@@ -254,10 +256,20 @@ export function RestaurantCard({
       ),
     });
   }
-  if (restaurant.priceLevel) {
+  const displayPriceLevel = reconcilePriceLevelWithShownPrices(
+    restaurant.priceLevel,
+    collectShownDishPrices({
+      evidencePrice: bandPrice,
+      matchedDishes: [
+        { price: cleanedPrimary?.price ?? null },
+        ...extraDishes.map((d) => ({ price: d.price })),
+      ],
+    }),
+  );
+  if (displayPriceLevel) {
     metaItems.push({
       key: 'price',
-      node: <span className="place-price">{restaurant.priceLevel}</span>,
+      node: <span className="place-price">{displayPriceLevel}</span>,
     });
   }
   if (openState.statusLabel) {
