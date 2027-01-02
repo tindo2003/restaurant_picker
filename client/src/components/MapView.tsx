@@ -1,10 +1,7 @@
 import L from 'leaflet';
 import { useEffect, useRef } from 'react';
-import {
-  cleanCardText,
-  cleanDishTitleAndPrice,
-} from '../../../shared/cardFormat';
 import type { EvidenceTier, VerifiedRestaurant } from '../../../shared/types';
+import { buildMapPopupHtml, hasUnverifiedPins } from '../utils/mapPopup';
 import {
   bindMapResizeLifecycle,
   createMapSizingController,
@@ -70,14 +67,6 @@ function createUserOriginIcon(): L.DivIcon {
     popupAnchor: metrics.popupAnchor,
     tooltipAnchor: metrics.tooltipAnchor,
   });
-}
-
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
 }
 
 export function MapView({
@@ -261,26 +250,10 @@ export function MapView({
       }).addTo(map);
       marker.getElement()?.setAttribute('aria-label', markerLabel);
 
-      const primaryDish = r.matchedDishes?.[0];
-      const rawDishName = primaryDish?.name || r.evidence.matchedItemName;
-      const rawDishPrice = primaryDish?.price ?? r.evidence.price;
-      const cleanedDish = rawDishName
-        ? cleanDishTitleAndPrice(rawDishName, rawDishPrice)
-        : { title: '', price: null };
-      const cleanedRestaurantName = cleanCardText(r.name) || r.name;
-
-      const dishLine = cleanedDish.title
-        ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(cleanedDish.title)}${cleanedDish.price ? ` (${escapeHtml(cleanedDish.price)})` : ''}</div>`
-        : '';
-
-      marker.bindPopup(
-        `<div style="min-width:175px;font-family:'Helvetica Neue',Arial,sans-serif;">
-          ${dishLine}
-          <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(cleanedRestaurantName)}</div>
-          <div style="font-size:12px;color:#4A4A4A;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi ${r.rating ? `(${r.rating.toFixed(1)} stars)` : ''}</div>
-        </div>`,
-        { closeButton: false },
-      );
+      marker.bindPopup(buildMapPopupHtml(r), {
+        closeButton: false,
+        offset: [0, -6],
+      });
 
       marker.on('click', () => {
         onSelectPlaceRef.current(r.placeId);
@@ -338,6 +311,7 @@ export function MapView({
   }, [selectedPlaceId]);
 
   const shortLoc = locationLabel.split(',')[0]?.trim() || 'Bay Area';
+  const showUnverifiedLegend = hasUnverifiedPins(restaurants);
 
   return (
     <>
@@ -354,18 +328,28 @@ export function MapView({
         <span>
           {shortLoc}, {radiusMiles} mi straight-line radius
         </span>
-        <div className="map-legend-inline" role="group" aria-label="Map pin legend">
+        <div className="map-legend-inline legend" role="group" aria-label="Map pin legend">
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#197249' }} aria-hidden="true" />
+            <span className="legend-dot dot confirmed" aria-hidden="true" />
             On menu
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#FF4D1C' }} aria-hidden="true" />
+            <span className="legend-dot dot mentioned" aria-hidden="true" />
             Mentioned
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#000000' }} aria-hidden="true" />
+            <span className="legend-dot dot similar" aria-hidden="true" />
             Similar
+          </span>
+          {showUnverifiedLegend && (
+            <span className="legend-item">
+              <span className="legend-dot dot unverified" aria-hidden="true" />
+              Unverified
+            </span>
+          )}
+          <span className="legend-item">
+            <span className="legend-dot dot origin" aria-hidden="true" />
+            Search center
           </span>
         </div>
       </div>

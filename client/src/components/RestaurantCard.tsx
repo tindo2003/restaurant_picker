@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState, type ReactNode } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
 import {
   cleanCardText,
@@ -242,6 +242,43 @@ export function RestaurantCard({
     }
   };
 
+  const metaItems: Array<{ key: string; node: ReactNode }> = [];
+  if (restaurant.rating !== null) {
+    metaItems.push({
+      key: 'rating',
+      node: (
+        <span className="rating-inline">
+          <Star size={12} fill="#000000" stroke="#000000" aria-hidden="true" />
+          {restaurant.rating.toFixed(1)} ({restaurant.ratingCount.toLocaleString()})
+        </span>
+      ),
+    });
+  }
+  if (restaurant.priceLevel) {
+    metaItems.push({
+      key: 'price',
+      node: <span className="place-price">{restaurant.priceLevel}</span>,
+    });
+  }
+  if (openState.statusLabel) {
+    metaItems.push({
+      key: 'open',
+      node: (
+        <span className={openState.isOpenNow ? 'open-text' : 'closed-text'}>
+          {openState.statusLabel}
+        </span>
+      ),
+    });
+  }
+  const todayHours = openState.hoursText ?? restaurant.todayHours?.trim() ?? null;
+  if (todayHours) {
+    metaItems.push({
+      key: 'hours',
+      node: <span className="place-hours">{todayHours}</span>,
+    });
+  }
+  const showMetaShimmer = isHydrating && restaurant.placesHydrated === false;
+
   return (
     <article
       ref={cardRef}
@@ -285,29 +322,26 @@ export function RestaurantCard({
           <span className="dist-badge">{restaurant.distanceMiles.toFixed(1)} mi</span>
         </div>
 
-        <div className="place-meta">
-          {restaurant.rating !== null && (
-            <span className="rating-inline">
-              <Star size={12} fill="#000000" stroke="#000000" aria-hidden="true" />
-              {restaurant.rating.toFixed(1)} ({restaurant.ratingCount.toLocaleString()})
-            </span>
-          )}
-          {restaurant.priceLevel && <span>{restaurant.priceLevel}</span>}
-          {openState.statusLabel && (
-            <span className={openState.isOpenNow ? 'open-text' : 'closed-text'}>
-              {openState.statusLabel}
-            </span>
-          )}
-          {openState.hoursText && (
-            <span className="place-hours">{openState.hoursText}</span>
-          )}
-          {isHydrating && restaurant.placesHydrated === false && (
-            <span
-              className="meta-shimmer"
-              aria-label="Loading rating and hours"
-            />
-          )}
-        </div>
+        {(metaItems.length > 0 || showMetaShimmer) && (
+          <div className="place-meta">
+            {metaItems.map((item, idx) => (
+              <Fragment key={item.key}>
+                {idx > 0 && (
+                  <span className="place-meta-sep" aria-hidden="true">
+                    &middot;
+                  </span>
+                )}
+                {item.node}
+              </Fragment>
+            ))}
+            {showMetaShimmer && (
+              <span
+                className="meta-shimmer"
+                aria-label="Loading rating and hours"
+              />
+            )}
+          </div>
+        )}
 
         <p className="place-address">{displayAddress}</p>
 

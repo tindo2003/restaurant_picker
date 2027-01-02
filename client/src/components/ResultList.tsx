@@ -7,8 +7,6 @@ import {
 } from '../utils/placesHydration';
 import { RestaurantCard } from './RestaurantCard';
 
-const SKELETON_CARD_COUNT = 4;
-
 interface ResultListProps {
   verified: VerifiedRestaurant[];
   similar: VerifiedRestaurant[];
@@ -133,15 +131,15 @@ export function ResultList({
         className="clippings-grid"
         role="status"
         aria-busy="true"
-        aria-label="Loading restaurant matches"
+        aria-label="Loading matching restaurants"
       >
-        {Array.from({ length: SKELETON_CARD_COUNT }, (_, idx) => (
+        {[0, 1, 2, 3].map((idx) => (
           <article
             key={idx}
             className="clipping clipping-skeleton"
             aria-hidden="true"
           >
-            <div className="skeleton-band">
+            <div className="dish-band skeleton-band">
               <span className="skeleton-bar skeleton-bar--title" />
               <span className="skeleton-bar skeleton-bar--price" />
             </div>
@@ -158,7 +156,7 @@ export function ResultList({
               <span className="skeleton-bar skeleton-bar--line-short" />
               <div className="clipping-foot">
                 <span className="skeleton-bar skeleton-bar--stamp" />
-                <span className="skeleton-bar skeleton-bar--link" />
+                <span className="skeleton-bar skeleton-bar--links" />
               </div>
             </div>
           </article>

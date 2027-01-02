@@ -330,12 +330,12 @@ describe('SearchBar.tsx and index.css mobile header contracts', () => {
   });
 
   it('fixes desktop .map-side sticky offset and prevents .zine-top-inner wrapping on desktop', () => {
-    expect(indexCss).toMatch(/--zine-top-height:\s*74px;/);
+    expect(indexCss).toMatch(/--zine-top-height:\s*76px;/);
 
     const mapSideRule = extractRuleBody(indexCss, /\.map-side\s*\{([^}]*)\}/);
-    expect(mapSideRule).toContain('top: var(--zine-top-height, 74px)');
+    expect(mapSideRule).toContain('top: var(--zine-top-height, 76px)');
     expect(mapSideRule).toContain(
-      'height: calc(100vh - var(--zine-top-height, 74px))',
+      'height: calc(100vh - var(--zine-top-height, 76px))',
     );
 
     const topInnerRule = extractRuleBody(

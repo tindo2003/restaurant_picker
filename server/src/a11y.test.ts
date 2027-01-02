@@ -367,7 +367,7 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(mapDiv!).toMatch(/role="region"/);
     expect(mapDiv!).toMatch(/aria-label=/);
 
-    const legendDiv = extractJsxTag(src, 'div', 'className="map-legend-inline"');
+    const legendDiv = extractJsxTag(src, 'div', 'map-legend-inline');
     expect(legendDiv).not.toBeNull();
     expect(legendDiv!).toMatch(/role="group"/);
     expect(legendDiv!).toMatch(/aria-label="Map pin legend"/);
