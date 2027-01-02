@@ -1,11 +1,14 @@
-import { Check, Compass, Moon, RefreshCw, Search } from 'lucide-react';
+import { Check, Compass, Info, Moon, RefreshCw, Search } from 'lucide-react';
 import type { DishExpansion } from '../../../shared/types';
 import type { VibePickerState, WidenNotice } from '../hooks/useDishSearch';
+import { formatWidenNoticeText } from '../utils/radiusSync';
 
 interface ProgressBannerProps {
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
   widenNotice: WidenNotice | null;
+  geocoding?: boolean;
+  geocodingTarget?: string;
   expanding: boolean;
   loading: boolean;
   loadingMore: boolean;
@@ -13,6 +16,10 @@ interface ProgressBannerProps {
   checked: number;
   total: number;
   error: string | null;
+  isLocationError?: boolean;
+  onFocusLocation?: () => void;
+  onResetBayAreaLocation?: () => void;
+  coverageNotice?: string | null;
   onToggleVibeDish: (dish: string) => void;
   onConfirmVibeSelection: () => void;
   onSearchVibeAsLiteral: () => void;
@@ -23,6 +30,8 @@ export function ProgressBanner({
   expansion,
   vibePicker,
   widenNotice,
+  geocoding = false,
+  geocodingTarget = '',
   expanding,
   loading,
   loadingMore,
@@ -30,15 +39,20 @@ export function ProgressBanner({
   checked,
   total,
   error,
+  isLocationError = false,
+  onFocusLocation,
+  onResetBayAreaLocation,
+  coverageNotice = null,
   onToggleVibeDish,
   onConfirmVibeSelection,
   onSearchVibeAsLiteral,
   onRefreshVibeIdeas,
 }: ProgressBannerProps) {
+  const isBusy = Boolean(geocoding || expanding || loading || loadingMore);
   const pct =
-    total > 0
+    !geocoding && total > 0
       ? Math.min(100, Math.round((checked / total) * 100))
-      : expanding || loading
+      : geocoding || expanding || loading
         ? 18
         : 0;
 
@@ -46,7 +60,51 @@ export function ProgressBanner({
     <div className="status-stack">
       {error && (
         <div className="error-banner" role="alert">
-          {error}
+          <div className="error-banner-text">{error}</div>
+          {isLocationError && (onFocusLocation || onResetBayAreaLocation) && (
+            <div className="error-banner-actions">
+              {onFocusLocation && (
+                <button
+                  type="button"
+                  className="banner-action-btn"
+                  onClick={onFocusLocation}
+                >
+                  Edit location
+                </button>
+              )}
+              {onResetBayAreaLocation && (
+                <button
+                  type="button"
+                  className="banner-action-btn"
+                  onClick={onResetBayAreaLocation}
+                >
+                  Use San Jose, CA
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {coverageNotice && !error && (
+        <div className="coverage-strip" role="status">
+          <Info
+            size={16}
+            style={{ flexShrink: 0, marginTop: 2 }}
+            aria-hidden="true"
+          />
+          <div className="coverage-strip-body">
+            <span>{coverageNotice}</span>
+            {onResetBayAreaLocation && (
+              <button
+                type="button"
+                className="banner-action-btn"
+                onClick={onResetBayAreaLocation}
+              >
+                Switch to San Jose, CA
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -61,8 +119,8 @@ export function ProgressBanner({
                 Pick 1–3 dishes for &ldquo;{vibePicker.expansion.rawQuery}&rdquo;
               </h2>
               <p className="vibe-picker-sub">
-                Choose the specific Bay Area dishes you want DishMap to verify on
-                menus before spending live search checks.
+                Choose the specific dishes you want DishMap to verify on menus
+                before spending live search checks.
               </p>
             </div>
             <button
@@ -79,7 +137,7 @@ export function ProgressBanner({
           <div
             className="chip-set"
             role="group"
-            aria-label="Suggested Bay Area dishes"
+            aria-label="Suggested dishes"
           >
             {(vibePicker.expansion.suggestedDishes ?? []).map((dish) => {
               const selected = vibePicker.selectedDishes.includes(dish);
@@ -139,24 +197,24 @@ export function ProgressBanner({
       {widenNotice && (
         <div className="widen-strip" role="status">
           <Compass size={17} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>
-            Widened straight-line radius from {widenNotice.fromMiles} mi to{' '}
-            {widenNotice.toMiles} mi to find at least 3 verified matches (15 mi
-            cap).
-          </span>
+          <span>{formatWidenNoticeText(widenNotice)}</span>
         </div>
       )}
 
-      {(expanding || loading || loadingMore) && (
+      {isBusy && (
         <div className="progress-box" role="status" aria-live="polite">
           <div className="progress-row">
             <span>
-              {statusMessage ||
-                (expanding
-                  ? 'Matching your craving to Bay Area dishes…'
-                  : 'Checking nearby restaurant menus')}
+              {geocoding
+                ? geocodingTarget
+                  ? `Locating "${geocodingTarget}"…`
+                  : 'Locating address…'
+                : statusMessage ||
+                  (expanding
+                    ? 'Matching your craving to nearby dishes…'
+                    : 'Checking nearby restaurant menus')}
             </span>
-            {!expanding && total > 0 && (
+            {!geocoding && !expanding && total > 0 && (
               <span>
                 {checked} of {total} checked
               </span>

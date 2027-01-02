@@ -1,4 +1,5 @@
 import { RefreshCw, RotateCcw } from 'lucide-react';
+import type { WidenNotice } from '../hooks/useDishSearch';
 import {
   formatResultSummary,
   normalizeDishChipId,
@@ -7,6 +8,7 @@ import {
   type GroundedDishChipWithCount,
   type SortMode,
 } from '../utils/filterResults';
+import { formatFilterRadiusLabel } from '../utils/radiusSync';
 
 export type { FilterState, SortMode };
 
@@ -20,6 +22,7 @@ interface FilterBarProps {
   unfilteredSimilarCount: number;
   activeFilterCount: number;
   effectiveRadiusMiles: number;
+  widenNotice?: WidenNotice | null;
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
@@ -30,6 +33,7 @@ interface FilterBarProps {
     chipId: string | null,
     options?: { filteredCount?: number },
   ) => void;
+  isHydratingPlaces?: boolean;
 }
 
 export function FilterBar({
@@ -42,6 +46,7 @@ export function FilterBar({
   unfilteredSimilarCount,
   activeFilterCount,
   effectiveRadiusMiles,
+  widenNotice = null,
   onRefreshLive,
   loading,
   showRefresh,
@@ -49,6 +54,7 @@ export function FilterBar({
   activeDishChipId = null,
   totalGroundedCount = 0,
   onSelectDishChip,
+  isHydratingPlaces = false,
 }: FilterBarProps) {
   const hasActiveFilters = activeFilterCount > 0;
   const normalizedActiveDishChipId = normalizeDishChipId(activeDishChipId);
@@ -65,7 +71,18 @@ export function FilterBar({
       <div className="filter-top-row">
         <h2 className="result-summary">
           {summaryText}
-          <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
+          <span className="result-submeta">
+            {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
+          </span>
+          {isHydratingPlaces && (
+            <span
+              className="filter-hydrating-indicator"
+              role="status"
+              aria-live="polite"
+            >
+              Checking hours &amp; ratings…
+            </span>
+          )}
         </h2>
 
         <div className="filter-top-actions">

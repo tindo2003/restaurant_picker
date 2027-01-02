@@ -1,3 +1,4 @@
+import { resolveRestaurantOpenState } from '../../../shared/hours';
 import type {
   GroundedDishChip,
   PriceLevel,
@@ -8,6 +9,7 @@ import {
   type RestaurantSortBy,
   type SearchSource,
 } from '../../../shared/sortRestaurants';
+import { passesMinRatingWithPendingHydration } from './placesHydration';
 
 export type SortMode = RestaurantSortBy;
 
@@ -33,7 +35,14 @@ export interface GroundedDishChipWithCount extends GroundedDishChip {
   filteredCount: number;
 }
 
-export interface FilterRestaurantResultsInput {
+export interface CommonFilterOptions {
+  nowMs?: number;
+  strictOpenNow?: boolean;
+  attemptedKeys?: ReadonlySet<string>;
+  hydratingKeys?: ReadonlySet<string>;
+}
+
+export interface FilterRestaurantResultsInput extends CommonFilterOptions {
   restaurants: VerifiedRestaurant[];
   filters: FilterState;
   groundedChips?: GroundedDishChip[];
@@ -86,13 +95,25 @@ export function resetNarrowingFilters(filters: FilterState): FilterState {
 
 /**
  * Shared predicate for common narrowing filters (openNow, price, minRating).
- * Restaurants with unknown open status (`isOpenNow === null`) are kept when `openNow` is enabled.
+ * Evaluates opening hours dynamically when `nowMs` / `strictOpenNow` is supplied,
+ * and allows pending-hydration restaurants to remain visible during lazy rating hydration.
  */
 export function matchesCommonFilters(
   restaurant: VerifiedRestaurant,
   filters: FilterState,
+  options?: CommonFilterOptions,
 ): boolean {
-  if (filters.openNow && restaurant.isOpenNow === false) return false;
+  if (filters.openNow) {
+    const resolvedOpen =
+      options?.nowMs !== undefined || options?.strictOpenNow
+        ? resolveRestaurantOpenState(restaurant, options?.nowMs).isOpenNow
+        : restaurant.isOpenNow;
+    if (options?.strictOpenNow) {
+      if (resolvedOpen !== true) return false;
+    } else if (resolvedOpen === false) {
+      return false;
+    }
+  }
   if (
     filters.price !== 'all' &&
     filters.price !== null &&
@@ -100,7 +121,18 @@ export function matchesCommonFilters(
   ) {
     return false;
   }
-  if (filters.minRating > 0 && (restaurant.rating ?? 0) < filters.minRating) {
+  if (options?.attemptedKeys && options?.hydratingKeys) {
+    if (
+      !passesMinRatingWithPendingHydration(
+        restaurant,
+        filters.minRating,
+        options.attemptedKeys,
+        options.hydratingKeys,
+      )
+    ) {
+      return false;
+    }
+  } else if (filters.minRating > 0 && (restaurant.rating ?? 0) < filters.minRating) {
     return false;
   }
   return true;
@@ -185,7 +217,17 @@ export function filterRestaurantResults({
   activeDishChipId = null,
   searchSource = null,
   showUnverified = false,
+  nowMs,
+  strictOpenNow,
+  attemptedKeys,
+  hydratingKeys,
 }: FilterRestaurantResultsInput): FilteredRestaurantResults {
+  const commonOptions: CommonFilterOptions = {
+    nowMs,
+    strictOpenNow,
+    attemptedKeys,
+    hydratingKeys,
+  };
   let unfilteredVerifiedCount = 0;
   let unfilteredSimilarCount = 0;
   let unfilteredUnverifiedCount = 0;
@@ -214,11 +256,11 @@ export function filterRestaurantResults({
         r.evidence.tier === 'mentioned'
       );
     })
-    .filter((r) => matchesCommonFilters(r, filters));
+    .filter((r) => matchesCommonFilters(r, filters, commonOptions));
 
   const similarBeforeChip = restaurants
     .filter((r) => r.evidence.tier === 'similar_dish')
-    .filter((r) => matchesCommonFilters(r, filters));
+    .filter((r) => matchesCommonFilters(r, filters, commonOptions));
 
   const groundedPool = [...verifiedBeforeChip, ...similarBeforeChip];
   const totalGroundedCount = groundedPool.length;
@@ -251,7 +293,7 @@ export function filterRestaurantResults({
   const similar = similarBeforeChip.filter(passesDishChip).sort(sortFn);
   const unverified = restaurants
     .filter((r) => r.evidence.tier === 'cuisine_only')
-    .filter((r) => matchesCommonFilters(r, filters))
+    .filter((r) => matchesCommonFilters(r, filters, commonOptions))
     .sort((a, b) => a.distanceMiles - b.distanceMiles);
 
   const mapRestaurants: VerifiedRestaurant[] = [

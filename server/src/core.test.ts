@@ -776,30 +776,35 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
         placesSearchCalls++;
         return new Response(
           JSON.stringify({
-            places: [
-              {
-                id: `gplace-${placesSearchCalls}`,
-                displayName: { text: 'Pho Ha Noi' },
-                formattedAddress: '969 Story Rd, San Jose, CA 95122',
-                location: { latitude: 37.3316, longitude: -121.8568 },
-                rating: 4.6,
-                userRatingCount: 1200,
-                priceLevel: 'PRICE_LEVEL_MODERATE',
-                nationalPhoneNumber: '(408) 555-1001',
-                currentOpeningHours: {
-                  openNow: true,
-                  weekdayDescriptions: [
-                    'Monday: 9:00 AM – 11:00 PM',
-                    'Tuesday: 9:00 AM – 11:00 PM',
-                    'Wednesday: 9:00 AM – 11:00 PM',
-                    'Thursday: 9:00 AM – 11:00 PM',
-                    'Friday: 9:00 AM – 11:00 PM',
-                    'Saturday: 9:00 AM – 11:00 PM',
-                    'Sunday: 9:00 AM – 11:00 PM',
-                  ],
-                },
-              },
-            ],
+            places: [{ id: `gplace-${placesSearchCalls}` }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      const detailsMatch = /\/places\/([^/?]+)$/.exec(url);
+      if (detailsMatch) {
+        return new Response(
+          JSON.stringify({
+            id: decodeURIComponent(detailsMatch[1]),
+            displayName: { text: 'Pho Ha Noi' },
+            formattedAddress: '969 Story Rd, San Jose, CA 95122',
+            location: { latitude: 37.3316, longitude: -121.8568 },
+            rating: 4.6,
+            userRatingCount: 1200,
+            priceLevel: 'PRICE_LEVEL_MODERATE',
+            nationalPhoneNumber: '(408) 555-1001',
+            currentOpeningHours: {
+              openNow: true,
+              weekdayDescriptions: [
+                'Monday: 9:00 AM – 11:00 PM',
+                'Tuesday: 9:00 AM – 11:00 PM',
+                'Wednesday: 9:00 AM – 11:00 PM',
+                'Thursday: 9:00 AM – 11:00 PM',
+                'Friday: 9:00 AM – 11:00 PM',
+                'Saturday: 9:00 AM – 11:00 PM',
+                'Sunday: 9:00 AM – 11:00 PM',
+              ],
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -820,6 +825,7 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       const h1 = await hydrateLocalRestaurants(phoOnly, cache, {
         apiKey: 'test-places-key',
         fetchImpl: mockFetch,
+        nowMs: Date.UTC(2026, 4, 1, 20, 0, 0), // Friday 1:00 PM PDT (inside 9:00 AM – 11:00 PM)
       });
       expect(h1.placesApiCalls).toBe(1);
       expect(h1.restaurants[0].placeId).toBe('gplace-1');
@@ -942,15 +948,16 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
         calls++;
         return new Response('Service Unavailable', { status: 503 });
       };
-      // Transient 503 must NOT store a negative sentinel
+      // Transient 503 must NOT store a negative sentinel (IDs-Only step is $0 -> 0 paid placesApiCalls)
       const errRes = await hydrateLocalRestaurants(target, cache, {
         apiKey: 'test-places-key',
         fetchImpl: transientErrorFetch,
       });
-      expect(errRes.placesApiCalls).toBe(1);
+      expect(calls).toBe(1);
+      expect(errRes.placesApiCalls).toBe(0);
       expect(await cache.getPlaceLink(target[0].restaurantId)).toBeNull();
 
-      // Genuine 200 with no matching places caches UNMATCHED_PLACE_LINK_SENTINEL
+      // Genuine 200 with no matching places caches UNMATCHED_PLACE_LINK_SENTINEL ($0 IDs-Only -> 0 paid calls)
       const emptyFetch: HydratorFetchFn = async () => {
         calls++;
         return new Response(JSON.stringify({ places: [] }), {
@@ -962,7 +969,8 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
         apiKey: 'test-places-key',
         fetchImpl: emptyFetch,
       });
-      expect(miss1.placesApiCalls).toBe(1);
+      expect(calls).toBe(2);
+      expect(miss1.placesApiCalls).toBe(0);
       expect((await cache.getPlaceLink(target[0].restaurantId))?.googlePlaceId).toBe(
         UNMATCHED_PLACE_LINK_SENTINEL,
       );
@@ -982,7 +990,7 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
         fetchImpl: emptyFetch,
         refresh: true,
       });
-      expect(miss3.placesApiCalls).toBe(1);
+      expect(miss3.placesApiCalls).toBe(0);
       expect(calls).toBe(3);
     } finally {
       index.close();
@@ -1934,9 +1942,11 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
       if (doneEv?.type === 'done') {
         expect(doneEv.stats.confirmedCount).toBe(3); // 1 Tier 0 + 2 live backfill
         expect(doneEv.stats.similarCount).toBe(2); // 2 Tier 0 similar_dish preserved
-        // All kept Tier 0 + live backfill hits were within 5 mi -> no false widening banner
-        expect(doneEv.widened).toBe(false);
-        expect(doneEv.effectiveRadiusMiles).toBe(5);
+        // Under #33 L7b, after Tier 0 exhausted 5 -> 10 -> 15 mi without reaching 3 confirmed hits,
+        // live backfill collapses to a single 15-mi wave and emits a matching widened SSE event.
+        expect(doneEv.widened).toBe(true);
+        expect(doneEv.effectiveRadiusMiles).toBe(15);
+        expect(events.some((e) => e.type === 'widened' && e.toMiles === 15)).toBe(true);
       }
 
       // Also verify 0 confirmed_menu (even with similar_dish present) falls through cleanly to live pipeline
@@ -2165,6 +2175,36 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
 
       let apiCalls = 0;
       const seenFieldMasks: string[] = [];
+      const detailsById: Record<string, Record<string, unknown>> = {
+        'gplace-closed-pho': {
+          id: 'gplace-closed-pho',
+          displayName: { text: 'Pho Ha Noi' },
+          formattedAddress: '969 Story Rd, San Jose, CA 95122',
+          location: { latitude: 37.3316, longitude: -121.8568 },
+          businessStatus: 'CLOSED_PERMANENTLY',
+          rating: 4.5,
+          userRatingCount: 500,
+        },
+        'gplace-open-annam': {
+          id: 'gplace-open-annam',
+          displayName: { text: 'Bun Bo Hue An Nam' },
+          formattedAddress: '740 Story Rd, San Jose, CA 95122',
+          location: { latitude: 37.3324, longitude: -121.8581 },
+          businessStatus: 'OPERATIONAL',
+          rating: 4.4,
+          userRatingCount: 800,
+        },
+        'gplace-open-penang': {
+          id: 'gplace-open-penang',
+          displayName: { text: 'Penang Curry House' },
+          formattedAddress: '300 S 2nd St, San Jose, CA 95113',
+          location: { latitude: 37.3335, longitude: -121.8861 },
+          businessStatus: 'OPERATIONAL',
+          rating: 4.3,
+          userRatingCount: 400,
+        },
+      };
+
       const mockFetch: HydratorFetchFn = async (url, init) => {
         apiCalls++;
         const mask = new Headers(init?.headers).get('X-Goog-FieldMask') ?? '';
@@ -2172,58 +2212,25 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
         if (url.includes(':searchText')) {
           const body = JSON.parse(String(init?.body ?? '{}')) as { textQuery?: string };
           const q = (body.textQuery ?? '').toLowerCase();
-          if (q.includes('pho ha noi')) {
-            return new Response(
-              JSON.stringify({
-                places: [
-                  {
-                    id: 'gplace-closed-pho',
-                    displayName: { text: 'Pho Ha Noi' },
-                    formattedAddress: '969 Story Rd, San Jose, CA 95122',
-                    location: { latitude: 37.3316, longitude: -121.8568 },
-                    businessStatus: 'CLOSED_PERMANENTLY',
-                    rating: 4.5,
-                    userRatingCount: 500,
-                  },
-                ],
-              }),
-              { status: 200, headers: { 'Content-Type': 'application/json' } },
-            );
-          }
-          if (q.includes('an nam')) {
-            return new Response(
-              JSON.stringify({
-                places: [
-                  {
-                    id: 'gplace-open-annam',
-                    displayName: { text: 'Bun Bo Hue An Nam' },
-                    formattedAddress: '740 Story Rd, San Jose, CA 95122',
-                    location: { latitude: 37.3324, longitude: -121.8581 },
-                    businessStatus: 'OPERATIONAL',
-                    rating: 4.4,
-                    userRatingCount: 800,
-                  },
-                ],
-              }),
-              { status: 200, headers: { 'Content-Type': 'application/json' } },
-            );
-          }
+          const id = q.includes('pho ha noi')
+            ? 'gplace-closed-pho'
+            : q.includes('an nam')
+              ? 'gplace-open-annam'
+              : 'gplace-open-penang';
           return new Response(
-            JSON.stringify({
-              places: [
-                {
-                  id: 'gplace-open-penang',
-                  displayName: { text: 'Penang Curry House' },
-                  formattedAddress: '300 S 2nd St, San Jose, CA 95113',
-                  location: { latitude: 37.3335, longitude: -121.8861 },
-                  businessStatus: 'OPERATIONAL',
-                  rating: 4.3,
-                  userRatingCount: 400,
-                },
-              ],
-            }),
+            JSON.stringify({ places: [{ id }] }),
             { status: 200, headers: { 'Content-Type': 'application/json' } },
           );
+        }
+        const match = /\/places\/([^/?]+)$/.exec(url);
+        if (match) {
+          const place = detailsById[decodeURIComponent(match[1])];
+          if (place) {
+            return new Response(JSON.stringify(place), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
         }
         return new Response('{}', { status: 404 });
       };
@@ -2233,7 +2240,8 @@ describe('Phase 1 — Stage B Precision, Fail-Closed, Modifiers, Broad Cuisine B
         fetchImpl: mockFetch,
       });
 
-      expect(seenFieldMasks.some((m) => m.includes('places.businessStatus'))).toBe(true);
+      expect(seenFieldMasks.some((m) => m === 'places.id')).toBe(true);
+      expect(seenFieldMasks.some((m) => m.includes('businessStatus'))).toBe(true);
       expect(h1.closedFilteredCount).toBe(1);
       expect(h1.restaurants.map((r) => r.name)).not.toContain('Pho Ha Noi');
       expect(h1.restaurants.length).toBe(2);

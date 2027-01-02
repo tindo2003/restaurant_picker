@@ -1,9 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { deduplicateRestaurants } from '../../../shared/cardFormat';
 import type {
   DishExpansion,
   ExpandResponse,
   GroundedDishChip,
   LocalIndexStatus,
+  PlacesHydrateResponse,
   SearchSSEEvent,
   SearchStats,
   VerifiedRestaurant,
@@ -13,6 +15,12 @@ import {
   getTelemetrySessionId,
   trackClientEvent,
 } from '../telemetry/telemetry';
+import { resolveRefreshLiveParams } from '../utils/radiusSync';
+import {
+  applyPlacesHydrationResult,
+  chunkHydrationKeys,
+  FILTER_HYDRATE_MAX_BATCH,
+} from '../utils/placesHydration';
 
 export interface ActiveSearchParams {
   query: string;
@@ -22,6 +30,8 @@ export interface ActiveSearchParams {
   lng: number;
   radiusMiles: number;
   presetId?: string | null;
+  locationLabel?: string;
+  isBayArea?: boolean;
 }
 
 export interface WidenNotice {
@@ -37,6 +47,12 @@ export interface VibePickerState {
   searchId: string;
 }
 
+export interface HydrationSelectionSync {
+  rev: number;
+  placeIdRemap: Map<string, string>;
+  removedPlaceIds: Set<string>;
+}
+
 export interface DishSearchState {
   searchId: string | null;
   expanding: boolean;
@@ -45,7 +61,7 @@ export interface DishSearchState {
   error: string | null;
   expansion: DishExpansion | null;
   vibePicker: VibePickerState | null;
-  mockMode: boolean;
+  mockMode: boolean | null;
   searchSource: 'local_index' | 'live_pipeline' | 'mock' | null;
   groundedChips: GroundedDishChip[];
   activeDishChipId: string | null;
@@ -60,7 +76,14 @@ export interface DishSearchState {
   hasMore: boolean;
   nextOffset: number;
   hasSearched: boolean;
+  locationLabel: string | null;
+  isBayArea: boolean | null;
+  hydratingKeys: ReadonlySet<string>;
+  attemptedKeys: ReadonlySet<string>;
+  lastHydrationSync: HydrationSelectionSync | null;
 }
+
+const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
 
 const INITIAL_STATE: DishSearchState = {
   searchId: null,
@@ -70,7 +93,7 @@ const INITIAL_STATE: DishSearchState = {
   error: null,
   expansion: null,
   vibePicker: null,
-  mockMode: true,
+  mockMode: null,
   searchSource: null,
   groundedChips: [],
   activeDishChipId: null,
@@ -85,6 +108,11 @@ const INITIAL_STATE: DishSearchState = {
   hasMore: false,
   nextOffset: 0,
   hasSearched: false,
+  locationLabel: null,
+  isBayArea: null,
+  hydratingKeys: EMPTY_KEY_SET,
+  attemptedKeys: EMPTY_KEY_SET,
+  lastHydrationSync: null,
 };
 
 const MAX_SELECTED_DISHES = 3;
@@ -117,19 +145,59 @@ export function isWithinLocalIndexBounds(
   return lat >= minLat && lat <= maxLat && lng >= minLng && lng <= maxLng;
 }
 
-export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
+export interface UseDishSearchOptions {
+  onHydrationSelectionSync?: (
+    placeIdRemap: Map<string, string>,
+    removedPlaceIds: Set<string>,
+  ) => void;
+}
+
+export function useDishSearch(
+  localIndexStatus?: LocalIndexStatus | null,
+  options?: UseDishSearchOptions,
+) {
   const [state, setState] = useState<DishSearchState>(INITIAL_STATE);
   const eventSourceRef = useRef<EventSource | null>(null);
   const expandAbortRef = useRef<AbortController | null>(null);
+  const hydrateControllersRef = useRef<Set<AbortController>>(new Set());
+  const attemptedKeysRef = useRef<Set<string>>(new Set());
+  const hydratingKeysRef = useRef<Set<string>>(new Set());
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
   const pendingVibeSearchIdRef = useRef<string | null>(null);
+  const onHydrationSelectionSyncRef = useRef(options?.onHydrationSelectionSync);
+  onHydrationSelectionSyncRef.current = options?.onHydrationSelectionSync;
+  const lastConsumedSyncRevRef = useRef(0);
   const stateRef = useRef<DishSearchState>(INITIAL_STATE);
   stateRef.current = state;
   const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
     localIndexStatus,
   );
   localIndexStatusRef.current = localIndexStatus;
+
+  useEffect(() => {
+    const sync = state.lastHydrationSync;
+    if (!sync || sync.rev <= lastConsumedSyncRevRef.current) return;
+    lastConsumedSyncRevRef.current = sync.rev;
+    onHydrationSelectionSyncRef.current?.(
+      sync.placeIdRemap,
+      sync.removedPlaceIds,
+    );
+  }, [state.lastHydrationSync]);
+
+  const abortInFlightHydrations = useCallback(() => {
+    for (const controller of hydrateControllersRef.current) {
+      controller.abort();
+    }
+    hydrateControllersRef.current.clear();
+  }, []);
+
+  const resetHydrationTracking = useCallback(() => {
+    abortInFlightHydrations();
+    attemptedKeysRef.current = new Set();
+    hydratingKeysRef.current = new Set();
+    lastConsumedSyncRevRef.current = 0;
+  }, [abortInFlightHydrations]);
 
   const closeStream = useCallback(() => {
     if (eventSourceRef.current) {
@@ -140,9 +208,135 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       expandAbortRef.current.abort();
       expandAbortRef.current = null;
     }
-  }, []);
+    abortInFlightHydrations();
+  }, [abortInFlightHydrations]);
+
+  const clearResults = useCallback(() => {
+    closeStream();
+    activeSearchIdRef.current = null;
+    pendingVibeSearchIdRef.current = null;
+    lastParamsRef.current = null;
+    setState(INITIAL_STATE);
+  }, [closeStream]);
 
   useEffect(() => closeStream, [closeStream]);
+
+  const requestHydration = useCallback((rawKeys: string[]) => {
+    const searchId = activeSearchIdRef.current;
+    if (!searchId || rawKeys.length === 0) return;
+
+    const freshKeys: string[] = [];
+    const batchSeen = new Set<string>();
+    for (const key of rawKeys) {
+      if (
+        !key ||
+        batchSeen.has(key) ||
+        attemptedKeysRef.current.has(key) ||
+        hydratingKeysRef.current.has(key)
+      ) {
+        continue;
+      }
+      batchSeen.add(key);
+      freshKeys.push(key);
+    }
+
+    if (freshKeys.length === 0) return;
+
+    for (const key of freshKeys) {
+      attemptedKeysRef.current.add(key);
+      hydratingKeysRef.current.add(key);
+    }
+    setState((prev) => ({
+      ...prev,
+      attemptedKeys: new Set(attemptedKeysRef.current),
+      hydratingKeys: new Set(hydratingKeysRef.current),
+    }));
+
+    const batches = chunkHydrationKeys(freshKeys, FILTER_HYDRATE_MAX_BATCH);
+    for (const batch of batches) {
+      const controller = new AbortController();
+      hydrateControllersRef.current.add(controller);
+
+      void (async () => {
+        try {
+          const res = await fetch('/api/places/hydrate', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ searchId, keys: batch }),
+            signal: controller.signal,
+          });
+          if (!res.ok) return;
+          const data = (await res.json()) as PlacesHydrateResponse;
+          if (controller.signal.aborted || activeSearchIdRef.current !== searchId) {
+            return;
+          }
+
+          setState((prev) => {
+            if (prev.searchId !== searchId) return prev;
+            const reconciled = applyPlacesHydrationResult({
+              restaurants: prev.restaurants,
+              groundedChips: prev.groundedChips,
+              activeDishChipId: prev.activeDishChipId,
+              selectedPlaceId: null,
+              response: data,
+            });
+            let nextHydrationSync = prev.lastHydrationSync;
+            if (
+              reconciled.placeIdRemap.size > 0 ||
+              reconciled.removedPlaceIds.size > 0
+            ) {
+              const carryUnconsumed =
+                prev.lastHydrationSync &&
+                prev.lastHydrationSync.rev > lastConsumedSyncRevRef.current
+                  ? prev.lastHydrationSync
+                  : null;
+              const mergedRemap = new Map<string, string>(
+                carryUnconsumed?.placeIdRemap ?? [],
+              );
+              for (const [oldId, newId] of reconciled.placeIdRemap.entries()) {
+                mergedRemap.set(oldId, newId);
+              }
+              const mergedRemoved = new Set<string>(
+                carryUnconsumed?.removedPlaceIds ?? [],
+              );
+              for (const removedId of reconciled.removedPlaceIds) {
+                mergedRemoved.add(removedId);
+              }
+              nextHydrationSync = {
+                rev: (prev.lastHydrationSync?.rev ?? 0) + 1,
+                placeIdRemap: mergedRemap,
+                removedPlaceIds: mergedRemoved,
+              };
+            }
+            return {
+              ...prev,
+              restaurants: reconciled.restaurants,
+              groundedChips: reconciled.groundedChips,
+              activeDishChipId: reconciled.activeDishChipId,
+              lastHydrationSync: nextHydrationSync,
+            };
+          });
+        } catch {
+          // Best-effort lazy hydration: failed keys remain in attemptedKeys for this search
+        } finally {
+          hydrateControllersRef.current.delete(controller);
+          if (activeSearchIdRef.current === searchId) {
+            for (const key of batch) {
+              hydratingKeysRef.current.delete(key);
+            }
+            setState((prev) =>
+              prev.searchId === searchId
+                ? {
+                    ...prev,
+                    hydratingKeys: new Set(hydratingKeysRef.current),
+                  }
+                : prev,
+            );
+          }
+        }
+      })();
+    }
+  }, []);
 
   const startStream = useCallback(
     (
@@ -152,6 +346,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         offset?: number;
         append?: boolean;
         searchId?: string;
+        initialMockMode?: boolean | null;
       } = {},
     ) => {
       closeStream();
@@ -160,6 +355,9 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
       const refresh = Boolean(options.refresh);
       const offset = options.offset ?? 0;
       const append = Boolean(options.append);
+      if (!append) {
+        resetHydrationTracking();
+      }
       const searchId =
         options.searchId ??
         (append
@@ -182,9 +380,13 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         error: null,
         vibePicker: null,
         hasSearched: true,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         ...(append
           ? {}
           : {
+              expansion: null,
+              mockMode: options.initialMockMode ?? null,
               restaurants: [],
               searchSource: null,
               groundedChips: [],
@@ -198,6 +400,9 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
               requestedRadiusMiles: params.radiusMiles,
               effectiveRadiusMiles: params.radiusMiles,
               statusMessage: `Searching for "${labelText}" within ${params.radiusMiles} mi…`,
+              hydratingKeys: EMPTY_KEY_SET,
+              attemptedKeys: EMPTY_KEY_SET,
+              lastHydrationSync: null,
             }),
       }));
 
@@ -276,7 +481,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
                         : r,
                     )
                   : [...prev.restaurants, event.restaurant];
-                return { ...prev, restaurants: nextList };
+                return {
+                  ...prev,
+                  restaurants: deduplicateRestaurants(nextList),
+                };
               });
               break;
             case 'done':
@@ -292,6 +500,18 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
                 loadingMore: false,
                 effectiveRadiusMiles: event.effectiveRadiusMiles,
                 requestedRadiusMiles: event.requestedRadiusMiles,
+                widenNotice: event.widened
+                  ? prev.widenNotice
+                    ? {
+                        ...prev.widenNotice,
+                        toMiles: event.effectiveRadiusMiles,
+                      }
+                    : {
+                        fromMiles: event.requestedRadiusMiles,
+                        toMiles: event.effectiveRadiusMiles,
+                        reason: '',
+                      }
+                  : null,
                 stats: event.stats,
                 searchSource: event.stats.searchSource ?? prev.searchSource,
                 hasMore: event.hasMore,
@@ -340,7 +560,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         });
       };
     },
-    [closeStream],
+    [closeStream, resetHydrationTracking],
   );
 
   /**
@@ -401,11 +621,24 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         loading: false,
         loadingMore: false,
         error: null,
+        expansion: null,
         vibePicker: null,
+        mockMode: null,
         searchSource: null,
         groundedChips: [],
         activeDishChipId: null,
+        requestedRadiusMiles: params.radiusMiles,
+        effectiveRadiusMiles: params.radiusMiles,
         widenNotice: null,
+        restaurants: [],
+        stats: null,
+        hasMore: false,
+        nextOffset: 0,
+        checked: 0,
+        total: 0,
+        hasSearched: false,
+        locationLabel: params.locationLabel ?? prev.locationLabel,
+        isBayArea: params.isBayArea ?? prev.isBayArea,
         statusMessage: `Understanding "${params.query}"…`,
       }));
 
@@ -456,6 +689,8 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             total: 0,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
             error: null,
           }));
@@ -481,10 +716,26 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
             searchId: resolvedSearchId,
             expanding: false,
             loading: false,
+            loadingMore: false,
+            hasSearched: false,
             expansion: data.expansion,
+            restaurants: [],
+            groundedChips: [],
+            activeDishChipId: null,
+            widenNotice: null,
+            stats: null,
+            hasMore: false,
+            nextOffset: 0,
+            checked: 0,
+            total: 0,
+            requestedRadiusMiles: params.radiusMiles,
+            effectiveRadiusMiles: params.radiusMiles,
             mockMode: data.mockMode,
             searchSource: data.mockMode ? 'mock' : 'live_pipeline',
+            locationLabel: params.locationLabel ?? prev.locationLabel,
+            isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
+            error: null,
             vibePicker: {
               expansion: data.expansion,
               selectedDishes: [suggested[0]],
@@ -501,6 +752,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           offset: 0,
           append: false,
           searchId: resolvedSearchId,
+          initialMockMode: data.mockMode,
         });
       } catch (err) {
         if (controller.signal.aborted) return;
@@ -525,10 +777,10 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     ) => {
       const snapshot = stateRef.current;
       const nextId = snapshot.activeDishChipId === chipId ? null : chipId;
+      const chip = chipId
+        ? snapshot.groundedChips.find((c) => c.id === chipId)
+        : null;
       if (!options?.silent) {
-        const chip = chipId
-          ? snapshot.groundedChips.find((c) => c.id === chipId)
-          : null;
         trackClientEvent(
           'dish_chip_click',
           {
@@ -547,8 +799,23 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
         ...prev,
         activeDishChipId: prev.activeDishChipId === chipId ? null : chipId,
       }));
+      if (nextId !== null) {
+        const chipKeys: string[] = [];
+        for (const r of snapshot.restaurants) {
+          if (r.placesHydrated !== false || !r.indexerRestaurantKey) continue;
+          const matchesChip =
+            r.matchedDishes?.some((d) => d.clusterKey === nextId) ||
+            Boolean(chip?.placeIds.includes(r.placeId));
+          if (matchesChip) {
+            chipKeys.push(r.indexerRestaurantKey);
+          }
+        }
+        if (chipKeys.length > 0) {
+          requestHydration(chipKeys);
+        }
+      }
     },
-    [],
+    [requestHydration],
   );
 
   const toggleVibeDish = useCallback((dish: string) => {
@@ -595,10 +862,16 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           radiusMiles: nextRadius,
           dishes: selectedDishes,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const searchVibeAsLiteral = useCallback(
@@ -622,10 +895,16 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
           dishes: undefined,
           literal: true,
         },
-        { refresh: false, offset: 0, append: false, searchId },
+        {
+          refresh: false,
+          offset: 0,
+          append: false,
+          searchId,
+          initialMockMode: state.mockMode,
+        },
       );
     },
-    [startStream, state.vibePicker],
+    [startStream, state.mockMode, state.vibePicker],
   );
 
   const refreshVibeIdeas = useCallback(
@@ -653,22 +932,30 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     [search, state.vibePicker],
   );
 
-  const refreshLive = useCallback(() => {
-    if (!lastParamsRef.current) return;
-    trackClientEvent(
-      'refresh_live_click',
-      {
-        priorSource: state.searchSource,
-        priorCount: state.restaurants.length,
-      },
-      activeSearchIdRef.current,
-    );
-    startStream(lastParamsRef.current, {
-      refresh: true,
-      offset: 0,
-      append: false,
-    });
-  }, [startStream, state.restaurants.length, state.searchSource]);
+  const refreshLive = useCallback(
+    (radiusOverride?: number) => {
+      if (!lastParamsRef.current) return;
+      const nextParams = resolveRefreshLiveParams(
+        lastParamsRef.current,
+        radiusOverride,
+      );
+      trackClientEvent(
+        'refresh_live_click',
+        {
+          priorSource: state.searchSource,
+          priorCount: state.restaurants.length,
+          radiusMiles: nextParams.radiusMiles,
+        },
+        activeSearchIdRef.current,
+      );
+      startStream(nextParams, {
+        refresh: true,
+        offset: 0,
+        append: false,
+      });
+    },
+    [startStream, state.restaurants.length, state.searchSource],
+  );
 
   const loadMore = useCallback(() => {
     if (!lastParamsRef.current || state.loadingMore || !state.hasMore) return;
@@ -702,6 +989,7 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
   return {
     state,
     search,
+    clearResults,
     selectDishChip,
     toggleVibeDish,
     confirmVibeSelection,
@@ -709,5 +997,6 @@ export function useDishSearch(localIndexStatus?: LocalIndexStatus | null) {
     refreshVibeIdeas,
     refreshLive,
     loadMore,
+    requestHydration,
   };
 }

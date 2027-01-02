@@ -117,6 +117,18 @@ a:focus-visible {
   border-color: var(--awning);
 }
 
+.zine-field-invalid,
+.zine-field:has(.zine-input[aria-invalid='true']) {
+  border-color: #b91c1c;
+  background: #fff2ee;
+}
+
+.zine-field-invalid:focus-within,
+.zine-field:has(.zine-input[aria-invalid='true']):focus-within {
+  border-color: #991b1b;
+  background: #fff5f2;
+}
+
 .zine-field-icon {
   color: var(--ink);
   flex-shrink: 0;
@@ -180,6 +192,20 @@ a:focus-visible {
   accent-color: var(--awning);
   cursor: pointer;
   margin: 0;
+}
+
+.radius-widened-pill {
+  display: inline-block;
+  align-self: flex-start;
+  margin-top: 2px;
+  padding: 1px 6px;
+  font-size: 0.68rem;
+  font-weight: 800;
+  line-height: 1.25;
+  color: var(--ink);
+  background: var(--mustard, #ffd23f);
+  border: 1.5px solid var(--ink);
+  white-space: nowrap;
 }
 
 .zine-go {
@@ -251,6 +277,17 @@ a:focus-visible {
 
 .banner-sub strong {
   color: var(--ink);
+}
+
+.location-draft-hint {
+  margin: 6px 0 0;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--ink);
+  display: inline-block;
+  padding: 3px 8px;
+  background: var(--cab);
+  border: 1.5px solid var(--ink);
 }
 
 .mode-tag {
@@ -349,18 +386,56 @@ a:focus-visible {
   background: #ecece6;
   display: flex;
   flex-direction: column;
+  isolation: isolate;
+  z-index: 0;
 }
 
 .map-frame {
   position: relative;
   flex: 1;
   min-height: 0;
+  isolation: isolate;
+  z-index: 0;
 }
 
 .leaflet-container {
   width: 100%;
   height: 100%;
   font-family: var(--font-sans);
+}
+
+.leaflet-marker-icon.dishmap-pin-wrapper,
+.leaflet-marker-icon.dishmap-origin-wrapper,
+.dishmap-pin-wrapper,
+.dishmap-origin-wrapper {
+  background: transparent;
+  border: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.leaflet-marker-icon.dishmap-pin-wrapper,
+.dishmap-pin-wrapper {
+  cursor: pointer;
+}
+
+.dishmap-pin-dot {
+  border-radius: 50%;
+  box-shadow: 0 2px 0 rgba(0, 0, 0, 0.65);
+  pointer-events: none;
+  flex-shrink: 0;
+}
+
+.dishmap-origin-dot {
+  width: 15px;
+  height: 15px;
+  border-radius: 50%;
+  background: #000000;
+  border: 3px solid var(--cab);
+  box-shadow: 0 0 0 2px #000000;
+  pointer-events: none;
+  flex-shrink: 0;
 }
 
 .map-bar {
@@ -641,6 +716,57 @@ a:focus-visible {
   padding: 11px 14px;
   font-size: 0.88rem;
   font-weight: 700;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.error-banner-text {
+  line-height: 1.45;
+}
+
+.error-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.banner-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1.5px solid var(--ink);
+  background: var(--chalk);
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 800;
+  padding: 4px 10px;
+  cursor: pointer;
+}
+
+.banner-action-btn:hover {
+  background: var(--cab);
+}
+
+.coverage-strip {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  border: 2px solid var(--ink);
+  background: var(--paper-tint);
+  color: var(--ink);
+  padding: 10px 14px;
+  font-size: 0.86rem;
+  font-weight: 700;
+  line-height: 1.45;
+}
+
+.coverage-strip-body {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
 }
 
 /* === Dish-First Clippings Grid === */
@@ -801,6 +927,39 @@ a:focus-visible {
   gap: 3px;
   font-weight: 700;
   color: var(--ink);
+}
+
+.meta-shimmer {
+  display: inline-block;
+  width: 96px;
+  height: 12px;
+  border-radius: 3px;
+  background: linear-gradient(
+    90deg,
+    var(--paper-tint) 25%,
+    #e6e1d6 50%,
+    var(--paper-tint) 75%
+  );
+  background-size: 200% 100%;
+  animation: dishmap-meta-shimmer 1.1s ease-in-out infinite;
+}
+
+@keyframes dishmap-meta-shimmer {
+  0% {
+    background-position: 200% 0;
+  }
+  100% {
+    background-position: -200% 0;
+  }
+}
+
+.filter-hydrating-indicator {
+  display: inline-flex;
+  align-items: center;
+  margin-left: 8px;
+  font-size: 0.76rem;
+  font-weight: 600;
+  color: var(--muted);
 }
 
 .open-text {
@@ -1005,6 +1164,7 @@ a:focus-visible {
     position: relative;
     top: 0;
     height: 62vh;
+    height: 62dvh;
     min-height: 340px;
     border-right: none;
     border-bottom: 2px solid var(--ink);
@@ -1215,7 +1375,8 @@ a:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spin {
+  .spin,
+  .meta-shimmer {
     animation: none;
   }
   .progress-fill {
