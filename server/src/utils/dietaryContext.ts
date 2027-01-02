@@ -86,14 +86,38 @@ const VIETNAMESE_DIACRITIC_REGEX =
 const TONAL_CHAY_WORD_REGEX = /^ch[áàảãạ]y$/iu;
 const ASCII_CHAY_WORD_REGEX = /^chay$/i;
 const WORD_OR_SEP_TOKEN_REGEX = /[\p{L}\p{N}]+|[^\p{L}\p{N}]+/gu;
-const WORD_JOIN_SEP_REGEX = /^(?:[ \t]+|-)$/;
+const WORD_JOIN_SEP_REGEX = /^(?:[\p{Zs}\t]+|-)$/u;
 const LETTER_WORD_REGEX = /^\p{L}+$/u;
+
+const TONAL_NEXT_CONNECTOR_STOP_WORDS = new Set([
+  'with',
+  'and',
+  'or',
+  'in',
+  'on',
+  'of',
+  'for',
+  'to',
+  'from',
+  'at',
+  'by',
+  'the',
+  'a',
+  'an',
+  'as',
+  'is',
+  'are',
+  'served',
+  'topped',
+  'va',
+]);
 
 interface TonalChayContext {
   hasTonal: boolean;
   hasBareTonal: boolean;
   prevWords: Set<string>;
-  nextWords: Set<string>;
+  leadingNextWords: Set<string>;
+  anyNextWords: Set<string>;
 }
 
 const CJK_VEG_REGEX =
@@ -325,14 +349,17 @@ function foldForCompoundMatch(text: string): string {
 }
 
 /**
- * Dynamically extracts immediate preceding/following folded ASCII words around
+ * Dynamically extracts paired preceding/following folded ASCII words around
  * every tonal `ch[áàảãạ]y` occurrence across fields in a single O(n) pass.
  * Excludes `'chay'` itself so genuine vegetarian forms like
- * "Com Chay Chay / Cơm Cháy Chay" never strip their trailing literal `chay`.
+ * "Com Chay Chay / Cơm Cháy Chay" never strip their trailing literal `chay`,
+ * and guards trailing words against generic connectors so `next`-only matches
+ * cannot collide on common English/Vietnamese function words.
  */
 function extractTonalChayContext(fields: string[]): TonalChayContext {
   const prevWords = new Set<string>();
-  const nextWords = new Set<string>();
+  const leadingNextWords = new Set<string>();
+  const anyNextWords = new Set<string>();
   let hasTonal = false;
   let hasBareTonal = false;
 
@@ -361,6 +388,7 @@ function extractTonalChayContext(fields: string[]): TonalChayContext {
       }
 
       let matchedNext = false;
+      let pairNext: string | null = null;
       if (
         i + 2 < tokens.length &&
         WORD_JOIN_SEP_REGEX.test(tokens[i + 1]) &&
@@ -370,8 +398,15 @@ function extractTonalChayContext(fields: string[]): TonalChayContext {
         if (/^[a-z]+$/.test(foldedNext)) {
           matchedNext = true;
           if (foldedNext !== 'chay') {
-            nextWords.add(foldedNext);
+            pairNext = foldedNext;
           }
+        }
+      }
+
+      if (pairNext !== null && !TONAL_NEXT_CONNECTOR_STOP_WORDS.has(pairNext)) {
+        anyNextWords.add(pairNext);
+        if (!matchedPrev) {
+          leadingNextWords.add(pairNext);
         }
       }
 
@@ -381,14 +416,26 @@ function extractTonalChayContext(fields: string[]): TonalChayContext {
     }
   }
 
-  return { hasTonal, hasBareTonal, prevWords, nextWords };
+  return {
+    hasTonal,
+    hasBareTonal,
+    prevWords,
+    leadingNextWords,
+    anyNextWords,
+  };
 }
 
 /**
- * Strips ONLY unaccented ASCII `chay` tokens whose immediate preceding or
- * following unaccented ASCII word matches a tonal `cháy`/`chảy` neighbor pair
- * (or bare ASCII `chay` when a bare tonal `cháy`/`chảy` exists). Never strips
- * `chay` adjacent to an accented Vietnamese word (e.g. "Cơm Chay"). Strictly O(n).
+ * Strips ONLY unaccented ASCII `chay` tokens that match a tonal `cháy`/`chảy`
+ * neighbor pair in O(n) time:
+ * - When `candPrev` is present, requires an exact `prev` match (so a mismatching
+ *   preceding word like `cua`/`mi`/`gio`/`xeo`/`bao` can never be overridden by
+ *   a shared trailing word), or a leading-tonal (`prev === null`) non-connector `next` match.
+ * - When `candPrev` is absent and `candNext` is present, matches non-connector `next`.
+ * - When bare (`!hasPrevWord && !hasNextWord`), matches `hasBareTonal` only when
+ *   the field contains no other Vietnamese diacritics (preserving accented titles
+ *   like "Súp Măng Cua (Chay)" and "Phở - Chay").
+ * Never strips `chay` immediately after an accented Vietnamese word (e.g. "Cơm Chay").
  */
 function stripTonalChayAsciiEchoes(
   text: string,
@@ -398,7 +445,7 @@ function stripTonalChayAsciiEchoes(
     !text ||
     (!tonalCtx.hasBareTonal &&
       tonalCtx.prevWords.size === 0 &&
-      tonalCtx.nextWords.size === 0)
+      tonalCtx.anyNextWords.size === 0)
   ) {
     return text;
   }
@@ -406,6 +453,19 @@ function stripTonalChayAsciiEchoes(
   const nfc = text.normalize('NFC');
   const tokens = nfc.match(WORD_OR_SEP_TOKEN_REGEX);
   if (!tokens) return nfc;
+
+  let fieldHasOtherDiacritic = false;
+  if (tonalCtx.hasBareTonal) {
+    for (const token of tokens) {
+      if (
+        !TONAL_CHAY_WORD_REGEX.test(token) &&
+        VIETNAMESE_DIACRITIC_REGEX.test(token)
+      ) {
+        fieldHasOtherDiacritic = true;
+        break;
+      }
+    }
+  }
 
   const out = tokens.slice();
   for (let i = 0; i < tokens.length; i++) {
@@ -428,15 +488,22 @@ function stripTonalChayAsciiEchoes(
     const nextHasDiacritic =
       hasNextWord && VIETNAMESE_DIACRITIC_REGEX.test(tokens[i + 2]);
 
-    const prevEcho =
-      hasPrevWord && tonalCtx.prevWords.has(tokens[i - 2].toLowerCase());
-    const nextEcho =
-      hasNextWord &&
-      !nextHasDiacritic &&
-      tonalCtx.nextWords.has(tokens[i + 2].toLowerCase());
-    const bareEcho = tonalCtx.hasBareTonal && !hasPrevWord && !hasNextWord;
+    const candPrev = hasPrevWord ? tokens[i - 2].toLowerCase() : null;
+    const candNext =
+      hasNextWord && !nextHasDiacritic ? tokens[i + 2].toLowerCase() : null;
 
-    if (prevEcho || nextEcho || bareEcho) {
+    let isEcho = false;
+    if (candPrev !== null) {
+      isEcho =
+        tonalCtx.prevWords.has(candPrev) ||
+        (candNext !== null && tonalCtx.leadingNextWords.has(candNext));
+    } else if (candNext !== null) {
+      isEcho = tonalCtx.anyNextWords.has(candNext);
+    } else if (!hasPrevWord && !hasNextWord) {
+      isEcho = tonalCtx.hasBareTonal && !fieldHasOtherDiacritic;
+    }
+
+    if (isEcho) {
       out[i] = ' ';
     }
   }
@@ -802,9 +869,17 @@ export function detectVegetarianContext(
       .normalize('NFC')
       .replace(NON_VEG_NEGATION_REGEX, ' ');
     const normRest = normalizeText(cleanedRest);
+    const restHasChay = hasNonVegTonalChayHomograph(cleanedRest)
+      ? hasVietnameseChay(
+          stripTonalChayAsciiEchoes(
+            cleanedRest,
+            extractTonalChayContext([cleanedRest]),
+          ),
+        )
+      : hasVietnameseChay(cleanedRest);
 
     if (
-      hasVietnameseChay(cleanedRest) ||
+      restHasChay ||
       VIETNAMESE_RESTAURANT_VEG_NFC_REGEX.test(cleanedRest) ||
       CJK_RESTAURANT_VEG_REGEX.test(cleanedRest) ||
       (normRest && RESTAURANT_VEG_ASCII_REGEX.test(normRest))

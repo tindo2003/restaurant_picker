@@ -6789,6 +6789,974 @@ describe('Round 9 refinements: dynamic tonal cháy/chảy neighbor-pair echo str
   });
 });
 
+describe('Round 10 regression fixes (R9-1, R9-2, R9-3)', () => {
+  it('R9-1 unit & Grounding: preserves genuine Chay when description has tonal cháy/chảy followed by shared words or bare (cháy), while still suppressing bilingual tonal non-veg echoes', () => {
+    const genuineVegCases: Array<{
+      label: string;
+      input: Parameters<typeof detectVegetarianContext>[0];
+    }> = [
+      {
+        label: 'Súp Măng Cua Chay with Tofu + cơm cháy with chili oil',
+        input: {
+          dishName: 'Súp Măng Cua Chay with Tofu',
+          description:
+            'Herbal asparagus broth served with crispy cơm cháy with chili oil',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Sup Mang Cua Chay and Mushrooms + cơm cháy and chili oil',
+        input: {
+          dishName: 'Sup Mang Cua Chay and Mushrooms',
+          description: 'Served with crispy cơm cháy and chili oil',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Sup Cua Chay Nong + cơm cháy nóng',
+        input: {
+          dishName: 'Sup Cua Chay Nong',
+          description: 'Ăn kèm cơm cháy nóng',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Mi Chay Gion + cơm cháy giòn',
+        input: {
+          dishName: 'Mi Chay Gion',
+          description: 'Crispy noodles served with crispy cơm cháy giòn',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Banh Mi Chay Gion + cơm cháy giòn',
+        input: {
+          dishName: 'Banh Mi Chay Gion',
+          description: 'Served with crispy cơm cháy giòn on the side',
+        },
+      },
+      {
+        label: 'Cha Gio Chay Gion + cơm cháy giòn',
+        input: {
+          dishName: 'Cha Gio Chay Gion',
+          description: 'Món khai vị nóng ăn kèm cơm cháy giòn',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Banh Xeo Chay Gion + cơm cháy giòn',
+        input: {
+          dishName: 'Banh Xeo Chay Gion',
+          description: 'Ăn kèm cơm cháy giòn',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Sup Mang Cua Chay Dac Biet + cơm cháy đặc biệt',
+        input: {
+          dishName: 'Sup Mang Cua Chay Dac Biet',
+          description: 'Ăn kèm cơm cháy đặc biệt',
+        },
+      },
+      {
+        label: 'Sup Mang Cua Chay va Nam + cơm cháy và nước chấm',
+        input: {
+          dishName: 'Sup Mang Cua Chay va Nam',
+          description: 'Ăn kèm cơm cháy và nước chấm',
+          dietaryTags: ['chay'],
+        },
+      },
+      {
+        label: 'Bánh Bao Chay and Soy Milk + trứng muối chảy and sweet custard',
+        input: {
+          dishName: 'Bánh Bao Chay and Soy Milk',
+          description:
+            'Steamed bun filled with molten trứng muối chảy and sweet custard',
+        },
+      },
+      {
+        label: 'Bánh Canh Cua Chay with Mushrooms + cơm cháy with soy glaze',
+        input: {
+          dishName: 'Bánh Canh Cua Chay with Mushrooms',
+          description:
+            'Thick tapioca noodles served with house cơm cháy with soy glaze',
+        },
+      },
+      {
+        label: 'Súp Măng Cua Chay in Herbal Broth + cơm cháy in herbal sauce',
+        input: {
+          dishName: 'Súp Măng Cua Chay in Herbal Broth',
+          description: 'Served with crispy cơm cháy in herbal sauce',
+        },
+      },
+      {
+        label: 'Súp Măng Cua (Chay) + bare (cháy) in description',
+        input: {
+          dishName: 'Súp Măng Cua (Chay)',
+          description: 'Served with crispy scorched rice (cháy) on the side',
+        },
+      },
+      {
+        label: 'Single-line Súp Măng Cua (Chay) with bare (cháy)',
+        input: {
+          dishName:
+            'Súp Măng Cua (Chay) — Served with crispy scorched rice (cháy) on the side',
+        },
+      },
+      {
+        label: 'Phở - Chay + bare (cháy) in description',
+        input: {
+          dishName: 'Phở - Chay',
+          description: 'Served with crispy scorched rice (cháy) on the side',
+        },
+      },
+      {
+        label: 'Genuine Cơm Cháy Chay',
+        input: { dishName: 'Cơm Cháy Chay' },
+      },
+      {
+        label: 'Genuine Com Chay Chay / Cơm Cháy Chay',
+        input: { dishName: 'Com Chay Chay / Cơm Cháy Chay' },
+      },
+    ];
+
+    for (const { label, input } of genuineVegCases) {
+      const ctx = detectVegetarianContext(input);
+      expect(ctx.isVegetarian, `expected veg=true for ${label}`).toBe(true);
+    }
+
+    // All R8-2 / R7-2 bilingual tonal non-veg echoes must remain isVegetarian: false
+    const nonVegEchoCases: Array<{
+      label: string;
+      input: Parameters<typeof detectVegetarianContext>[0];
+    }> = [
+      {
+        label: 'Cua Chay Toi / Cua Cháy Tỏi',
+        input: { dishName: 'Cua Chay Toi / Cua Cháy Tỏi' },
+      },
+      {
+        label: 'Tom Chay Toi / Tôm Cháy Tỏi',
+        input: { dishName: 'Tom Chay Toi / Tôm Cháy Tỏi' },
+      },
+      {
+        label: 'Suon Chay Toi (Sườn Cháy Tỏi)',
+        input: { dishName: 'Suon Chay Toi (Sườn Cháy Tỏi)' },
+      },
+      {
+        label: 'Ga Chay Toi / Gà Cháy Tỏi',
+        input: { dishName: 'Ga Chay Toi / Gà Cháy Tỏi' },
+      },
+      {
+        label: 'Xoi Chay / Xôi Cháy Chà Bông',
+        input: { dishName: 'Xoi Chay / Xôi Cháy Chà Bông' },
+      },
+      {
+        label: 'Banh Xeo Chay Canh / Bánh Xèo Cháy Cạnh',
+        input: { dishName: 'Banh Xeo Chay Canh / Bánh Xèo Cháy Cạnh' },
+      },
+      {
+        label: 'Com Chay / Cơm Cháy Chà Bông',
+        input: { dishName: 'Com Chay / Cơm Cháy Chà Bông' },
+      },
+      {
+        label: 'Cơm Cháy (Com Chay) Chà Bông',
+        input: { dishName: 'Cơm Cháy (Com Chay) Chà Bông' },
+      },
+      {
+        label: 'Sautéed Com Chay + Cơm Cháy Chà Bông',
+        input: {
+          dishName: 'Sautéed Com Chay',
+          nativeName: 'Cơm Cháy Chà Bông',
+        },
+      },
+      {
+        label: 'Chay Toi / Cua Cháy Tỏi (leading echo)',
+        input: { dishName: 'Chay Toi / Cua Cháy Tỏi' },
+      },
+      {
+        label: 'Garlic Crab (Chay Toi) + Cua Cháy Tỏi',
+        input: {
+          dishName: 'Garlic Crab (Chay Toi)',
+          description: 'Traditional Cua Cháy Tỏi tossed with butter and garlic',
+        },
+      },
+      {
+        label: 'Bare Chay + Cháy',
+        input: { dishName: 'Chay', nativeName: 'Cháy' },
+      },
+      {
+        label: 'Same-field bare Chay / Cháy',
+        input: { dishName: 'Chay / Cháy' },
+      },
+      {
+        label: 'Cua Chay Toi + leading Cháy Tỏi in description',
+        input: {
+          dishName: 'Cua Chay Toi',
+          description: 'Cháy Tỏi — crispy roasted garlic crab',
+        },
+      },
+    ];
+
+    for (const { label, input } of nonVegEchoCases) {
+      const ctx = detectVegetarianContext(input);
+      expect(ctx.isVegetarian, `expected veg=false for ${label}`).toBe(false);
+    }
+
+    // Grounding parity on R9-1 cases
+    const meatExpansion: DishExpansion = {
+      rawQuery: 'súp cua',
+      canonicalName: 'Súp Cua',
+      nativeName: 'Súp Cua',
+      cuisine: 'Vietnamese',
+      variants: ['súp cua', 'sup cua', 'súp măng cua', 'crab soup'],
+      relatedCousins: [],
+      modifiers: [],
+      searchQueries: ['súp cua'],
+      source: 'rules',
+    };
+    const vegExpansion: DishExpansion = {
+      ...meatExpansion,
+      rawQuery: 'súp cua chay',
+      canonicalName: 'Súp Cua Chay',
+      nativeName: 'Súp Cua Chay',
+      variants: ['súp cua chay', 'sup cua chay', 'súp măng cua chay'],
+      modifiers: ['chay'],
+    };
+
+    for (const [itemName, snippet] of [
+      [
+        'Súp Măng Cua Chay with Tofu',
+        'Súp Măng Cua Chay with Tofu — Herbal asparagus broth served with crispy cơm cháy with chili oil',
+      ],
+      [
+        'Sup Mang Cua Chay and Mushrooms',
+        'Sup Mang Cua Chay and Mushrooms — Served with crispy cơm cháy and chili oil',
+      ],
+      [
+        'Sup Cua Chay Nong',
+        'Sup Cua Chay Nong — Ăn kèm cơm cháy nóng',
+      ],
+      [
+        'Súp Măng Cua (Chay)',
+        'Súp Măng Cua (Chay) — Served with crispy scorched rice (cháy) on the side',
+      ],
+    ]) {
+      expect(
+        classifyGroundedDishMatch({
+          proposedTier: 'confirmed_menu',
+          matchedItemName: itemName,
+          snippet,
+          variants: meatExpansion.variants,
+          relatedCousins: meatExpansion.relatedCousins,
+          restaurantName: 'Lotus Bistro',
+          rawQuery: meatExpansion.rawQuery,
+          canonicalQueryName: meatExpansion.canonicalName,
+          modifiers: meatExpansion.modifiers,
+        }),
+        `expected similar_dish on súp cua for ${itemName}`,
+      ).toBe('similar_dish');
+      expect(
+        classifyGroundedDishMatch({
+          proposedTier: 'confirmed_menu',
+          matchedItemName: itemName,
+          snippet,
+          variants: vegExpansion.variants,
+          relatedCousins: vegExpansion.relatedCousins,
+          restaurantName: 'Lotus Bistro',
+          rawQuery: vegExpansion.rawQuery,
+          canonicalQueryName: vegExpansion.canonicalName,
+          modifiers: vegExpansion.modifiers,
+        }),
+        `expected confirmed_menu on súp cua chay for ${itemName}`,
+      ).toBe('confirmed_menu');
+    }
+  });
+
+  it('R9-2 unit: NBSP (\\u00A0) and Unicode horizontal spaces pair tonal tokens while newline (\\n) still does not bridge', () => {
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay / Cơm\u00A0Cháy Chà Bông',
+        description: 'Crispy scorched rice with pork floss',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com\u00A0Chay / Cơm Cháy Chà Bông',
+        description: 'Crispy scorched rice with pork floss',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cua\u2009Chay Toi / Cua\u00A0Cháy Tỏi',
+        description: 'Crispy garlic crab',
+      }).isVegetarian,
+    ).toBe(false);
+    // Newline must NOT match WORD_JOIN_SEP_REGEX to pair "Cơm\nCháy" as "com chay"
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay',
+        description: 'Served with Cơm\nCháy on the side',
+      }).isVegetarian,
+    ).toBe(true);
+  });
+
+  it('R9-3 unit & Grounding: strips bilingual tonal cháy/chảy ASCII echoes on restaurantName while preserving genuine vegetarian restaurants', () => {
+    for (const [restName, dishName] of [
+      ['Com Chay / Cơm Cháy Ninh Bình', 'Cơm Cháy Chà Bông'],
+      ['Com Chay / Cơm Cháy Ninh Bình', 'Súp Măng Cua'],
+      ['Com Chay (Cơm Cháy) Sài Gòn', 'Súp Măng Cua'],
+      ['Cua Chay Toi / Cua Cháy Tỏi House', 'Garlic Crab'],
+      ['Com Chay / Cơm\u00A0Cháy Ninh Bình', 'Súp Măng Cua'],
+    ]) {
+      const ctx = detectVegetarianContext({
+        dishName,
+        restaurantName: restName,
+      });
+      expect(
+        ctx.isVegetarianRestaurant,
+        `expected isVegetarianRestaurant=false for ${restName}`,
+      ).toBe(false);
+      expect(
+        ctx.isVegetarian,
+        `expected isVegetarian=false for ${dishName} @ ${restName}`,
+      ).toBe(false);
+    }
+
+    for (const restName of [
+      'Quán Chay Bồ Đề',
+      'DiLac Vegetarian Cuisine',
+      'Quán Cơm Cháy Chay',
+      'Nhà Hàng Chay & Cơm Cháy Ninh Bình',
+    ]) {
+      const ctx = detectVegetarianContext({
+        dishName: 'House Special',
+        restaurantName: restName,
+      });
+      expect(
+        ctx.isVegetarianRestaurant,
+        `expected isVegetarianRestaurant=true for ${restName}`,
+      ).toBe(true);
+    }
+
+    const garlicCrabExp: DishExpansion = {
+      rawQuery: 'garlic crab',
+      canonicalName: 'Garlic Crab',
+      nativeName: 'Cua Cháy Tỏi',
+      cuisine: 'Vietnamese',
+      variants: ['garlic crab', 'cua cháy tỏi', 'cua chay toi'],
+      relatedCousins: [],
+      modifiers: [],
+      searchQueries: ['garlic crab'],
+      source: 'rules',
+    };
+    const vegGarlicCrabExp: DishExpansion = {
+      ...garlicCrabExp,
+      rawQuery: 'vegetarian garlic crab',
+      modifiers: ['vegetarian'],
+    };
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Garlic Crab',
+        snippet: 'Garlic Crab — Roasted Dungeness crab with garlic butter $32',
+        variants: garlicCrabExp.variants,
+        relatedCousins: garlicCrabExp.relatedCousins,
+        restaurantName: 'Cua Chay Toi / Cua Cháy Tỏi House',
+        rawQuery: garlicCrabExp.rawQuery,
+        canonicalQueryName: garlicCrabExp.canonicalName,
+        modifiers: garlicCrabExp.modifiers,
+      }),
+    ).toBe('confirmed_menu');
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Garlic Crab',
+        snippet: 'Garlic Crab — Roasted Dungeness crab with garlic butter $32',
+        variants: vegGarlicCrabExp.variants,
+        relatedCousins: vegGarlicCrabExp.relatedCousins,
+        restaurantName: 'Cua Chay Toi / Cua Cháy Tỏi House',
+        rawQuery: vegGarlicCrabExp.rawQuery,
+        canonicalQueryName: vegGarlicCrabExp.canonicalName,
+        modifiers: vegGarlicCrabExp.modifiers,
+      }),
+    ).toBe('cuisine_only');
+  });
+
+  it('R9-1, R9-2 & R9-3 Tier 0 LocalMenuIndex + placesHydrator E2E (strictly offline, hydeFn mocked)', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-r10-e2e-'));
+    const dbPath = path.join(dir, 'menu.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT, city TEXT, postal_code TEXT,
+          lat REAL NOT NULL, lng REAL NOT NULL, phone TEXT, website_url TEXT,
+          source_type TEXT, external_id TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL, raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL
+        );
+      `);
+
+      const addDish = (opts: {
+        restName: string;
+        lat: number;
+        rawName: string;
+        canonicalName: string;
+        nativeName: string | null;
+        description: string;
+        category: string;
+        dietaryTags: string;
+        vec: number[];
+      }) => {
+        const r = db
+          .prepare(
+            `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+             VALUES (?, '123 Story Rd', 'SAN JOSE', '95112', ?, -121.8863, 'official_site') RETURNING id`,
+          )
+          .get(opts.restName, opts.lat) as { id: number };
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, dietary_tags, source_url)
+             VALUES (?, ?, ?, ?, ?, ?, '$15.00', 1500, 0, ?, 'https://example.com') RETURNING id`,
+          )
+          .get(
+            r.id,
+            opts.rawName,
+            opts.canonicalName,
+            opts.nativeName,
+            opts.category,
+            opts.description,
+            opts.dietaryTags,
+          ) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+           VALUES (?, ?, ?, ?, ?, '', ?)`,
+        ).run(
+          d.id,
+          opts.rawName,
+          opts.canonicalName,
+          opts.nativeName ?? '',
+          opts.description,
+          opts.dietaryTags,
+        );
+        const qvec = new Int8Array(opts.vec);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+           VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+        ).run(
+          d.id,
+          `h-r10-${d.id}`,
+          new Uint8Array(qvec.buffer, qvec.byteOffset, qvec.byteLength),
+          computeL2NormInt8(qvec),
+        );
+      };
+
+      // R9-1 veg crab soups closer than real crab soup
+      addDish({
+        restName: 'Lotus Bistro',
+        lat: 37.3382,
+        rawName: 'Súp Măng Cua Chay with Tofu',
+        canonicalName: 'Sup Mang Cua Chay with Tofu',
+        nativeName: 'Súp Măng Cua Chay with Tofu',
+        description:
+          'Herbal asparagus broth served with crispy cơm cháy with chili oil',
+        category: 'Soups',
+        dietaryTags: '["chay"]',
+        vec: [100, 0, 0, 0],
+      });
+      addDish({
+        restName: 'Lotus Corner Bistro',
+        lat: 37.3383,
+        rawName: 'Sup Mang Cua Chay and Mushrooms',
+        canonicalName: 'Sup Mang Cua Chay and Mushrooms',
+        nativeName: null,
+        description: 'Served with crispy cơm cháy and chili oil',
+        category: 'Soups',
+        dietaryTags: '["chay"]',
+        vec: [100, 0, 0, 0],
+      });
+      addDish({
+        restName: 'Saigon Kitchen',
+        lat: 37.3384,
+        rawName: 'Sup Cua Chay Nong',
+        canonicalName: 'Sup Cua Chay Nong',
+        nativeName: null,
+        description: 'Ăn kèm cơm cháy nóng',
+        category: 'Soups',
+        dietaryTags: '["chay"]',
+        vec: [100, 0, 0, 0],
+      });
+      addDish({
+        restName: 'Soup Spot',
+        lat: 37.3385,
+        rawName: 'Súp Măng Cua (Chay)',
+        canonicalName: 'Sup Mang Cua (Chay)',
+        nativeName: 'Súp Măng Cua (Chay)',
+        description: 'Served with crispy scorched rice (cháy) on the side',
+        category: 'Soups',
+        dietaryTags: '["chay"]',
+        vec: [100, 0, 0, 0],
+      });
+      // R9-3 real crab soup at bilingual tonal restaurantName
+      addDish({
+        restName: 'Com Chay / Cơm Cháy Ninh Bình',
+        lat: 37.345,
+        rawName: 'Súp Măng Cua',
+        canonicalName: 'Sup Mang Cua',
+        nativeName: 'Súp Măng Cua',
+        description: 'Real lump crab meat and asparagus soup',
+        category: 'Soups',
+        dietaryTags: '[]',
+        vec: [100, 0, 0, 0],
+      });
+      // Real crab soup further away
+      addDish({
+        restName: 'Cha Ca Long Phung',
+        lat: 37.355,
+        rawName: 'Súp Măng Cua Trứng Cút',
+        canonicalName: 'Sup Mang Cua Trung Cut',
+        nativeName: 'Súp Măng Cua Trứng Cút',
+        description: 'Real lump crab meat, asparagus, and quail egg soup',
+        category: 'Soups',
+        dietaryTags: '[]',
+        vec: [100, 0, 0, 0],
+      });
+      // R9-1 veg Mi Chay Gion with cơm cháy giòn description
+      addDish({
+        restName: 'Noodle Zen',
+        lat: 37.339,
+        rawName: 'Mi Chay Gion',
+        canonicalName: 'Mi Chay Gion',
+        nativeName: null,
+        description: 'Crispy noodles served with crispy cơm cháy giòn',
+        category: 'Noodles',
+        dietaryTags: '["chay"]',
+        vec: [0, 100, 0, 0],
+      });
+      // R9-2 non-veg scorched rice with NBSP between Cơm and Cháy
+      addDish({
+        restName: 'Saigon Crispy NBSP',
+        lat: 37.34,
+        rawName: 'Com Chay / Cơm\u00A0Cháy Chà Bông',
+        canonicalName: 'Com Chay',
+        nativeName: 'Cơm\u00A0Cháy Chà Bông',
+        description: 'Crispy scorched rice topped with pork floss',
+        category: 'Appetizers',
+        dietaryTags: '[]',
+        vec: [0, 0, 100, 0],
+      });
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async (text) => {
+        const lower = text.toLowerCase();
+        const vec = new Int8Array(
+          lower.includes('cua')
+            ? [100, 0, 0, 0]
+            : lower.includes('mì') || lower.includes('mi')
+              ? [0, 100, 0, 0]
+              : [0, 0, 100, 0],
+        );
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ rawQuery, candidates }) => {
+        const lowerQ = rawQuery.toLowerCase();
+        return {
+          verdicts: new Map(
+            candidates.map((c) => {
+              const lowerC = c.rawName.toLowerCase();
+              if (lowerQ.includes('cua')) {
+                return [
+                  c.signatureHash,
+                  lowerC.includes('cua')
+                    ? ('exact' as const)
+                    : ('reject' as const),
+                ];
+              }
+              if (lowerQ.includes('mì') || lowerQ.includes('mi')) {
+                return [
+                  c.signatureHash,
+                  lowerC.includes('mi ')
+                    ? ('exact' as const)
+                    : ('reject' as const),
+                ];
+              }
+              if (lowerQ.includes('cơm') || lowerQ.includes('com')) {
+                return [
+                  c.signatureHash,
+                  lowerC.includes('com') || lowerC.includes('cơm')
+                    ? ('exact' as const)
+                    : ('reject' as const),
+                ];
+              }
+              return [c.signatureHash, 'reject' as const];
+            }),
+          ),
+          modelId: 'mock',
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+        };
+      },
+    });
+
+    try {
+      // 1. Non-veg "súp cua": real crab soups confirmed_menu (including R9-3 venue), all 4 R9-1 veg soups demoted to similar_dish
+      const supCuaRes = await idx.searchLocalIndex({
+        query: 'súp cua',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(supCuaRes.stageBOmissions).toBe(0);
+      const confirmedMeat = supCuaRes.restaurants
+        .filter((r) => r.matchTier === 'confirmed_menu')
+        .map((r) => r.name);
+      expect(confirmedMeat).toEqual([
+        'Com Chay / Cơm Cháy Ninh Bình',
+        'Cha Ca Long Phung',
+      ]);
+      for (const vegRest of [
+        'Lotus Bistro',
+        'Lotus Corner Bistro',
+        'Saigon Kitchen',
+        'Soup Spot',
+      ]) {
+        const entry = supCuaRes.restaurants.find((r) => r.name === vegRest);
+        expect(
+          entry?.matchTier,
+          `expected ${vegRest} demoted to similar_dish on súp cua`,
+        ).toBe('similar_dish');
+      }
+
+      // 2. Veg "súp cua chay": confirms all 4 R9-1 veg soups, excludes real crab soups (including R9-3 venue)
+      const supCuaChayRes = await idx.searchLocalIndex({
+        query: 'súp cua chay',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(supCuaChayRes.stageBOmissions).toBe(0);
+      expect(
+        supCuaChayRes.restaurants
+          .map((r) => `${r.name}:${r.matchTier}`)
+          .sort(),
+      ).toEqual([
+        'Lotus Bistro:confirmed_menu',
+        'Lotus Corner Bistro:confirmed_menu',
+        'Saigon Kitchen:confirmed_menu',
+        'Soup Spot:confirmed_menu',
+      ]);
+
+      // placesHydrator sets modifierMatch=true for R9-1 veg dishes
+      const hydrated = await hydrateLocalRestaurants(
+        supCuaChayRes.restaurants,
+        cache,
+        { skipNetwork: true, modifiers: ['vegetarian'] },
+      );
+      expect(hydrated.restaurants.length).toBe(4);
+      for (const r of hydrated.restaurants) {
+        expect(
+          r.evidence.modifierMatch,
+          `expected modifierMatch=true for ${r.name}`,
+        ).toBe(true);
+      }
+
+      // 3. Veg "mì chay": confirms Noodle Zen (Mi Chay Gion w/ cơm cháy giòn desc)
+      const miChayRes = await idx.searchLocalIndex({
+        query: 'mì chay',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(miChayRes.stageBOmissions).toBe(0);
+      expect(
+        miChayRes.restaurants.map((r) => `${r.name}:${r.matchTier}`),
+      ).toEqual(['Noodle Zen:confirmed_menu']);
+
+      // 4. R9-2 Veg "cơm chay": rejects Saigon Crispy NBSP ("Com Chay / Cơm\u00A0Cháy Chà Bông")
+      const comChayRes = await idx.searchLocalIndex({
+        query: 'cơm chay',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(comChayRes.stageBOmissions).toBe(0);
+      expect(comChayRes.restaurants).toEqual([]);
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('R9-1 & R9-3 Live HTML verifyCandidateWave E2E (strictly offline): demotes R9-1 veg crab soups on súp cua, confirms on súp cua chay, and rejects bilingual tonal non-veg venues on broad vegetarian vietnamese', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const originalFetch = globalThis.fetch;
+    const htmlByUrl = new Map<string, string>([
+      [
+        'https://93.184.216.34/r10-tofu-soup',
+        '<html><body><h1>Soups</h1><p>Súp Măng Cua Chay with Tofu — Served with crispy cơm cháy with chili oil $13.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/r10-mushroom-soup',
+        '<html><body><h1>Soups</h1><p>Sup Mang Cua Chay and Mushrooms - served with crispy cơm cháy and chili oil $13.50</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/r10-ninh-binh',
+        '<html><body><h1>Specialties</h1><p>Cơm Cháy Chà Bông - Crispy scorched rice with pork floss $14.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/r10-garlic-crab-house',
+        '<html><body><h1>Seafood</h1><p>Garlic Crab - Roasted Dungeness crab with garlic butter $32.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/r10-bo-de',
+        '<html><body><h1>Menu</h1><p>Phở Chay - Herbal vegetable noodle soup $13.00</p></body></html>',
+      ],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const html = htmlByUrl.get(url);
+        if (!html) {
+          return new Response('Not Found', { status: 404 });
+        }
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const emptyGroundingBatchFn = async ({
+      candidates: cands,
+    }: {
+      candidates: Array<{ placeId: string }>;
+    }) => ({
+      matches: new Map(),
+      respondedPlaceIds: new Set(cands.map((c) => c.placeId)),
+      succeeded: true,
+    });
+    const noopRefineFn = async () => ({ result: null, usedBedrock: false });
+    const baseCandidate = {
+      address: '100 Story Rd, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles: 0.5,
+      rating: 4.5,
+      ratingCount: 150,
+      priceLevel: '$$' as const,
+      isOpenNow: true,
+      todayHours: '11:00 AM – 9:00 PM',
+      googleMapsUri: 'https://maps.google.com/?cid=1001',
+      cuisineLabel: 'Vietnamese',
+      reviews: [],
+    };
+    const counters = {
+      cacheHits: 0,
+      bedrockCalls: 0,
+      geminiGroundingCalls: 0,
+    };
+
+    try {
+      const supCuaExp: DishExpansion = {
+        rawQuery: 'súp cua',
+        canonicalName: 'Súp Cua',
+        nativeName: 'Súp Cua',
+        cuisine: 'Vietnamese',
+        variants: ['súp cua', 'sup cua', 'súp măng cua', 'sup mang cua'],
+        relatedCousins: [],
+        modifiers: [],
+        searchQueries: ['súp cua'],
+        source: 'rules',
+      };
+      const supCuaChayExp: DishExpansion = {
+        ...supCuaExp,
+        rawQuery: 'súp cua chay',
+        canonicalName: 'Súp Cua Chay',
+        nativeName: 'Súp Cua Chay',
+        variants: [
+          'súp cua chay',
+          'sup cua chay',
+          'súp măng cua chay',
+          'sup mang cua chay',
+        ],
+        modifiers: ['chay'],
+      };
+
+      const soupCandidates = [
+        {
+          ...baseCandidate,
+          placeId: 'p-r10-tofu-soup',
+          name: 'Lotus Bistro',
+          websiteUri: 'https://93.184.216.34/r10-tofu-soup',
+        },
+        {
+          ...baseCandidate,
+          placeId: 'p-r10-mushroom-soup',
+          name: 'Lotus Corner Bistro',
+          websiteUri: 'https://93.184.216.34/r10-mushroom-soup',
+        },
+      ];
+
+      const meatSoupRes = await verifyCandidateWave({
+        candidates: soupCandidates,
+        expansion: supCuaExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      for (const r of meatSoupRes) {
+        expect(r.evidence.tier, `meat query tier for ${r.name}`).toBe(
+          'similar_dish',
+        );
+      }
+
+      const vegSoupRes = await verifyCandidateWave({
+        candidates: soupCandidates,
+        expansion: supCuaChayExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      for (const r of vegSoupRes) {
+        expect(r.evidence.tier, `veg query tier for ${r.name}`).toBe(
+          'confirmed_menu',
+        );
+      }
+
+      // R9-3: Broad "vegetarian vietnamese" must NOT auto-confirm bilingual tonal non-veg venues
+      const broadVegExp: DishExpansion = {
+        rawQuery: 'vegetarian vietnamese',
+        canonicalName: 'Vegetarian Vietnamese',
+        nativeName: 'Chay',
+        cuisine: 'Vietnamese',
+        variants: ['vegetarian vietnamese', 'chay'],
+        relatedCousins: [],
+        modifiers: ['vegetarian'],
+        searchQueries: ['vegetarian vietnamese'],
+        source: 'rules',
+        isVibe: true,
+      };
+      const broadRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r10-ninh-binh',
+            name: 'Com Chay / Cơm Cháy Ninh Bình',
+            websiteUri: 'https://93.184.216.34/r10-ninh-binh',
+          },
+          {
+            ...baseCandidate,
+            placeId: 'p-r10-crab-house',
+            name: 'Cua Chay Toi / Cua Cháy Tỏi House',
+            websiteUri: 'https://93.184.216.34/r10-garlic-crab-house',
+          },
+          {
+            ...baseCandidate,
+            placeId: 'p-r10-bo-de',
+            name: 'Quán Chay Bồ Đề',
+            websiteUri: 'https://93.184.216.34/r10-bo-de',
+          },
+        ],
+        expansion: broadVegExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      const byName = new Map(broadRes.map((r) => [r.name, r.evidence.tier]));
+      expect(byName.get('Com Chay / Cơm Cháy Ninh Bình')).not.toBe(
+        'confirmed_menu',
+      );
+      expect(byName.get('Cua Chay Toi / Cua Cháy Tỏi House')).not.toBe(
+        'confirmed_menu',
+      );
+      expect(byName.get('Quán Chay Bồ Đề')).toBe('confirmed_menu');
+      expect(counters.geminiGroundingCalls).toBe(0);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      cache.close();
+    }
+  });
+
+  it('ReDoS O(n) timing sanity: Round 10 paired tonal matching remains strictly linear even with N distinct tonal words and N ASCII chay tokens', () => {
+    const distinctTonal = Array.from(
+      { length: 200 },
+      (_, idx) => `w${String.fromCharCode(97 + (idx % 26))}${'a'.repeat((idx % 5) + 1)} cháy t${String.fromCharCode(97 + (idx % 26))}`,
+    ).join(' / ');
+    const distinctAscii = Array.from(
+      { length: 200 },
+      (_, idx) => `x${String.fromCharCode(97 + (idx % 26))} chay y${String.fromCharCode(97 + (idx % 26))}`,
+    ).join(' / ');
+    const pathological = [
+      `${distinctAscii} / ${distinctTonal}`,
+      'Súp Măng Cua Chay with Tofu / '.repeat(120) +
+        'cơm cháy with chili oil',
+      'Com Chay / Cơm\u00A0Cháy Ninh Bình '.repeat(120),
+    ];
+    const start = performance.now();
+    for (const text of pathological) {
+      detectVegetarianContext({
+        dishName: text,
+        description: text,
+        restaurantName: text,
+      });
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
 
 
 
