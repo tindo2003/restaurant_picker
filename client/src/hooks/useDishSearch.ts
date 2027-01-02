@@ -771,22 +771,30 @@ export function useDishSearch(
   );
 
   const selectDishChip = useCallback(
-    (chipId: string | null) => {
+    (
+      chipId: string | null,
+      options?: { silent?: boolean; filteredCount?: number },
+    ) => {
       const snapshot = stateRef.current;
       const nextId = snapshot.activeDishChipId === chipId ? null : chipId;
       const chip = chipId
         ? snapshot.groundedChips.find((c) => c.id === chipId)
         : null;
-      trackClientEvent(
-        'dish_chip_click',
-        {
-          chipId: nextId,
-          label: chip?.label ?? 'All',
-          active: nextId !== null,
-          restaurantCount: chip?.restaurantCount ?? snapshot.restaurants.length,
-        },
-        snapshot.searchId,
-      );
+      if (!options?.silent) {
+        trackClientEvent(
+          'dish_chip_click',
+          {
+            chipId: nextId,
+            label: chip?.label ?? 'All',
+            active: nextId !== null,
+            restaurantCount:
+              typeof options?.filteredCount === 'number'
+                ? options.filteredCount
+                : (chip?.restaurantCount ?? snapshot.restaurants.length),
+          },
+          snapshot.searchId,
+        );
+      }
       setState((prev) => ({
         ...prev,
         activeDishChipId: prev.activeDishChipId === chipId ? null : chipId,

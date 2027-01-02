@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, RotateCcw } from 'lucide-react';
 import type { DishExpansion, VerifiedRestaurant } from '../../../shared/types';
 import {
   createScrollArmedHydrationObserver,
@@ -27,6 +27,12 @@ interface ResultListProps {
   hasSearched: boolean;
   nowMs?: number;
   onLoadMore: () => void;
+  effectiveRadiusMiles: number;
+  isFilterEmpty: boolean;
+  activeFilterLabels: string[];
+  unfilteredMatchCount: number;
+  hiddenUnverifiedCount: number;
+  onResetFilters: () => void;
 }
 
 export function ResultList({
@@ -49,6 +55,12 @@ export function ResultList({
   hasSearched,
   nowMs,
   onLoadMore,
+  effectiveRadiusMiles,
+  isFilterEmpty,
+  activeFilterLabels,
+  unfilteredMatchCount,
+  hiddenUnverifiedCount,
+  onResetFilters,
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
   const showSimilarSection = similar.length > 0;
@@ -137,13 +149,50 @@ export function ResultList({
   if (!loading && verified.length === 0 && similar.length === 0) {
     return (
       <div className="status-stack" ref={containerRef}>
-        <div className="empty-state">
-          <h2>No verified matches inside this circle</h2>
-          <p>
-            Turn off &ldquo;On menu only&rdquo; or &ldquo;Open now&rdquo;, widen your
-            radius slider, or inspect the unverified nearby spots below.
-          </p>
-        </div>
+        {isFilterEmpty ? (
+          <div className="empty-state empty-state--filtered" role="status">
+            <h2>No spots match your current filters</h2>
+            <p>
+              {unfilteredMatchCount > 0 ? (
+                <>
+                  All <strong>{unfilteredMatchCount}</strong> matching{' '}
+                  {unfilteredMatchCount === 1 ? 'spot' : 'spots'} within{' '}
+                  {effectiveRadiusMiles} mi{' '}
+                  {unfilteredMatchCount === 1 ? 'is' : 'are'} hidden by:{' '}
+                  <strong>{activeFilterLabels.join(', ')}</strong>.
+                </>
+              ) : (
+                <>
+                  All <strong>{hiddenUnverifiedCount}</strong> unverified nearby{' '}
+                  {hiddenUnverifiedCount === 1 ? 'spot' : 'spots'} within{' '}
+                  {effectiveRadiusMiles} mi{' '}
+                  {hiddenUnverifiedCount === 1 ? 'is' : 'are'} hidden by:{' '}
+                  <strong>{activeFilterLabels.join(', ')}</strong>.
+                </>
+              )}
+            </p>
+            <div className="empty-state-actions">
+              <button
+                id="empty-reset-filters-btn"
+                type="button"
+                className="empty-reset-btn"
+                onClick={onResetFilters}
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+                Reset all filters
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="empty-state" role="status">
+            <h2>No verified matches within {effectiveRadiusMiles} mi</h2>
+            <p>
+              {unverified.length > 0
+                ? `We couldn't confirm this dish inside ${effectiveRadiusMiles} mi. Try widening your radius slider, checking live menus, or inspecting the ${unverified.length} unverified nearby ${unverified.length === 1 ? 'spot' : 'spots'} below.`
+                : `We couldn't find matching spots inside ${effectiveRadiusMiles} mi. Try widening your radius slider, picking a broader dish name, or running a live check.`}
+            </p>
+          </div>
+        )}
 
         {unverified.length > 0 && (
           <>
@@ -155,7 +204,8 @@ export function ResultList({
             >
               {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
               {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-              {expansion?.inferredCuisine || ''} spots
+              {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+              {unverified.length === 1 ? 'spot' : 'spots'}
             </button>
             {showUnverified && (
               <div className="clippings-grid">
@@ -268,7 +318,8 @@ export function ResultList({
           >
             {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
             {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-            {expansion?.inferredCuisine || ''} spots
+            {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+            {unverified.length === 1 ? 'spot' : 'spots'}
           </button>
 
           {showUnverified && (

@@ -2,17 +2,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
   BayAreaPreset,
   LocalIndexStatus,
-  VerifiedRestaurant,
 } from '../../shared/types';
-import { resolveRestaurantOpenState } from '../../shared/hours';
-import { compareRestaurants } from '../../shared/sortRestaurants';
-import { FilterBar, type FilterState } from './components/FilterBar';
+import { FilterBar } from './components/FilterBar';
 import { MapView } from './components/MapView';
 import { ProgressBanner } from './components/ProgressBanner';
 import { ResultList } from './components/ResultList';
 import { SearchBar } from './components/SearchBar';
 import { useDishSearch } from './hooks/useDishSearch';
 import { createClientSearchId, trackClientEvent } from './telemetry/telemetry';
+import {
+  DEFAULT_FILTERS,
+  filterRestaurantResults,
+  resetNarrowingFilters,
+  type FilterState,
+} from './utils/filterResults';
 import {
   bindHealthRefreshLifecycle,
   createHealthRefresher,
@@ -39,7 +42,6 @@ import {
 import {
   getPrioritizedUnhydratedKeys,
   needsPlacesFilterHydration,
-  passesMinRatingWithPendingHydration,
 } from './utils/placesHydration';
 
 const DEFAULT_PRESETS: BayAreaPreset[] = [
@@ -82,13 +84,7 @@ export function App() {
   const locationInputRef = useRef<HTMLInputElement | null>(null);
   const geocodeGuardRef = useRef(createAsyncRequestGuard());
 
-  const [filters, setFilters] = useState<FilterState>({
-    openNow: false,
-    confirmedOnly: false,
-    price: 'all',
-    minRating: 0,
-    sortBy: 'best',
-  });
+  const [filters, setFilters] = useState<FilterState>(DEFAULT_FILTERS);
 
   const handleHydrationSelectionSync = useCallback(
     (placeIdRemap: Map<string, string>, removedPlaceIds: Set<string>) => {
@@ -325,6 +321,8 @@ export function App() {
         setSelectedPlaceId(null);
         setShowUnverified(false);
       }
+
+      setFilters((prev) => resetNarrowingFilters(prev));
 
       void search(
         {
@@ -585,87 +583,21 @@ export function App() {
     handleSelectPreset(fallbackPreset);
   }, [handleSelectPreset, presets]);
 
-  const { verified, similar, unverified, mapRestaurants, totalGroundedCount } =
-    useMemo(() => {
-      const activeChip = state.activeDishChipId
-        ? state.groundedChips.find((c) => c.id === state.activeDishChipId) ?? null
-        : null;
-
-      const passesDishChip = (r: VerifiedRestaurant) => {
-        if (!state.activeDishChipId) return true;
-        if (
-          r.matchedDishes?.some((d) => d.clusterKey === state.activeDishChipId)
-        ) {
-          return true;
-        }
-        return Boolean(activeChip?.placeIds.includes(r.placeId));
-      };
-
-      const passesCommonFilters = (r: VerifiedRestaurant) => {
-        if (filters.openNow && resolveRestaurantOpenState(r, nowMs).isOpenNow !== true) {
-          return false;
-        }
-        if (filters.price !== 'all' && r.priceLevel !== filters.price) return false;
-        if (
-          !passesMinRatingWithPendingHydration(
-            r,
-            filters.minRating,
-            state.attemptedKeys,
-            state.hydratingKeys,
-          )
-        ) {
-          return false;
-        }
-        return true;
-      };
-
-      const sortFn = (a: VerifiedRestaurant, b: VerifiedRestaurant) =>
-        compareRestaurants(a, b, filters.sortBy, state.searchSource);
-
-      const verifiedBeforeChip = state.restaurants
-        .filter((r) => {
-          if (filters.confirmedOnly) return r.evidence.tier === 'confirmed_menu';
-          return (
-            r.evidence.tier === 'confirmed_menu' ||
-            r.evidence.tier === 'mentioned'
-          );
-        })
-        .filter(passesCommonFilters);
-
-      const verifiedList = verifiedBeforeChip
-        .filter(passesDishChip)
-        .sort(sortFn);
-
-      const similarBeforeChip = state.restaurants
-        .filter((r) => r.evidence.tier === 'similar_dish')
-        .filter(passesCommonFilters);
-
-      const similarList = similarBeforeChip
-        .filter(passesDishChip)
-        .sort(sortFn);
-
-      const unverifiedList = state.restaurants
-        .filter((r) => r.evidence.tier === 'cuisine_only')
-        .filter(passesCommonFilters)
-        .sort((a, b) => a.distanceMiles - b.distanceMiles);
-
-      const pins: VerifiedRestaurant[] = [
-        ...verifiedList,
-        ...similarList,
-        ...(showUnverified ? unverifiedList : []),
-      ];
-
-      return {
-        verified: verifiedList,
-        similar: similarList,
-        unverified: unverifiedList,
-        mapRestaurants: pins,
-        totalGroundedCount:
-          verifiedBeforeChip.length > 0
-            ? verifiedBeforeChip.length
-            : similarBeforeChip.length,
-      };
-    }, [
+  const filteredResults = useMemo(
+    () =>
+      filterRestaurantResults({
+        restaurants: state.restaurants,
+        filters,
+        groundedChips: state.groundedChips,
+        activeDishChipId: state.activeDishChipId,
+        searchSource: state.searchSource,
+        showUnverified,
+        nowMs,
+        strictOpenNow: true,
+        attemptedKeys: state.attemptedKeys,
+        hydratingKeys: state.hydratingKeys,
+      }),
+    [
       filters,
       nowMs,
       showUnverified,
@@ -675,7 +607,25 @@ export function App() {
       state.hydratingKeys,
       state.restaurants,
       state.searchSource,
-    ]);
+    ],
+  );
+
+  const {
+    verified,
+    similar,
+    unverified,
+    mapRestaurants,
+    groundedChipsWithCounts,
+    totalGroundedCount,
+    unfilteredVerifiedCount,
+    unfilteredSimilarCount,
+    unfilteredMatchCount,
+    shownMatchCount,
+    hiddenUnverifiedCount,
+    activeFilterCount,
+    activeFilterLabels,
+    isFilterEmpty,
+  } = filteredResults;
 
   // Trigger (d): Hydrate unhydrated restaurants when Places-dependent filters/sort are active
   // (also handles filters carried over from a prior search once the new search finishes loading).
@@ -742,38 +692,26 @@ export function App() {
           break;
         }
       }
-      const remainingCount = state.restaurants.filter((r) => {
-        if (next.confirmedOnly && r.evidence.tier !== 'confirmed_menu') return false;
-        if (
-          !next.confirmedOnly &&
-          r.evidence.tier !== 'confirmed_menu' &&
-          r.evidence.tier !== 'mentioned'
-        ) {
-          return false;
-        }
-        if (next.openNow && resolveRestaurantOpenState(r, nowMs).isOpenNow !== true) {
-          return false;
-        }
-        if (next.price !== 'all' && r.priceLevel !== next.price) return false;
-        if (
-          !passesMinRatingWithPendingHydration(
-            r,
-            next.minRating,
-            state.attemptedKeys,
-            state.hydratingKeys,
-          )
-        ) {
-          return false;
-        }
-        return true;
-      }).length;
+
+      const preview = filterRestaurantResults({
+        restaurants: state.restaurants,
+        filters: next,
+        groundedChips: state.groundedChips,
+        activeDishChipId: state.activeDishChipId,
+        searchSource: state.searchSource,
+        showUnverified,
+        nowMs,
+        strictOpenNow: true,
+        attemptedKeys: state.attemptedKeys,
+        hydratingKeys: state.hydratingKeys,
+      });
 
       trackClientEvent(
         'filter_change',
         {
           filter: changedKey,
           value: next[changedKey],
-          remainingCount,
+          remainingCount: preview.shownMatchCount,
         },
         state.searchId,
       );
@@ -782,12 +720,70 @@ export function App() {
     [
       filters,
       nowMs,
+      showUnverified,
+      state.activeDishChipId,
       state.attemptedKeys,
+      state.groundedChips,
       state.hydratingKeys,
       state.restaurants,
       state.searchId,
+      state.searchSource,
     ],
   );
+
+  const handleResetFilters = useCallback(() => {
+    const nextFilters = resetNarrowingFilters(filters);
+    const preview = filterRestaurantResults({
+      restaurants: state.restaurants,
+      filters: nextFilters,
+      groundedChips: state.groundedChips,
+      activeDishChipId: null,
+      searchSource: state.searchSource,
+      showUnverified,
+    });
+
+    trackClientEvent(
+      'filter_change',
+      {
+        filter: 'reset_all',
+        value: true,
+        clearedCount: activeFilterCount,
+        remainingCount: preview.shownMatchCount,
+      },
+      state.searchId,
+    );
+
+    setFilters(nextFilters);
+    if (state.activeDishChipId !== null) {
+      selectDishChip(null, { silent: true });
+    }
+  }, [
+    activeFilterCount,
+    filters,
+    selectDishChip,
+    showUnverified,
+    state.activeDishChipId,
+    state.groundedChips,
+    state.restaurants,
+    state.searchId,
+    state.searchSource,
+  ]);
+
+  const handleConfirmVibeSelection = useCallback(() => {
+    if (!state.vibePicker || state.vibePicker.selectedDishes.length === 0) return;
+    setSelectedPlaceId(null);
+    setShowUnverified(false);
+    setFilters((prev) => resetNarrowingFilters(prev));
+    confirmVibeSelection(radiusMiles);
+  }, [confirmVibeSelection, radiusMiles, state.vibePicker]);
+
+  const handleSearchVibeAsLiteral = useCallback(() => {
+    if (!state.vibePicker) return;
+    setSelectedPlaceId(null);
+    setShowUnverified(false);
+    setFilters((prev) => resetNarrowingFilters(prev));
+    searchVibeAsLiteral(radiusMiles);
+  }, [radiusMiles, searchVibeAsLiteral, state.vibePicker]);
 
   const effectiveRadius =
     state.hasSearched && !state.vibePicker
@@ -851,7 +847,7 @@ export function App() {
             trackClientEvent('mobile_tab_switch', { tab: 'list' }, state.searchId);
           }}
         >
-          Dishes ({verified.length})
+          Dishes ({shownMatchCount})
         </button>
         <button
           type="button"
@@ -900,11 +896,11 @@ export function App() {
             onToggleVibeDish={toggleVibeDish}
             onConfirmVibeSelection={() => {
               syncDraftToCommittedLocation();
-              confirmVibeSelection(radiusMiles);
+              handleConfirmVibeSelection();
             }}
             onSearchVibeAsLiteral={() => {
               syncDraftToCommittedLocation();
-              searchVibeAsLiteral(radiusMiles);
+              handleSearchVibeAsLiteral();
             }}
             onRefreshVibeIdeas={() => {
               syncDraftToCommittedLocation();
@@ -913,12 +909,18 @@ export function App() {
           />
 
           {state.hasSearched &&
+            !state.expanding &&
             !state.vibePicker &&
             state.expansion?.queryType !== 'non_food' && (
             <FilterBar
               filters={filters}
               onChange={handleFiltersChange}
+              onResetFilters={handleResetFilters}
               verifiedCount={verified.length}
+              similarCount={similar.length}
+              unfilteredVerifiedCount={unfilteredVerifiedCount}
+              unfilteredSimilarCount={unfilteredSimilarCount}
+              activeFilterCount={activeFilterCount}
               effectiveRadiusMiles={effectiveRadius}
               widenNotice={state.widenNotice}
               onRefreshLive={() => {
@@ -927,7 +929,7 @@ export function App() {
               }}
               loading={state.loading || state.loadingMore}
               showRefresh={state.hasSearched}
-              groundedChips={state.groundedChips}
+              groundedChips={groundedChipsWithCounts}
               activeDishChipId={state.activeDishChipId}
               totalGroundedCount={totalGroundedCount}
               onSelectDishChip={selectDishChip}
@@ -967,6 +969,12 @@ export function App() {
                 syncDraftToCommittedLocation();
                 loadMore();
               }}
+              effectiveRadiusMiles={effectiveRadius}
+              isFilterEmpty={isFilterEmpty}
+              activeFilterLabels={activeFilterLabels}
+              unfilteredMatchCount={unfilteredMatchCount}
+              hiddenUnverifiedCount={hiddenUnverifiedCount}
+              onResetFilters={handleResetFilters}
             />
           )}
         </section>

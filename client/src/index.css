@@ -513,6 +513,32 @@ a:focus-visible {
   font-size: 0.88rem;
 }
 
+.filter-top-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.filter-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border: 1.5px solid var(--ink);
+  background: var(--cab);
+  color: var(--ink);
+  font-size: 0.82rem;
+  font-weight: 800;
+  padding: 5px 11px;
+  cursor: pointer;
+  font-variant-numeric: tabular-nums;
+}
+
+.filter-reset-btn:hover {
+  background: var(--ink);
+  color: var(--cab);
+}
+
 .refresh-live-btn {
   display: inline-flex;
   align-items: center;
@@ -1093,6 +1119,35 @@ a:focus-visible {
   line-height: 1.55;
 }
 
+.empty-state--filtered {
+  background: var(--chalk);
+}
+
+.empty-state-actions {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.empty-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  border: 2px solid var(--ink);
+  background: var(--ink);
+  color: var(--cab);
+  font-size: 0.88rem;
+  font-weight: 800;
+  padding: 9px 16px;
+  cursor: pointer;
+}
+
+.empty-reset-btn:hover {
+  background: var(--awning);
+  color: var(--chalk);
+}
+
 /* === Mobile Toggle === */
 .mobile-toggle-bar {
   display: none;
@@ -1197,7 +1252,7 @@ a:focus-visible {
   color: var(--ink);
 }
 
-.grounded-dish-chip:hover {
+.grounded-dish-chip:hover:not(:disabled) {
   background: #fff4cc;
 }
 
@@ -1205,6 +1260,23 @@ a:focus-visible {
   background: var(--ink);
   color: var(--cab);
   border-color: var(--ink);
+}
+
+.grounded-dish-chip.active:hover {
+  background: var(--ink);
+  color: var(--cab);
+}
+
+.grounded-dish-chip.is-zero:disabled {
+  opacity: 0.45;
+  border-style: dashed;
+  cursor: not-allowed;
+  background: var(--paper-tint);
+}
+
+.grounded-dish-chip.active.is-zero {
+  border-style: dashed;
+  opacity: 0.9;
 }
 
 .grounded-chip-count {
