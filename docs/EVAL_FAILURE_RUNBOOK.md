@@ -97,9 +97,9 @@ gh run view <RUN_ID> -R tuenghile/restaurant_picker --log-failed | tail -200
 ### 2.1 AWS OIDC or S3 Pull Failure (`pull_s3` / `Configure AWS credentials`)
 - **Symptom:** `Not authorized to perform sts:AssumeRoleWithWebIdentity`, `AccessDenied`, or unexpected S3 error on `eval-history.jsonl`.
 - **Actions:**
-  1. Verify `live-eval.yml` ran on `--ref main` (or for `pr-prompt-eval.yml`, a same-repo PR after updating the trust policy to include `:pull_request`).
-  2. Verify `DishMapGitHubEvalRole` trust policy includes **both** the GitHub immutable subject and standard subject formats per [`deploy/iam/github-actions-eval-oidc-trust.json`](../deploy/iam/github-actions-eval-oidc-trust.json).
-  3. Confirm `AWS_EVAL_ROLE_ARN` secret matches `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole` and policy includes `s3:ListBucket` + `s3:GetObject` + `s3:PutObject` (`eval/*`).
+  1. Verify `live-eval.yml` ran on `--ref main` (`DishMapGitHubEvalRole` is restricted to `refs/heads/main`). For `pr-prompt-eval.yml`, verify the PR is from the same repository and uses the dedicated read-only `DishMapGitHubPrEvalRole` via `AWS_PR_EVAL_ROLE_ARN`.
+  2. Verify `DishMapGitHubEvalRole` trust policy includes **both** the GitHub immutable subject and standard subject formats per [`deploy/iam/github-actions-eval-oidc-trust.json`](../deploy/iam/github-actions-eval-oidc-trust.json) (and [`deploy/iam/github-actions-pr-eval-oidc-trust.json`](../deploy/iam/github-actions-pr-eval-oidc-trust.json) for `DishMapGitHubPrEvalRole`).
+  3. Confirm `AWS_EVAL_ROLE_ARN` matches `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole` (`s3:ListBucket` + `s3:GetObject` + `s3:PutObject` on `eval/*`) and `AWS_PR_EVAL_ROLE_ARN` matches `arn:aws:iam::236553837104:role/DishMapGitHubPrEvalRole` (`bedrock:InvokeModel` + read-only `s3:GetObject` on `eval/eval-history.jsonl`).
   4. Note: `live-eval.yml` guards S3 history re-upload on `steps.pull_s3.outcome == 'success'`, so a failed S3 pull will never clobber `eval-history.jsonl`.
 
 ### 2.2 Stage B 30-Pair Bedrock Drift Failure (`eval:drift`)

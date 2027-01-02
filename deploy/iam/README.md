@@ -41,15 +41,27 @@ Copy the resulting Role ARN (`arn:aws:iam::236553837104:role/DishMapGitHubEvalRo
 - Name: `AWS_EVAL_ROLE_ARN`
 - Value: `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole`
 
-To update the existing role's trust policy so same-repo PRs touching prompt/retrieval files can run `.github/workflows/pr-prompt-eval.yml` (`eval:drift` + `eval --current-only`):
+## 2b. Create the Dedicated Least-Privilege PR Prompt Eval Role (`DishMapGitHubPrEvalRole`)
+
+To keep S3 write permissions (`s3:PutObject` on `eval/*`) and `telemetry/*` / `scc-menus-compact.db` read access strictly isolated to `refs/heads/main` (`DishMapGitHubEvalRole`), create a separate read-only, Bedrock-only role for `.github/workflows/pr-prompt-eval.yml` (`eval:drift` + `eval --current-only`):
 
 ```bash
-aws iam update-assume-role-policy \
-  --role-name DishMapGitHubEvalRole \
-  --policy-document file://deploy/iam/github-actions-eval-oidc-trust.json
+aws iam create-role \
+  --role-name DishMapGitHubPrEvalRole \
+  --assume-role-policy-document file://deploy/iam/github-actions-pr-eval-oidc-trust.json
+
+aws iam put-role-policy \
+  --role-name DishMapGitHubPrEvalRole \
+  --policy-name DishMapPrEvalBedrockAndReadHistory \
+  --policy-document file://deploy/iam/github-actions-pr-eval-policy.json
 ```
 
-> Note: Both `live-eval.yml` and `pr-prompt-eval.yml` are **Bedrock-only** and do NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets. `pr-prompt-eval.yml` explicitly blocks untrusted fork PRs (`github.event.pull_request.head.repo.full_name == github.repository`) and optionally supports a separate Bedrock-only role via `AWS_PR_EVAL_ROLE_ARN` (falling back to `AWS_EVAL_ROLE_ARN`).
+Save the resulting Role ARN as a GitHub Repository Secret:
+- **GitHub Repo → Settings → Secrets and variables → Actions → New repository secret**
+- Name: `AWS_PR_EVAL_ROLE_ARN`
+- Value: `arn:aws:iam::236553837104:role/DishMapGitHubPrEvalRole`
+
+> Note: Both `live-eval.yml` and `pr-prompt-eval.yml` are **Bedrock-only** and do NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets. `pr-prompt-eval.yml` explicitly blocks untrusted fork PRs (`github.event.pull_request.head.repo.full_name == github.repository`), uses `AWS_PR_EVAL_ROLE_ARN` exclusively (skipping gracefully if unset rather than falling back to the S3-write-capable `AWS_EVAL_ROLE_ARN`), and only grants `bedrock:InvokeModel` plus read-only `s3:GetObject` on `eval/eval-history.jsonl`.
 
 ## 3. Grant the Existing EC2 Instance Profile `s3:PutObject` on `telemetry/*`
 

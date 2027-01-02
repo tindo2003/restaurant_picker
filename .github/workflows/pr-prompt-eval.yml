@@ -37,25 +37,46 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
+      - name: Check dedicated PR eval AWS OIDC secret
+        id: check_role
+        env:
+          PR_EVAL_ROLE_ARN: ${{ secrets.AWS_PR_EVAL_ROLE_ARN }}
+        run: |
+          if [ -z "$PR_EVAL_ROLE_ARN" ]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::AWS_PR_EVAL_ROLE_ARN is not configured; skipping PR live prompt eval."
+            {
+              echo "### PR Live Prompt Eval — Skipped"
+              echo "Configure the least-privilege \`AWS_PR_EVAL_ROLE_ARN\` secret (\`DishMapGitHubPrEvalRole\`, see \`deploy/iam/README.md\`) to enable live Bedrock prompt gates on PRs."
+            } >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Checkout repository
+        if: steps.check_role.outputs.configured == 'true'
         uses: actions/checkout@v4
 
       - name: Setup Node.js 22
+        if: steps.check_role.outputs.configured == 'true'
         uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
 
       - name: Install dependencies
+        if: steps.check_role.outputs.configured == 'true'
         run: npm ci
 
-      - name: Configure AWS credentials via OIDC (zero static keys)
+      - name: Configure AWS credentials via OIDC (least-privilege PR eval role)
+        if: steps.check_role.outputs.configured == 'true'
         uses: aws-actions/configure-aws-credentials@v4
         with:
-          role-to-assume: ${{ secrets.AWS_PR_EVAL_ROLE_ARN || secrets.AWS_EVAL_ROLE_ARN }}
+          role-to-assume: ${{ secrets.AWS_PR_EVAL_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
 
       - name: Pull read-only S3 eval history for baseline comparison (best-effort)
+        if: steps.check_role.outputs.configured == 'true'
         run: |
           mkdir -p "$PWD/eval-results"
           if aws s3 cp "s3://${INDEX_BUCKET}/${HISTORY_KEY}" "$PWD/eval-results/eval-history.jsonl" 2>/dev/null; then
@@ -67,6 +88,7 @@ jobs:
 
       - name: 1. Stage B Canonical Drift Check
         id: drift
+        if: steps.check_role.outputs.configured == 'true'
         continue-on-error: true
         env:
           BUDGET: ${{ inputs.max_budget_usd || '0.20' }}
@@ -79,6 +101,7 @@ jobs:
 
       - name: 2. Layer 1 Query & Vibe Expander Eval (--current-only)
         id: layer1
+        if: steps.check_role.outputs.configured == 'true'
         continue-on-error: true
         env:
           BUDGET: ${{ inputs.max_budget_usd || '0.20' }}
@@ -91,7 +114,7 @@ jobs:
             --step-summary
 
       - name: Fail PR if Stage B Drift or Layer 1 Expander regressed
-        if: steps.drift.outcome == 'failure' || steps.layer1.outcome == 'failure'
+        if: steps.check_role.outputs.configured == 'true' && (steps.drift.outcome == 'failure' || steps.layer1.outcome == 'failure')
         run: |
           echo "PR Live Prompt Eval failed (drift=${{ steps.drift.outcome }}, layer1=${{ steps.layer1.outcome }})." >&2
           exit 1

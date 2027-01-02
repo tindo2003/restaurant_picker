@@ -453,6 +453,11 @@ export async function evaluateSearchEngineCase(
 
     let nonFoodLeakCount = 0;
     if (tc.category === 'non_food') {
+      if (pass1.emitted.length > 0) {
+        failures.push(
+          `Non-food query leaked ${pass1.emitted.length} emitted restaurant(s)`,
+        );
+      }
       if (
         pass1.emitted.length > 0 ||
         widened ||

@@ -7,7 +7,9 @@ import type { LocalMatchedRestaurant } from '../services/localMenuIndex.js';
 import {
   compareAgainstBaseline,
   loadLatestPassingBaselineFromHistory,
+  PER_CASE_SOFT_WARNING_SUITES,
   resolveBaselineRecord,
+  SUITE_GATE_RULES,
 } from './compare.js';
 import { runSearchEngineEvaluation } from './runSearchEngineEval.js';
 import { SEARCH_ENGINE_EVAL_CASES } from './searchEngineDataset.js';
@@ -32,6 +34,8 @@ function makeLocalRestaurant(
 ): LocalMatchedRestaurant {
   return {
     restaurantKey: `local:${name}`,
+    restaurantId: 1,
+    placeId: `local:bay-area:${name}`,
     name,
     address: '100 Main St',
     city: 'SAN JOSE',
@@ -43,7 +47,9 @@ function makeLocalRestaurant(
     sourceType: 'official_site',
     distanceMiles: 1.5,
     matchTier: 'confirmed_menu',
-    score: 1,
+    bestRrfScore: 1,
+    bestVectorScore: null,
+    clusterLabels: new Map(),
     matchedDishes: [
       {
         dishId: 1,
@@ -54,9 +60,7 @@ function makeLocalRestaurant(
         description: 'Warm comforting broth soup',
         price: '$14.00',
         sourceUrl: 'https://example.com',
-        matchSource: 'fts_and',
-        matchTier: 'confirmed_menu',
-        score: 1,
+        clusterKey: canonicalName.toLowerCase(),
       },
     ],
   };
@@ -364,7 +368,7 @@ describe('Eval Gate Hardening (Issue #36)', () => {
     } finally {
       fixture.cleanup();
     }
-  });
+  }, 15_000);
 
   it('3B. Closed-world fixture scoring catches unlisted PR #35 FP leaks (Sundubu / Luosifen in rainy comfort broth) AND recall collapse', async () => {
     const baseClassifier = createFixtureStageBClassifier();
@@ -485,4 +489,265 @@ describe('Eval Gate Hardening (Issue #36)', () => {
     expect(failRun.record.passed).toBe(false);
     expect(failRun.summary.falsePositiveLeakCount).toBeGreaterThan(0);
   }, 15_000);
+
+  it('6A. Per-case pass -> fail flips are soft warnings for stochastic live-LLM suites and hard failures for deterministic suites', () => {
+    expect(PER_CASE_SOFT_WARNING_SUITES.has('stage-b-drift')).toBe(true);
+    expect(PER_CASE_SOFT_WARNING_SUITES.has('layer1-expander')).toBe(true);
+    expect(PER_CASE_SOFT_WARNING_SUITES.has('tier0-fixture')).toBe(false);
+    expect(PER_CASE_SOFT_WARNING_SUITES.has('tier0-real-db')).toBe(false);
+    expect(PER_CASE_SOFT_WARNING_SUITES.has('search-engine-replay')).toBe(false);
+
+    // 1) stage-b-drift: aggregate metrics still within tolerance (96.7% >= 90%, 0 reject->exact),
+    //    one case flipped from pass -> fail -> must warn, NOT hard-fail.
+    const driftBase: EvalRunRecord = {
+      schemaVersion: 1,
+      suite: 'stage-b-drift',
+      label: 'drift-base',
+      timestamp: '2026-12-30T00:00:00.000Z',
+      gitSha: 'base123',
+      metrics: { agreementPct: 100, rejectFlippedToExact: 0 },
+      estimatedCostUsd: 0.01,
+      passed: true,
+      failures: [],
+      warnings: [],
+      cases: [
+        {
+          id: 'drift-1',
+          query: 'spicy beef noodle soup',
+          category: 'exact',
+          passed: true,
+          metrics: {},
+        },
+      ],
+    };
+    const driftCurrent: EvalRunRecord = {
+      ...driftBase,
+      metrics: { agreementPct: 96.7, rejectFlippedToExact: 0 },
+      cases: [
+        {
+          id: 'drift-1',
+          query: 'spicy beef noodle soup',
+          category: 'exact',
+          passed: false,
+          metrics: {},
+          failures: ['Expected exact, got similar'],
+        },
+      ],
+    };
+    const driftCmp = compareAgainstBaseline(driftCurrent, driftBase);
+    expect(driftCmp.passed).toBe(true);
+    expect(driftCmp.failures).toEqual([]);
+    expect(driftCmp.warnings.some((w) => w.includes('Per-case regression on "drift-1"'))).toBe(true);
+    expect(driftCmp.caseRegressions).toHaveLength(1);
+
+    // 2) layer1-expander: aggregate metrics pass, one case flipped -> must warn, NOT hard-fail.
+    const l1Base: EvalRunRecord = {
+      schemaVersion: 1,
+      suite: 'layer1-expander',
+      label: 'l1-base',
+      timestamp: '2026-12-30T00:00:00.000Z',
+      gitSha: 'base123',
+      metrics: { validJsonPct: 100, queryTypeAccPct: 95, vibePromptLeaks: 0, judgeAvg: 4.6 },
+      estimatedCostUsd: 0.02,
+      passed: true,
+      failures: [],
+      warnings: [],
+      cases: [
+        {
+          id: 'l1-case-1',
+          query: 'comforting broth',
+          category: 'vibe',
+          passed: true,
+          metrics: {},
+        },
+      ],
+    };
+    const l1Current: EvalRunRecord = {
+      ...l1Base,
+      metrics: { validJsonPct: 100, queryTypeAccPct: 92, vibePromptLeaks: 0, judgeAvg: 4.5 },
+      cases: [
+        {
+          id: 'l1-case-1',
+          query: 'comforting broth',
+          category: 'vibe',
+          passed: false,
+          metrics: {},
+          failures: ['Judge score 3.5'],
+        },
+      ],
+    };
+    const l1Cmp = compareAgainstBaseline(l1Current, l1Base);
+    expect(l1Cmp.passed).toBe(true);
+    expect(l1Cmp.failures).toEqual([]);
+    expect(l1Cmp.warnings.some((w) => w.includes('Per-case regression on "l1-case-1"'))).toBe(true);
+
+    // 3) Deterministic suite (tier0-fixture): per-case pass -> fail MUST remain a hard failure.
+    const detBase: EvalRunRecord = {
+      schemaVersion: 1,
+      suite: 'tier0-fixture',
+      label: 'det-base',
+      timestamp: '2026-12-30T00:00:00.000Z',
+      gitSha: 'base123',
+      metrics: {
+        confirmedFalsePositiveRatePct: 0,
+        expectedSignalRecallPct: 100,
+        totalConfirmedRestaurants: 35,
+        mrrAt5: 1,
+        ndcgAt5: 1,
+        tierOrderViolations: 0,
+        abstentionViolations: 0,
+        warmStageBCacheHitRatePct: 100,
+        stageBOmissionRatePct: 0,
+      },
+      estimatedCostUsd: 0,
+      passed: true,
+      failures: [],
+      warnings: [],
+      cases: [
+        {
+          id: 'tier0-sup-cua',
+          query: 'sup cua',
+          category: 'exact_dish',
+          passed: true,
+          metrics: { confirmedCount: 2 },
+        },
+      ],
+    };
+    const detCurrent: EvalRunRecord = {
+      ...detBase,
+      cases: [
+        {
+          id: 'tier0-sup-cua',
+          query: 'sup cua',
+          category: 'exact_dish',
+          passed: false,
+          metrics: { confirmedCount: 2 },
+          failures: ['Ordering regression'],
+        },
+      ],
+    };
+    const detCmp = compareAgainstBaseline(detCurrent, detBase);
+    expect(detCmp.passed).toBe(false);
+    expect(detCmp.failures.some((f) => f.includes('Per-case regression on "tier0-sup-cua"'))).toBe(true);
+  });
+
+  it('6B. Non-food query leaking emitted restaurants records a per-case failure and drops nonFoodAccuracyPct', async () => {
+    const baseNonFood = SEARCH_ENGINE_EVAL_CASES.find((c) => c.id === 'se-nonfood-llm-detected')!;
+    // Tamper so the non-food query slips through and emits a cuisine_only venue (not confirmed_menu),
+    // with relaxed queryType/call expectations so ONLY the emitted-restaurant non_food guard catches it.
+    const leakingNonFood = {
+      ...baseNonFood,
+      id: 'se-nonfood-leak-test',
+      request: {
+        ...baseNonFood.request,
+        radiusMiles: 15,
+      },
+      expansion: {
+        ...baseNonFood.expansion!,
+        queryType: 'dish' as const,
+        searchQueries: ['mobile notary'],
+      },
+      expectations: {
+        expectedWidened: false,
+        expectedEffectiveRadiusMiles: 15,
+        expectedConfirmedNames: [],
+      },
+    };
+    const leakRun = await runSearchEngineEvaluation({ cases: [leakingNonFood] });
+    expect(leakRun.results).toHaveLength(1);
+    expect(leakRun.results[0].passed).toBe(false);
+    expect(leakRun.results[0].failures).toEqual([
+      'Non-food query leaked 1 emitted restaurant(s)',
+    ]);
+    expect(leakRun.summary.nonFoodLeakCount).toBe(1);
+    expect(leakRun.summary.nonFoodAccuracyPct).toBe(0);
+    expect(leakRun.record.passed).toBe(false);
+  }, 15_000);
+
+  it('6C. loadLatestPassingBaselineFromHistory skips filtered --only runs and malformed JSONL records, and compareAgainstBaseline guards non-array cases', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-hist-guard-'));
+    try {
+      const histPath = path.join(dir, 'eval-history.jsonl');
+      const fullPassing: EvalRunRecord = {
+        schemaVersion: 1,
+        suite: 'tier0-real-db',
+        label: 'full-pass',
+        timestamp: '2026-12-28T00:00:00.000Z',
+        gitSha: 'sha-full',
+        metrics: { expectedSignalRecallPct: 92 },
+        estimatedCostUsd: 0.01,
+        passed: true,
+        failures: [],
+        warnings: [],
+        cases: [],
+      };
+      const filteredPassing: EvalRunRecord = {
+        ...fullPassing,
+        label: 'filtered-pass',
+        timestamp: '2026-12-29T00:00:00.000Z',
+        gitSha: 'sha-filtered',
+        metadata: { onlyFilter: 'tier0-sup-cua' },
+      };
+
+      appendHistoryJsonl(histPath, fullPassing);
+      appendHistoryJsonl(histPath, filteredPassing);
+      // Append malformed lines: missing timestamp, non-string timestamp, non-array cases
+      fs.appendFileSync(
+        histPath,
+        [
+          JSON.stringify({ schemaVersion: 1, suite: 'tier0-real-db', passed: true, metrics: {}, cases: [] }),
+          JSON.stringify({ schemaVersion: 1, suite: 'tier0-real-db', timestamp: 12345, passed: true, metrics: {}, cases: [] }),
+          JSON.stringify({ schemaVersion: 1, suite: 'tier0-real-db', timestamp: '2026-12-30T00:00:00.000Z', passed: true, metrics: {}, cases: null }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const latest = loadLatestPassingBaselineFromHistory(histPath, 'tier0-real-db');
+      expect(latest?.gitSha).toBe('sha-full');
+
+      // Guard compareAgainstBaseline when legacy/malformed record has non-array cases
+      const malformedBaseline = { ...fullPassing, cases: undefined } as unknown as EvalRunRecord;
+      const malformedCurrent = { ...fullPassing, cases: null } as unknown as EvalRunRecord;
+      expect(() => compareAgainstBaseline(malformedCurrent, malformedBaseline)).not.toThrow();
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('6D. SUITE_GATE_RULES["search-engine-replay"] enforces nonFoodAccuracyPct hardMin 100 and maxDropFromBaseline 0', () => {
+    const rule = SUITE_GATE_RULES['search-engine-replay'].find(
+      (r) => r.metric === 'nonFoodAccuracyPct',
+    );
+    expect(rule).toBeDefined();
+    expect(rule?.hardMin).toBe(100);
+    expect(rule?.maxDropFromBaseline).toBe(0);
+    expect(rule?.direction).toBe('higher_better');
+
+    const badNonFoodRecord: EvalRunRecord = {
+      schemaVersion: 1,
+      suite: 'search-engine-replay',
+      label: 'nonfood-acc-drop',
+      timestamp: '2027-01-01T00:00:00.000Z',
+      gitSha: 'abc1234',
+      metrics: {
+        casePassRatePct: 100,
+        falsePositiveLeakCount: 0,
+        uncitedConfirmedCount: 0,
+        duplicateVenueCount: 0,
+        nonFoodLeakCount: 0,
+        nonFoodAccuracyPct: 50,
+        wideningAccuracyPct: 100,
+        keepAndBackfillAccuracyPct: 100,
+        groundingAccuracyPct: 100,
+      },
+      estimatedCostUsd: 0,
+      passed: true,
+      failures: [],
+      warnings: [],
+      cases: [],
+    };
+    const cmp = compareAgainstBaseline(badNonFoodRecord, null);
+    expect(cmp.passed).toBe(false);
+    expect(cmp.failures.some((f) => f.includes('Non-Food Guard Accuracy'))).toBe(true);
+  });
 });

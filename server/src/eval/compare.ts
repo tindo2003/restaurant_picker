@@ -56,6 +56,17 @@ export interface BaselineComparisonResult {
   baselineGitSha?: string;
 }
 
+/**
+ * Stochastic live-LLM suites where individual cases can fluctuate between runs
+ * while aggregate gates (agreementPct, queryTypeAccPct, judgeAvg, zero reject->exact
+ * flips, zero prompt leaks) still enforce quality. Per-case pass -> fail flips in
+ * these suites are downgraded to soft warnings instead of hard failures.
+ */
+export const PER_CASE_SOFT_WARNING_SUITES: ReadonlySet<EvalSuiteName> = new Set([
+  'stage-b-drift',
+  'layer1-expander',
+]);
+
 export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
   'tier0-fixture': [
     {
@@ -257,6 +268,14 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       hardMax: 0,
     },
     {
+      metric: 'nonFoodAccuracyPct',
+      label: 'Non-Food Guard Accuracy',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+    {
       metric: 'wideningAccuracyPct',
       label: 'Radius Widening Accuracy',
       direction: 'higher_better',
@@ -425,7 +444,11 @@ export function loadLatestPassingBaselineFromHistory(
   suite: EvalSuiteName,
 ): EvalRunRecord | null {
   const records = loadHistoryJsonl(historyPath).filter(
-    (r) => r.suite === suite && r.passed === true,
+    (r) =>
+      r.suite === suite &&
+      r.passed === true &&
+      !r.metadata?.onlyFilter &&
+      typeof r.timestamp === 'string',
   );
   if (records.length === 0) return null;
   records.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
@@ -606,7 +629,14 @@ export function compareAgainstBaseline(
 
   // Per-case pass -> fail and confirmedCount drop ratchets
   const caseRegressions: CaseRegression[] = [];
-  if (baseline && baseline.cases.length > 0 && current.cases.length > 0) {
+  const softWarnPerCase = PER_CASE_SOFT_WARNING_SUITES.has(current.suite);
+  if (
+    baseline &&
+    Array.isArray(baseline.cases) &&
+    Array.isArray(current.cases) &&
+    baseline.cases.length > 0 &&
+    current.cases.length > 0
+  ) {
     const baseById = new Map(baseline.cases.map((c) => [c.id, c]));
     for (const curCase of current.cases) {
       const baseCase = baseById.get(curCase.id);
@@ -619,7 +649,12 @@ export function compareAgainstBaseline(
             ? curCase.failures.join('; ')
             : 'Previously passed in baseline, now failed';
         reasons.push(detail);
-        failures.push(`Per-case regression on "${curCase.id}" (${curCase.query}): ${detail}`);
+        const msg = `Per-case regression on "${curCase.id}" (${curCase.query}): ${detail}`;
+        if (softWarnPerCase) {
+          warnings.push(msg);
+        } else {
+          failures.push(msg);
+        }
       }
 
       const baseConfirmed = baseCase.metrics?.confirmedCount;

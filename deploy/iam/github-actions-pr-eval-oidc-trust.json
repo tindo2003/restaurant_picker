@@ -1,0 +1,24 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GitHubActionsOidcTrustDishMapPrEval",
+      "Effect": "Allow",
+      "Principal": {
+        "Federated": "arn:aws:iam::236553837104:oidc-provider/token.actions.githubusercontent.com"
+      },
+      "Action": "sts:AssumeRoleWithWebIdentity",
+      "Condition": {
+        "StringEquals": {
+          "token.actions.githubusercontent.com:aud": "sts.amazonaws.com",
+          "token.actions.githubusercontent.com:sub": [
+            "repo:tuenghile@115675350/restaurant_picker@1514488501:pull_request",
+            "repo:tuenghile/restaurant_picker:pull_request",
+            "repo:tuenghile@115675350/restaurant_picker@1514488501:ref:refs/heads/main",
+            "repo:tuenghile/restaurant_picker:ref:refs/heads/main"
+          ]
+        }
+      }
+    }
+  ]
+}
