@@ -5210,6 +5210,800 @@ describe('Round 7 targeted refinement: offline verifier hit preference, BBQ/hyph
   });
 });
 
+describe('Round 8 targeted refinement: punctuation-preserving mock-meat compounds (R7-1), description & bilingual HTML chay homograph suppression (R7-2), and tightened BBQ lookahead (R7-3)', () => {
+  it('R7-1 unit & grounding: preserves clause/list punctuation for compound mock-meat matching and supports hyphenated multi-word proteins', () => {
+    const nonVegPunctuatedAndHyphenated: Array<{
+      dishName: string;
+      description?: string;
+    }> = [
+      {
+        dishName: 'Silken Tofu, Crab & Corn Soup',
+        description: 'Fresh crab meat with silken tofu and sweet corn',
+      },
+      {
+        dishName: 'Crab & Asparagus Soup',
+        description: 'Rich soup with silken tofu, crab meat, and egg',
+      },
+      { dishName: 'Braised Tofu, Duck & Shiitake Mushrooms' },
+      { dishName: 'Crispy Tofu, Bacon & Egg Fried Rice' },
+      { dishName: 'Mixed Veggie — Chicken & Shrimp Stir Fry' },
+      { dishName: 'Mixed Veggie | BBQ Pork' },
+      { dishName: 'Mixed Veggie (Chicken or Beef)' },
+      { dishName: 'Banh Mi (Veggie) / Pork Belly' },
+      { dishName: 'Combo A: Spring Roll (Veggie) | Beef Pho' },
+      { dishName: 'Steamed Veggie. Chicken Teriyaki' },
+      { dishName: 'Mixed Veggie Char-Siu' },
+      { dishName: 'Fresh-Veggie Char-Siu Bowl' },
+      { dishName: 'Silken Tofu - Crab & Corn Soup' },
+    ];
+
+    for (const item of nonVegPunctuatedAndHyphenated) {
+      const ctx = detectVegetarianContext(item);
+      expect(
+        ctx.isVegetarian,
+        `expected non-veg: ${item.dishName} (${item.description ?? ''})`,
+      ).toBe(false);
+      expect(
+        ctx.isMockMeat,
+        `expected isMockMeat=false: ${item.dishName} (${item.description ?? ''})`,
+      ).toBe(false);
+      expect(
+        queryRequestsVegetarianOrVegan(item.dishName),
+        `expected non-veg query: ${item.dishName}`,
+      ).toBe(false);
+    }
+
+    // Genuine mock-meat compounds with space or ASCII hyphen stay isVegetarian: true, isMockMeat: true
+    const genuineMockMeats = [
+      'Tofu Crab',
+      'Tofu-Crab',
+      'Veggie Chicken',
+      'Veggie-Chicken',
+      'Veggie BBQ Pork',
+      'BBQ Veggie Pork',
+      'Veggie-BBQ-Pork',
+      'Plant-Based Beef',
+      'Mock Duck',
+      'Tofu (Mock Duck)',
+      'Veggie Char-Siu',
+    ];
+    for (const mockMeat of genuineMockMeats) {
+      const ctx = detectVegetarianContext({ dishName: mockMeat });
+      expect(ctx.isVegetarian, `expected veg: ${mockMeat}`).toBe(true);
+      expect(ctx.isMockMeat, `expected mock meat: ${mockMeat}`).toBe(true);
+      expect(
+        queryRequestsVegetarianOrVegan(mockMeat),
+        `expected veg query: ${mockMeat}`,
+      ).toBe(true);
+    }
+
+    // Grounding alignment for Silken Tofu, Crab & Corn Soup and Mixed Veggie Char-Siu
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Silken Tofu, Crab & Corn Soup',
+        snippet:
+          'Silken Tofu, Crab & Corn Soup $16.00 - Fresh crab meat with silken tofu and sweet corn',
+        variants: ['crab soup', 'crab & corn soup', 'crab and corn soup'],
+        relatedCousins: [],
+        restaurantName: 'Golden Harbor Seafood',
+        rawQuery: 'crab soup',
+        canonicalQueryName: 'Crab Soup',
+        modifiers: [],
+      }),
+    ).toBe('confirmed_menu');
+
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Silken Tofu, Crab & Corn Soup',
+        snippet:
+          'Silken Tofu, Crab & Corn Soup $16.00 - Fresh crab meat with silken tofu and sweet corn',
+        variants: ['crab soup', 'crab & corn soup'],
+        relatedCousins: [],
+        restaurantName: 'Golden Harbor Seafood',
+        rawQuery: 'vegetarian crab soup',
+        canonicalQueryName: 'Crab Soup',
+        modifiers: ['vegetarian'],
+      }),
+    ).toBe('cuisine_only');
+
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Mixed Veggie Char-Siu',
+        snippet: 'Mixed Veggie Char-Siu $16.50 - Roast BBQ pork with mixed greens',
+        variants: ['char siu', 'char-siu'],
+        relatedCousins: [],
+        restaurantName: 'Canton Roast Kitchen',
+        rawQuery: 'char siu',
+        canonicalQueryName: 'Char Siu',
+        modifiers: [],
+      }),
+    ).toBe('confirmed_menu');
+
+    expect(
+      classifyGroundedDishMatch({
+        proposedTier: 'confirmed_menu',
+        matchedItemName: 'Mixed Veggie Char-Siu',
+        snippet: 'Mixed Veggie Char-Siu $16.50 - Roast BBQ pork with mixed greens',
+        variants: ['char siu', 'char-siu'],
+        relatedCousins: [],
+        restaurantName: 'Canton Roast Kitchen',
+        rawQuery: 'vegetarian char siu',
+        canonicalQueryName: 'Char Siu',
+        modifiers: ['vegetarian'],
+      }),
+    ).toBe('cuisine_only');
+  });
+
+  it('R7-2 unit: suppresses ASCII chay across description and bilingual single-line HTML snippets when tonal cháy/chảy is present while preserving Cơm Cháy Chay and accented veg categories', () => {
+    // Cross-field tonal cháy in description
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay',
+        canonicalName: 'Com Chay',
+        nativeName: null,
+        description:
+          'Cơm Cháy Chà Bông — crispy scorched rice topped with pork floss',
+        dietaryTags: '["chay"]',
+      }).isVegetarian,
+    ).toBe(false);
+
+    // Bilingual single-line HTML snippets (dishName: null or combined title)
+    expect(
+      detectVegetarianContext({
+        dishName: null,
+        description:
+          'Com Chay / Cơm Cháy Chà Bông - Crispy scorched rice with pork floss $12.00',
+      }).isVegetarian,
+    ).toBe(false);
+
+    expect(
+      detectVegetarianContext({
+        dishName: null,
+        description: 'Cơm Cháy (Com Chay) Chà Bông',
+      }).isVegetarian,
+    ).toBe(false);
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cơm Cháy (Com Chay) Chà Bông',
+      }).isVegetarian,
+    ).toBe(false);
+
+    expect(
+      detectVegetarianContext({
+        dishName: null,
+        description:
+          'Banh Bao Trung Muoi Chay / Bánh Bao Trứng Muối Chảy - Salted egg custard lava bun $6.50',
+      }).isVegetarian,
+    ).toBe(false);
+
+    // Unaccented "Com Chay" category still respects suppression
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cơm Cháy Chà Bông',
+        category: 'Com Chay',
+        restaurantName: 'Saigon Street Bites',
+      }).isVegetarian,
+    ).toBe(false);
+
+    // Genuine Cơm Cháy Chay (single-field, bilingual, and cross-field) stays vegetarian
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cơm Cháy Chay',
+        description: 'Crispy scorched rice with mushroom floss',
+      }).isVegetarian,
+    ).toBe(true);
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay Chay',
+        nativeName: 'Cơm Cháy Chay',
+      }).isVegetarian,
+    ).toBe(true);
+
+    expect(
+      detectVegetarianContext({
+        dishName: null,
+        description:
+          'Com Chay Chay / Cơm Cháy Chay - Crispy scorched rice with mushroom floss $12.00',
+      }).isVegetarian,
+    ).toBe(true);
+
+    // Accented Vietnamese vegetarian section headers ("Món Chay" / "Đồ Chay") remain vegetarian
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cơm Cháy',
+        category: 'Món Chay',
+        restaurantName: 'Pho Saigon',
+      }).isVegetarian,
+    ).toBe(true);
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'Cơm Cháy',
+        category: 'Đồ Chay',
+        restaurantName: 'Pho Saigon',
+      }).isVegetarian,
+    ).toBe(true);
+
+    // Veg restaurant and explicit Vegan description remain vegetarian
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay',
+        nativeName: null,
+        description: 'Cơm Cháy Chà Bông — crispy scorched rice',
+        restaurantName: 'DiLac Vegetarian Cuisine',
+      }).isVegetarian,
+    ).toBe(true);
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'Com Chay',
+        nativeName: null,
+        description: 'Cơm Cháy — Vegan crispy scorched rice with mushrooms',
+      }).isVegetarian,
+    ).toBe(true);
+  });
+
+  it('R7-3 unit: tightens bbq/barbecue in VEGGIE_ADJ_BEFORE_PROTEIN_REGEX so non-meat BBQ veggie dishes stay vegetarian while BBQ meat accompaniments stay non-veg', () => {
+    for (const nonVeg of [
+      'Mixed Veggie BBQ Pork Stir Fry',
+      'Fresh Veggie BBQ Chicken',
+      'Steamed Veggie Barbecue Ribs',
+      'Mixed-Veggie-BBQ-Pork',
+      'Mixed Veggie Char-Siu',
+    ]) {
+      const ctx = detectVegetarianContext({ dishName: nonVeg });
+      expect(ctx.isVegetarian, `expected non-veg: ${nonVeg}`).toBe(false);
+      expect(ctx.isMockMeat, `expected isMockMeat=false: ${nonVeg}`).toBe(false);
+    }
+
+    for (const vegBbq of [
+      'Mixed Veggie BBQ Tofu',
+      'Fresh Veggie BBQ Skewers',
+    ]) {
+      const ctx = detectVegetarianContext({ dishName: vegBbq });
+      expect(ctx.isVegetarian, `expected veg: ${vegBbq}`).toBe(true);
+      expect(ctx.isMockMeat, `expected isMockMeat=false: ${vegBbq}`).toBe(false);
+    }
+
+    for (const mockBbq of [
+      'BBQ Veggie Pork',
+      'Veggie BBQ Pork',
+      'Veggie-BBQ-Pork',
+    ]) {
+      const ctx = detectVegetarianContext({ dishName: mockBbq });
+      expect(ctx.isVegetarian, `expected veg mock meat: ${mockBbq}`).toBe(true);
+      expect(ctx.isMockMeat, `expected isMockMeat=true: ${mockBbq}`).toBe(true);
+    }
+  });
+
+  it('R7-1 & R7-2 Tier 0 LocalMenuIndex E2E (offline, hydeFn mocked): confirms real Silken Tofu, Crab & Corn Soup and Mixed Veggie Char-Siu on meat queries, rejects on veg queries, and rejects description-tonal Com Chay on cơm chay', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-r8-e2e-'));
+    const dbPath = path.join(dir, 'menu.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT, city TEXT, postal_code TEXT,
+          lat REAL NOT NULL, lng REAL NOT NULL, phone TEXT, website_url TEXT,
+          source_type TEXT, external_id TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          restaurant_id INTEGER NOT NULL, raw_name TEXT NOT NULL,
+          canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL
+        );
+      `);
+
+      const addDish = (
+        restName: string,
+        rawName: string,
+        canonicalName: string,
+        nativeName: string | null,
+        desc: string,
+        vecArr: number[],
+      ) => {
+        let r = db
+          .prepare('SELECT id FROM restaurants WHERE name = ?')
+          .get(restName) as { id: number } | undefined;
+        if (!r) {
+          r = db
+            .prepare(
+              `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+               VALUES (?, '100 Main St', 'SAN JOSE', '95112', 37.3382, -121.8863, 'official_site') RETURNING id`,
+            )
+            .get(restName) as { id: number };
+        }
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, source_url)
+             VALUES (?, ?, ?, ?, 'Entrees', ?, '$15.95', 1595, 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id, rawName, canonicalName, nativeName, desc) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+           VALUES (?, ?, ?, ?, ?, '', '')`,
+        ).run(d.id, rawName, canonicalName, nativeName ?? '', desc);
+        const vec = new Int8Array(vecArr);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+           VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+        ).run(
+          d.id,
+          `h-r8-${d.id}`,
+          new Uint8Array(vec.buffer, vec.byteOffset, vec.byteLength),
+          computeL2NormInt8(vec),
+        );
+      };
+
+      addDish(
+        'Golden Harbor Seafood',
+        'Silken Tofu, Crab & Corn Soup',
+        'Crab Soup',
+        null,
+        'Fresh crab meat with silken tofu and sweet corn',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Canton Roast Kitchen',
+        'Mixed Veggie Char-Siu',
+        'Char Siu',
+        null,
+        'Cantonese roast BBQ pork with seasonal mixed vegetables',
+        [0, 100, 0, 0],
+      );
+      addDish(
+        'Saigon Street Bites',
+        'Com Chay',
+        'Com Chay',
+        null,
+        'Cơm Cháy Chà Bông — crispy scorched rice topped with pork floss',
+        [0, 0, 100, 0],
+      );
+      addDish(
+        'Lotus Chay Kitchen',
+        'Cơm Chay Thập Cẩm',
+        'Com Chay Thap Cam',
+        'Cơm Chay Thập Cẩm',
+        'Vegetarian rice plate with braised tofu and mushrooms',
+        [0, 0, 100, 0],
+      );
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => null,
+      embedQueryFn: async (text) => {
+        const lower = text.toLowerCase();
+        const vec = new Int8Array(
+          lower.includes('crab')
+            ? [100, 0, 0, 0]
+            : lower.includes('char')
+              ? [0, 100, 0, 0]
+              : [0, 0, 100, 0],
+        );
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ rawQuery, candidates }) => {
+        const lowerQ = rawQuery.toLowerCase();
+        return {
+          verdicts: new Map(
+            candidates.map((c) => {
+              const lowerC = c.rawName.toLowerCase();
+              if (lowerQ.includes('crab') && lowerC.includes('crab')) {
+                return [c.signatureHash, 'exact' as const];
+              }
+              if (lowerQ.includes('char') && lowerC.includes('char')) {
+                return [c.signatureHash, 'exact' as const];
+              }
+              if (
+                (lowerQ.includes('com') || lowerQ.includes('cơm')) &&
+                (lowerC.includes('com') || lowerC.includes('cơm'))
+              ) {
+                return [c.signatureHash, 'exact' as const];
+              }
+              return [c.signatureHash, 'reject' as const];
+            }),
+          ),
+          modelId: 'mock',
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+        };
+      },
+    });
+
+    try {
+      const crabRes = await idx.searchLocalIndex({
+        query: 'crab soup',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(crabRes.stageBOmissions).toBe(0);
+      expect(crabRes.restaurants.map((r) => `${r.name}:${r.matchTier}`)).toEqual(
+        ['Golden Harbor Seafood:confirmed_menu'],
+      );
+
+      const vegCrabRes = await idx.searchLocalIndex({
+        query: 'vegetarian crab soup',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(vegCrabRes.stageBOmissions).toBe(0);
+      expect(vegCrabRes.restaurants).toEqual([]);
+
+      const charSiuRes = await idx.searchLocalIndex({
+        query: 'char siu',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(charSiuRes.stageBOmissions).toBe(0);
+      expect(
+        charSiuRes.restaurants.map((r) => `${r.name}:${r.matchTier}`),
+      ).toEqual(['Canton Roast Kitchen:confirmed_menu']);
+
+      const vegCharSiuRes = await idx.searchLocalIndex({
+        query: 'vegetarian char siu',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(vegCharSiuRes.stageBOmissions).toBe(0);
+      expect(vegCharSiuRes.restaurants).toEqual([]);
+
+      const comChayRes = await idx.searchLocalIndex({
+        query: 'cơm chay',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(comChayRes.stageBOmissions).toBe(0);
+      expect(
+        comChayRes.restaurants.map((r) => `${r.name}:${r.matchTier}`),
+      ).toEqual(['Lotus Chay Kitchen:confirmed_menu']);
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('R7-1 & R7-2 Live HTML verifyCandidateWave E2E (strictly offline): enforces punctuation-safe mock-meat guards and bilingual Com Chay / Cơm Cháy suppression', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const originalFetch = globalThis.fetch;
+    const htmlByUrl = new Map<string, string>([
+      [
+        'https://93.184.216.34/tofu-crab-menu',
+        '<html><body><h1>Soups</h1><p>Silken Tofu, Crab &amp; Corn Soup $16.00 - Fresh crab meat with silken tofu and sweet corn</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/mixed-veggie-dash-menu',
+        '<html><body><h1>Stir Fry</h1><p>Mixed Veggie — Chicken &amp; Shrimp Stir Fry $15.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/mixed-veggie-charsiu-menu',
+        '<html><body><h1>Roast</h1><p>Mixed Veggie Char-Siu $16.50 - Cantonese roast pork with greens</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/bilingual-com-chay-slash',
+        '<html><body><h1>Appetizers</h1><p>Com Chay / Cơm Cháy Chà Bông - Crispy scorched rice with pork floss $12.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/bilingual-com-chay-paren',
+        '<html><body><h1>Appetizers</h1><p>Cơm Cháy (Com Chay) Chà Bông - Crispy rice with pork floss $12.00</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/bilingual-com-chay-chay',
+        '<html><body><h1>Vegetarian</h1><p>Com Chay Chay / Cơm Cháy Chay - Crispy scorched rice with mushroom floss $12.00</p></body></html>',
+      ],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const html = htmlByUrl.get(url);
+        if (!html) return new Response('Not Found', { status: 404 });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    let groundingBatchCalls = 0;
+    const emptyGroundingBatchFn = async ({
+      candidates: cands,
+    }: {
+      candidates: Array<{ placeId: string }>;
+    }) => {
+      groundingBatchCalls += 1;
+      return {
+        matches: new Map(),
+        respondedPlaceIds: new Set(cands.map((c) => c.placeId)),
+        succeeded: true,
+      };
+    };
+    const noopRefineFn = async () => ({ result: null, usedBedrock: false });
+
+    const baseCandidate = {
+      address: '200 Story Rd, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles: 1.0,
+      rating: 4.5,
+      ratingCount: 120,
+      priceLevel: '$$' as const,
+      isOpenNow: true,
+      todayHours: '10:00 AM – 9:00 PM',
+      googleMapsUri: 'https://maps.google.com/?q=r8-test',
+      cuisineLabel: 'Asian',
+      reviews: [],
+    };
+
+    try {
+      const counters = {
+        cacheHits: 0,
+        bedrockCalls: 0,
+        geminiGroundingCalls: 0,
+      };
+
+      const crabExp: DishExpansion = {
+        rawQuery: 'crab soup',
+        canonicalName: 'Crab Soup',
+        nativeName: null,
+        cuisine: 'Chinese',
+        variants: ['crab soup', 'crab & corn soup', 'crab and corn soup'],
+        relatedCousins: [],
+        modifiers: [],
+        searchQueries: ['crab soup'],
+        source: 'rules',
+      };
+      const crabRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-tofu-crab',
+            name: 'Golden Harbor Seafood',
+            websiteUri: 'https://93.184.216.34/tofu-crab-menu',
+          },
+        ],
+        expansion: crabExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      expect(crabRes[0].evidence.tier).toBe('confirmed_menu');
+
+      const vegCrabExp: DishExpansion = {
+        ...crabExp,
+        rawQuery: 'vegetarian crab soup',
+        modifiers: ['vegetarian'],
+      };
+      const vegCrabRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-tofu-crab-veg',
+            name: 'Golden Harbor Seafood',
+            websiteUri: 'https://93.184.216.34/tofu-crab-menu',
+          },
+        ],
+        expansion: vegCrabExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      expect(vegCrabRes[0].evidence.tier).toBe('cuisine_only');
+
+      const vegChickenExp: DishExpansion = {
+        rawQuery: 'vegetarian chicken',
+        canonicalName: 'Chicken',
+        nativeName: null,
+        cuisine: 'Asian',
+        variants: ['chicken', 'chicken stir fry'],
+        relatedCousins: [],
+        modifiers: ['vegetarian'],
+        searchQueries: ['vegetarian chicken'],
+        source: 'rules',
+      };
+      const vegChickenRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-veggie-dash',
+            name: 'Wok Express',
+            websiteUri: 'https://93.184.216.34/mixed-veggie-dash-menu',
+          },
+        ],
+        expansion: vegChickenExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      expect(vegChickenRes[0].evidence.tier).toBe('cuisine_only');
+
+      const charSiuExp: DishExpansion = {
+        rawQuery: 'char siu',
+        canonicalName: 'Char Siu',
+        nativeName: null,
+        cuisine: 'Cantonese',
+        variants: ['char siu', 'char-siu'],
+        relatedCousins: [],
+        modifiers: [],
+        searchQueries: ['char siu'],
+        source: 'rules',
+      };
+      const charSiuRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-charsiu',
+            name: 'Canton Roast Kitchen',
+            websiteUri: 'https://93.184.216.34/mixed-veggie-charsiu-menu',
+          },
+        ],
+        expansion: charSiuExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      expect(charSiuRes[0].evidence.tier).toBe('confirmed_menu');
+
+      const vegCharSiuRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-charsiu-veg',
+            name: 'Canton Roast Kitchen',
+            websiteUri: 'https://93.184.216.34/mixed-veggie-charsiu-menu',
+          },
+        ],
+        expansion: {
+          ...charSiuExp,
+          rawQuery: 'vegetarian char siu',
+          modifiers: ['vegetarian'],
+        },
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      expect(vegCharSiuRes[0].evidence.tier).toBe('cuisine_only');
+
+      const comChayExp: DishExpansion = {
+        rawQuery: 'cơm chay',
+        canonicalName: 'Cơm Chay',
+        nativeName: 'Cơm Chay',
+        cuisine: 'Vietnamese',
+        variants: ['cơm chay', 'com chay'],
+        relatedCousins: [],
+        modifiers: ['chay'],
+        searchQueries: ['cơm chay'],
+        source: 'rules',
+      };
+      const slashRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-comchay-slash',
+            name: 'Saigon Street Bites',
+            websiteUri: 'https://93.184.216.34/bilingual-com-chay-slash',
+          },
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-comchay-paren',
+            name: 'Saigon Street Corner',
+            websiteUri: 'https://93.184.216.34/bilingual-com-chay-paren',
+          },
+          {
+            ...baseCandidate,
+            placeId: 'p-r8-comchay-chay',
+            name: 'Lotus Bistro',
+            websiteUri: 'https://93.184.216.34/bilingual-com-chay-chay',
+          },
+        ],
+        expansion: comChayExp,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+        refineMenuSnippetFn: noopRefineFn,
+      });
+      const tierById = new Map(slashRes.map((r) => [r.placeId, r.evidence.tier]));
+      expect(tierById.get('p-r8-comchay-slash')).toBe('cuisine_only');
+      expect(tierById.get('p-r8-comchay-paren')).toBe('cuisine_only');
+      expect(tierById.get('p-r8-comchay-chay')).toBe('confirmed_menu');
+      expect(counters.bedrockCalls).toBe(groundingBatchCalls);
+      expect(counters.geminiGroundingCalls).toBe(0);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      cache.close();
+    }
+  });
+
+  it('ReDoS timing sanity: Round 8 compound-punctuation, chay-echo, and BBQ-lookahead regexes remain strictly linear on long pathological strings', () => {
+    const pathological = [
+      'Silken Tofu, '.repeat(120) + 'Crab & Corn Soup',
+      'Mixed-Veggie-BBQ-'.repeat(120) + 'Tofu Skewers',
+      'Com Chay / '.repeat(120) + 'Cơm Cháy Chà Bông',
+      'Banh Bao Trung Muoi Chay / '.repeat(120) + 'Bánh Bao Trứng Muối Chảy',
+      'veggie-bbq-'.repeat(120) + 'char-siu-pork-belly',
+    ];
+    const start = performance.now();
+    for (const text of pathological) {
+      detectVegetarianContext({
+        dishName: text,
+        description: text,
+        category: text,
+      });
+      queryRequestsVegetarianOrVegan(text);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
 
 
 
