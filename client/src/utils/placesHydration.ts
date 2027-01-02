@@ -1,3 +1,7 @@
+import {
+  collectShownDishPrices,
+  reconcilePriceLevelWithShownPrices,
+} from '../../../shared/cardFormat';
 import type {
   EvidenceTier,
   GroundedDishChip,
@@ -130,7 +134,13 @@ export function mergePlacesPatchIntoRestaurant(
     lng: patch.lng ?? existing.lng,
     rating: patch.rating,
     ratingCount: patch.ratingCount ?? existing.ratingCount,
-    priceLevel: patch.priceLevel ?? existing.priceLevel,
+    priceLevel: reconcilePriceLevelWithShownPrices(
+      patch.priceLevel ?? existing.priceLevel,
+      collectShownDishPrices({
+        evidencePrice: existing.evidence.price,
+        matchedDishes: existing.matchedDishes,
+      }),
+    ),
     isOpenNow: patch.isOpenNow,
     todayHours: patch.todayHours,
     utcOffsetMinutes:
@@ -235,7 +245,13 @@ export function applyPlacesHydrationResult(
               placesHydrated: true,
               rating: existing.rating,
               ratingCount: existing.ratingCount,
-              priceLevel: existing.priceLevel ?? candidate.priceLevel,
+              priceLevel: reconcilePriceLevelWithShownPrices(
+                existing.priceLevel ?? candidate.priceLevel,
+                collectShownDishPrices({
+                  evidencePrice: candidate.evidence.price,
+                  matchedDishes: candidate.matchedDishes,
+                }),
+              ),
               isOpenNow: existing.isOpenNow,
               todayHours: existing.todayHours,
               googleMapsUri: existing.googleMapsUri,
@@ -270,7 +286,13 @@ export function applyPlacesHydrationResult(
                 placesHydrated: true,
                 rating: candidate.rating,
                 ratingCount: candidate.ratingCount,
-                priceLevel: candidate.priceLevel ?? existing.priceLevel,
+                priceLevel: reconcilePriceLevelWithShownPrices(
+                  candidate.priceLevel ?? existing.priceLevel,
+                  collectShownDishPrices({
+                    evidencePrice: existing.evidence.price,
+                    matchedDishes: mergedDishes,
+                  }),
+                ),
                 isOpenNow: candidate.isOpenNow,
                 todayHours: candidate.todayHours,
                 googleMapsUri: candidate.googleMapsUri,
@@ -291,7 +313,13 @@ export function applyPlacesHydrationResult(
         placesHydrated: true,
         rating: candidate.rating,
         ratingCount: candidate.ratingCount,
-        priceLevel: candidate.priceLevel ?? existing.priceLevel,
+        priceLevel: reconcilePriceLevelWithShownPrices(
+          candidate.priceLevel ?? existing.priceLevel,
+          collectShownDishPrices({
+            evidencePrice: existing.evidence.price,
+            matchedDishes: existing.matchedDishes,
+          }),
+        ),
         isOpenNow: candidate.isOpenNow,
         todayHours: candidate.todayHours,
         googleMapsUri: candidate.googleMapsUri,

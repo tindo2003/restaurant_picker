@@ -616,6 +616,133 @@ export function inferPriceLevelFromPrices(
   return '$$$$';
 }
 
+const PRICE_LEVEL_RANK: Record<Exclude<PriceLevel, null>, number> = {
+  $: 1,
+  $$: 2,
+  $$$: 3,
+  $$$$: 4,
+};
+
+const SIDE_ADDON_OR_UNIT_PRICE_REGEX =
+  /\b(?:add(?:-|\s)?on|extra|side(?:\s+of)?|topping|modifier|upgrade|sauce|dressing|drink|soda|coke|sprite|tea|coffee|juice|shake|beer|wine|egg\s*rolls?|spring\s*rolls?|dumplings?|gyoza|wings?|each|pcs?|pieces?|per\s*(?:lb|pound|piece|roll)|\/\s*(?:lb|pound|each|pc))\b/i;
+
+const MAIN_ENTREE_REGEX =
+  /\b(?:pho|bun|soup|sup|noodle(?:\s+soup)?|ramen|udon|hu\s*tieu|banh\s*canh|chow\s*(?:fun|mein)|pad\s*thai|khao\s*soi|curry|rice\s*plate|com(?:\s*(?:tam|dia|suon))?|biryani|steak|pasta|pizza|burger|burrito|bowl)\b/i;
+
+const PARTY_OR_TRAY_REGEX =
+  /\b(?:party|tray|platter|family(?:\s*size)?|catering|serves\s+\d+)\b/i;
+
+const MAIN_ENTREE_MIN_USD = 6;
+
+function foldDishNameForPriceCheck(name: string | null | undefined): string {
+  return cleanCardText(name)
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'd')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+}
+
+/**
+ * Extracts USD amounts from a formatted or raw dish price string.
+ */
+export function extractUsdPriceAmounts(
+  price: string | null | undefined,
+): number[] {
+  if (!price) return [];
+  const formatted = formatDishPrice(price) ?? price;
+  const values: number[] = [];
+  const matches = formatted.matchAll(
+    /(?<!-)\$(\d{1,3}(?:\.\d{1,2})?)(?![\d.])/g,
+  );
+  for (const m of matches) {
+    const val = Number.parseFloat(m[1]);
+    if (Number.isFinite(val) && val > 0 && val <= 500) {
+      values.push(val);
+    }
+  }
+  return values;
+}
+
+function isPlausibleAmountForDish(dishName: string, amount: number): boolean {
+  if (!Number.isFinite(amount) || amount <= 0 || amount > 500) return false;
+  const folded = foldDishNameForPriceCheck(dishName);
+  if (!folded) return true;
+  // Per-piece, add-on, drink, and unit-priced items can legitimately be $1–$3.
+  if (SIDE_ADDON_OR_UNIT_PRICE_REGEX.test(folded)) return true;
+  if (PARTY_OR_TRAY_REGEX.test(folded)) return amount >= 8;
+  // A bowl of pho / bun / soup at $2 is almost always an add-on, size delta,
+  // or menu-number parse — not the plated dish price.
+  if (MAIN_ENTREE_REGEX.test(folded) && amount < MAIN_ENTREE_MIN_USD) {
+    return false;
+  }
+  return true;
+}
+
+function formatUsdAmount(amount: number): string {
+  return Number.isInteger(amount) ? `$${amount}` : `$${amount.toFixed(2)}`;
+}
+
+/**
+ * Drops dish prices that are implausible for the named item (e.g. "Bun Rieu Soup"
+ * at $2) while keeping genuine cheap sides, drinks, and unit prices.
+ */
+function sanitizeFormattedPriceForDish(
+  dishName: string | null | undefined,
+  formatted: string,
+): string | null {
+  const amounts = extractUsdPriceAmounts(formatted);
+  if (amounts.length === 0) return formatted;
+  const kept = amounts.filter((amount) =>
+    isPlausibleAmountForDish(dishName ?? '', amount),
+  );
+  if (kept.length === 0) return null;
+  if (kept.length === amounts.length) return formatted;
+  return kept.map(formatUsdAmount).join(' / ');
+}
+
+export function sanitizeDishPrice(
+  dishName: string | null | undefined,
+  priceRaw: string | null | undefined,
+  priceMinCents?: number | null,
+): string | null {
+  const fromRaw = formatDishPrice(priceRaw, null);
+  if (fromRaw) {
+    const sanitized = sanitizeFormattedPriceForDish(dishName, fromRaw);
+    if (sanitized) return sanitized;
+  }
+  const fromCents = formatDishPrice(null, priceMinCents);
+  if (!fromCents) return null;
+  return sanitizeFormattedPriceForDish(dishName, fromCents);
+}
+
+/**
+ * Raises a restaurant `$` tier when the dish prices shown on the card imply a
+ * more expensive tier. Never lowers a Places/Google tier based on a cheap side.
+ */
+export function reconcilePriceLevelWithShownPrices(
+  current: PriceLevel,
+  prices: Array<string | null | undefined>,
+): PriceLevel {
+  const inferred = inferPriceLevelFromPrices(prices);
+  if (!inferred) return current;
+  if (!current) return inferred;
+  return PRICE_LEVEL_RANK[inferred] > PRICE_LEVEL_RANK[current]
+    ? inferred
+    : current;
+}
+
+export function collectShownDishPrices(input: {
+  evidencePrice?: string | null;
+  matchedDishes?: Array<{ price?: string | null }> | null;
+}): Array<string | null | undefined> {
+  const prices: Array<string | null | undefined> = [input.evidencePrice];
+  for (const dish of input.matchedDishes ?? []) {
+    prices.push(dish.price);
+  }
+  return prices;
+}
+
 // Strictly linear single-tier price pattern (zero nested quantifiers, disjoint `:` vs space)
 const SINGLE_PRICE_TIER_REGEX =
   /^(?:(?:S|M|L|XL|Sm|Md|Lg|Small|Medium|Large|Reg|Regular|Half|Full)(?:\s*:\s*|\s+))?(?:US\$\s*|USD\s*\$?\s*|\$+\s*)?(\d{1,3}(?:\.\d{1,2})?)\+?(?:\s*[-–—]\s*(?:US\$\s*|USD\s*\$?\s*|\$+\s*)?(\d{1,3}(?:\.\d{1,2})?)\+?)?(?:\s*USD)?$/i;
@@ -845,10 +972,14 @@ export function cleanDishTitleAndPrice(
 ): { title: string; price: string | null } {
   const { title: extractedTitle, extractedPrice } =
     extractTrailingPriceFromTitle(rawName);
+  const titleForCheck =
+    extractedTitle || cleanCardText(rawName) || String(rawName ?? '');
+  // Prefer the first plausible source so a parsed $2 add-on does not block a
+  // real trailing/menu price or price_min_cents fallback.
   const price =
-    formatDishPrice(existingPrice, null) ??
-    extractedPrice ??
-    formatDishPrice(null, priceMinCents);
+    sanitizeDishPrice(titleForCheck, existingPrice, null) ??
+    sanitizeDishPrice(titleForCheck, extractedPrice, null) ??
+    sanitizeDishPrice(titleForCheck, null, priceMinCents);
   const title = cleanDishTitle(rawName, price) || extractedTitle;
   return { title, price };
 }
@@ -1461,13 +1592,26 @@ export function pickPreferredRestaurant(
       ? mergeMatchedDishes(winner.matchedDishes, undefined, 3)
       : undefined;
 
+  const mergedEvidencePriceRaw =
+    winner.evidence.price ?? (sameTier ? loser.evidence.price : null);
   const mergedEvidence = {
     ...winner.evidence,
-    price: winner.evidence.price ?? (sameTier ? loser.evidence.price : null),
+    price: cleanDishTitleAndPrice(
+      winner.evidence.matchedItemName,
+      mergedEvidencePriceRaw,
+    ).price,
     snippet: winner.evidence.snippet ?? (sameTier ? loser.evidence.snippet : null),
     modifierMatch:
       winner.evidence.modifierMatch || (sameTier && loser.evidence.modifierMatch),
   };
+
+  const mergedPriceLevel = reconcilePriceLevelWithShownPrices(
+    winner.priceLevel ?? loser.priceLevel,
+    collectShownDishPrices({
+      evidencePrice: mergedEvidence.price,
+      matchedDishes: mergedDishes,
+    }),
+  );
 
   const merged: VerifiedRestaurant = {
     ...winner,
@@ -1475,7 +1619,7 @@ export function pickPreferredRestaurant(
     city: winner.city || loser.city,
     rating: winner.rating ?? loser.rating,
     ratingCount: winner.rating !== null ? winner.ratingCount : loser.ratingCount,
-    priceLevel: winner.priceLevel ?? loser.priceLevel,
+    priceLevel: mergedPriceLevel,
     isOpenNow: winner.isOpenNow ?? loser.isOpenNow,
     todayHours: winner.todayHours ?? loser.todayHours,
     websiteUri: winner.websiteUri ?? loser.websiteUri,
