@@ -641,6 +641,7 @@ export function getMockRestaurantsForQuery(params: {
       tier,
       modifierMatch:
         dish.modifierMatch || dietary.alignment === 'veg_match_for_veg_query',
+      isVegetarian: dietary.candidateContext.isVegetarian,
       verifiedAt: Date.now(),
       fromCache: false,
     };

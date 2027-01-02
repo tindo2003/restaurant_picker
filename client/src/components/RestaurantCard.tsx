@@ -345,6 +345,10 @@ export function RestaurantCard({
 
         <p className="place-address">{displayAddress}</p>
 
+        {evidence.isVegetarian && (
+          <span className="veg-chip">Vegetarian</span>
+        )}
+
         {evidence.modifierMatch && modifiers.length > 0 && (
           <span className="modifier-chip">Matches {modifiers[0]}</span>
         )}

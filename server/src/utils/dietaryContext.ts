@@ -221,6 +221,17 @@ const OPTIONAL_CHOICE_VEG_LIST_REGEX = new RegExp(
 const RESTAURANT_VEG_ASCII_REGEX =
   /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|plant[\s-]?based|meatless|herbivore|herbivorous|loving\s+hut|bodhi|tofoo)\b/i;
 
+const KOREAN_TOFU_HOUSE_REGEX =
+  /\b(?:tofu\s+house|soondubu|sundubu|soon\s+tofu|korean|bcd|sgd)\b/i;
+
+const HOURS_OR_DIETARY_MODIFIER_REGEX =
+  /^(?:open late|late night|after midnight|vegetarian|vegan|veggie|plant[\s-]?based|meatless|chay)$/i;
+
+const CONTENT_MODIFIER_ALIASES: Record<string, readonly string[]> = {
+  'quail egg': ['quail egg', 'quail eggs', 'trung cut', 'hot vit cut', 'egg quail'],
+  'quail eggs': ['quail egg', 'quail eggs', 'trung cut', 'hot vit cut', 'egg quail'],
+};
+
 const DIETARY_TAG_VEG_REGEX =
   /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|meat[\s-]+free|veggie)\b/i;
 
@@ -882,7 +893,8 @@ export function detectVegetarianContext(
       restHasChay ||
       VIETNAMESE_RESTAURANT_VEG_NFC_REGEX.test(cleanedRest) ||
       CJK_RESTAURANT_VEG_REGEX.test(cleanedRest) ||
-      (normRest && RESTAURANT_VEG_ASCII_REGEX.test(normRest))
+      (normRest && RESTAURANT_VEG_ASCII_REGEX.test(normRest)) ||
+      isVegetarianTofuDeliName(cleanedRest)
     ) {
       isVegetarianRestaurant = true;
       reasons.push('vegetarian_restaurant');
@@ -952,4 +964,80 @@ export function evaluateDietaryMismatch(
     queryImpliesAnimalProtein: queryAnimalProtein,
     candidateContext,
   };
+}
+
+/**
+ * Vietnamese tofu delis (e.g. "Dong Phuong Tofu") are vegetarian even when a
+ * translated menu item still says "Beef". Korean soondubu / tofu-house names
+ * are excluded so SGD / BCD-style restaurants stay non-vegetarian by default.
+ */
+export function isVegetarianTofuDeliName(
+  restaurantName: string | null | undefined,
+): boolean {
+  if (!restaurantName || !restaurantName.trim()) return false;
+  const cleaned = restaurantName.normalize('NFC');
+  const norm = normalizeText(cleaned);
+  if (!norm || !/\btofu\b/.test(norm)) return false;
+  if (KOREAN_TOFU_HOUSE_REGEX.test(norm) || KOREAN_TOFU_HOUSE_REGEX.test(cleaned)) {
+    return false;
+  }
+  if (/\bhouse\b/.test(norm)) return false;
+  return true;
+}
+
+export function isContentQueryModifier(modifier: string | null | undefined): boolean {
+  const trimmed = (modifier ?? '').trim();
+  if (!trimmed) return false;
+  if (HOURS_OR_DIETARY_MODIFIER_REGEX.test(trimmed)) return false;
+  if (queryRequestsVegetarianOrVegan(trimmed)) return false;
+  return true;
+}
+
+export function contentQueryModifiers(
+  modifiers: readonly string[] | null | undefined,
+): string[] {
+  return (modifiers ?? []).filter((m) => isContentQueryModifier(m));
+}
+
+function modifierNeedles(modifier: string): string[] {
+  const norm = normalizeText(modifier);
+  if (!norm) return [];
+  const aliases = CONTENT_MODIFIER_ALIASES[norm] ?? [norm];
+  return Array.from(new Set(aliases.map((a) => normalizeText(a)).filter(Boolean)));
+}
+
+export function matchesQueryModifier(
+  text: string | null | undefined,
+  modifier: string | null | undefined,
+): boolean {
+  if (!isContentQueryModifier(modifier)) return false;
+  const haystack = normalizeText(text ?? '');
+  if (!haystack) return false;
+  return modifierNeedles(modifier ?? '').some((needle) => haystack.includes(needle));
+}
+
+export function countMatchingContentModifiers(
+  text: string | null | undefined,
+  modifiers: readonly string[] | null | undefined,
+): number {
+  return contentQueryModifiers(modifiers).filter((modifier) =>
+    matchesQueryModifier(text, modifier),
+  ).length;
+}
+
+export function candidateMatchesContentModifiers(
+  candidate: VegetarianContextInput,
+  modifiers: readonly string[] | null | undefined,
+): boolean {
+  const blob = [
+    candidate.dishName,
+    candidate.canonicalName,
+    candidate.nativeName,
+    candidate.category,
+    candidate.description,
+    ...(parseDietaryTags(candidate.dietaryTags) ?? []),
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return countMatchingContentModifiers(blob, modifiers) > 0;
 }

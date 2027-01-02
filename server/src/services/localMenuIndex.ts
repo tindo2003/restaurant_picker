@@ -30,6 +30,9 @@ import {
 } from '../db/cache.js';
 import type { HydratableLocalRestaurant } from './localHydrationTypes.js';
 import {
+  candidateMatchesContentModifiers,
+  contentQueryModifiers,
+  countMatchingContentModifiers,
   detectVegetarianContext,
   evaluateDietaryMismatch,
   parseDietaryTags,
@@ -2481,6 +2484,7 @@ export class LocalMenuIndex {
           ? ['open late']
           : []
         : extracted.modifiers;
+    const stageBContentModifiers = contentQueryModifiers(stageBModifiers);
     const baseStageBQueryKey = hasSelectedDishes
       ? normalizeText(
           [...params.dishes!]
@@ -3132,6 +3136,7 @@ export class LocalMenuIndex {
 
       const restaurantPool: LocalMatchedRestaurant[] = [];
       const dietaryRankByRestKey = new Map<string, number>();
+      const modifierRankByRestKey = new Map<string, number>();
       for (const bucket of buckets.values()) {
         const hasExact = bucket.exactItems.length > 0;
         const winningItems = [
@@ -3140,6 +3145,31 @@ export class LocalMenuIndex {
           const pa = alignmentPriority(a.dietaryAlignment);
           const pb = alignmentPriority(b.dietaryAlignment);
           if (pa !== pb) return pa - pb;
+          if (stageBContentModifiers.length > 0) {
+            const ma = countMatchingContentModifiers(
+              [
+                a.entry.row.raw_name,
+                a.entry.row.canonical_name,
+                a.entry.row.native_name,
+                a.entry.row.description,
+              ]
+                .filter(Boolean)
+                .join(' '),
+              stageBContentModifiers,
+            );
+            const mb = countMatchingContentModifiers(
+              [
+                b.entry.row.raw_name,
+                b.entry.row.canonical_name,
+                b.entry.row.native_name,
+                b.entry.row.description,
+              ]
+                .filter(Boolean)
+                .join(' '),
+              stageBContentModifiers,
+            );
+            if (ma !== mb) return mb - ma;
+          }
           return b.rrf - a.rrf;
         });
         if (winningItems.length === 0) continue;
@@ -3154,6 +3184,7 @@ export class LocalMenuIndex {
         let bestVectorScore: number | null = null;
         let hasVegBoost = false;
         let allVegDemoted = true;
+        let modifierHits = 0;
 
         for (const item of winningItems) {
           if (item.dietaryAlignment === 'veg_match_for_veg_query') {
@@ -3161,6 +3192,22 @@ export class LocalMenuIndex {
           }
           if (item.dietaryAlignment !== 'veg_substitute_for_meat_query') {
             allVegDemoted = false;
+          }
+          if (
+            stageBContentModifiers.length > 0 &&
+            candidateMatchesContentModifiers(
+              {
+                dishName: item.entry.row.raw_name,
+                canonicalName: item.entry.row.canonical_name,
+                nativeName: item.entry.row.native_name,
+                category: item.entry.row.category,
+                description: item.entry.row.description,
+                dietaryTags: item.dietaryTags,
+              },
+              stageBContentModifiers,
+            )
+          ) {
+            modifierHits += 1;
           }
           if (item.rrf > bestRrfScore) bestRrfScore = item.rrf;
           if (
@@ -3228,6 +3275,7 @@ export class LocalMenuIndex {
           restaurantKey,
           hasVegBoost ? -1 : allVegDemoted ? 1 : 0,
         );
+        modifierRankByRestKey.set(restaurantKey, modifierHits);
         const cleanedRestName =
           cleanCardText(baseRow.restaurant_name) || baseRow.restaurant_name;
         const cleanedAddress = cleanCardText(baseRow.address);
@@ -3266,6 +3314,9 @@ export class LocalMenuIndex {
         const dietA = dietaryRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
         const dietB = dietaryRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
         if (dietA !== dietB) return dietA - dietB;
+        const modA = modifierRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
+        const modB = modifierRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
+        if (modA !== modB) return modB - modA;
         const scoreA =
           a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
         const scoreB =
@@ -3283,6 +3334,7 @@ export class LocalMenuIndex {
       return {
         dedupedPool,
         dietaryRankByRestKey,
+        modifierRankByRestKey,
         totalDishesMatched: classifiedDishes.length,
         stageBMetrics,
       };
@@ -3428,6 +3480,9 @@ export class LocalMenuIndex {
           const dietA = grouped.dietaryRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
           const dietB = grouped.dietaryRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
           if (dietA !== dietB) return dietA - dietB;
+          const modA = grouped.modifierRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
+          const modB = grouped.modifierRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
+          if (modA !== modB) return modB - modA;
           const scoreA =
             a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
           const scoreB =
