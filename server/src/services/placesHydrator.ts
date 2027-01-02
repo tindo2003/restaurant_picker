@@ -18,8 +18,16 @@ import type {
   MatchedMenuDish,
   PlacesHydrationPatch,
   PriceLevel,
+  VerificationSourceType,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import {
+  classifyCardLink,
+  resolveCardMapsLink,
+  resolveFirstCardLink,
+  sanitizeSourceUrl,
+  urlsReferToSameDestination,
+} from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import {
   DEFAULT_MENU_SHARD_ID,
@@ -965,10 +973,13 @@ async function executeNetworkHydrationCoalesced(params: {
 
 function buildLocalEvidence(
   r: LocalMatchedRestaurant,
+  sanitizedDishes: MatchedMenuDish[],
+  websiteUri: string | null,
+  googleMapsUri: string,
   modifiers: string[],
 ): DishEvidence {
-  const top = r.matchedDishes[0];
-  const combinedText = r.matchedDishes
+  const top = sanitizedDishes[0];
+  const combinedText = sanitizedDishes
     .map((d) => `${d.name} ${d.canonicalName} ${d.description ?? ''}`)
     .join(' ');
   const normCombined = normalizeText(combinedText);
@@ -990,15 +1001,51 @@ function buildLocalEvidence(
     : { title: '', price: null };
   const snippet = cleanProofSnippet(top?.description, 180);
 
+  const resolvedSource = resolveFirstCardLink(
+    [
+      ...sanitizedDishes.map((d) => ({
+        url: d.sourceUrl,
+        sourceType: r.sourceType,
+      })),
+      { url: websiteUri },
+    ],
+    googleMapsUri,
+  );
+
+  const resolvedFromDish =
+    resolvedSource !== null &&
+    sanitizedDishes.some(
+      (d) =>
+        d.sourceUrl !== null &&
+        urlsReferToSameDestination(d.sourceUrl, resolvedSource.url),
+    );
+  const isIndexedOcr =
+    r.sourceType === 'photo_ocr' || r.sourceType === 'ocr_menu';
+
+  const sourceType: VerificationSourceType =
+    resolvedSource?.label === 'Menu (PDF)'
+      ? 'pdf_menu'
+      : resolvedSource?.kind === 'ordering'
+        ? 'delivery_menu'
+        : resolvedSource?.kind === 'review'
+          ? resolvedSource.label === 'Reddit'
+            ? 'reddit'
+            : 'web_review'
+          : isIndexedOcr &&
+              resolvedFromDish &&
+              resolvedSource?.kind === 'menu'
+            ? 'ocr_menu'
+            : 'official_menu';
+
   return {
     tier: r.matchTier,
     matchedItemName:
       cleanedTop.title || cleanCardText(top?.canonicalName) || null,
     price: cleanedTop.price,
     snippet,
-    sourceUrl: top?.sourceUrl ?? r.websiteUrl ?? null,
-    sourceLabel: 'Menu Index',
-    sourceType: 'official_menu',
+    sourceUrl: resolvedSource?.url ?? null,
+    sourceLabel: resolvedSource?.label ?? null,
+    sourceType,
     modifierMatch,
     verifiedAt: Date.now(),
     fromCache: true,
@@ -1038,10 +1085,26 @@ function toVerifiedFromLocal(
     city: cleanCardText(r.city),
     matchedDishes: cleanedDishes,
   };
-  const evidence = buildLocalEvidence(cleanedLocal, modifiers);
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
     `${cleanedLocal.name} ${cleanedLocal.address} ${cleanedLocal.city}`.trim(),
   )}`;
+  const googleMapsUri =
+    resolveCardMapsLink({ googleMapsUri: hydrated?.googleMapsUri ?? '' }) ??
+    fallbackMapsUri;
+  const websiteUri =
+    sanitizeSourceUrl(hydrated?.websiteUri, googleMapsUri) ??
+    sanitizeSourceUrl(r.websiteUrl, googleMapsUri);
+  const sanitizedDishes = cleanedDishes.map((dish) => ({
+    ...dish,
+    sourceUrl: sanitizeSourceUrl(dish.sourceUrl, googleMapsUri),
+  }));
+  const evidence = buildLocalEvidence(
+    cleanedLocal,
+    sanitizedDishes,
+    websiteUri,
+    googleMapsUri,
+    modifiers,
+  );
   const cityZip = [cleanedLocal.city, cleanedLocal.postalCode]
     .filter(Boolean)
     .join(' ')
@@ -1082,17 +1145,17 @@ function toVerifiedFromLocal(
     rating: hydrated?.rating ?? null,
     ratingCount: hydrated?.ratingCount ?? 0,
     priceLevel:
-      hydrated?.priceLevel ?? inferPriceLevelFromDishes(cleanedDishes),
+      hydrated?.priceLevel ?? inferPriceLevelFromDishes(sanitizedDishes),
     isOpenNow: evaluatedHours.isOpenNow,
     todayHours: evaluatedHours.todayHours,
     utcOffsetMinutes: hydratedUtcOffset,
     weekdayDescriptions: hydrated?.weekdayDescriptions ?? null,
     openingPeriods: hydrated?.openingPeriods ?? null,
-    websiteUri: hydrated?.websiteUri ?? r.websiteUrl,
-    googleMapsUri: hydrated?.googleMapsUri ?? fallbackMapsUri,
+    websiteUri,
+    googleMapsUri,
     cuisineLabel: cleanCardText(hydrated?.cuisineLabel) || 'Restaurant',
     evidence,
-    matchedDishes: cleanedDishes,
+    matchedDishes: sanitizedDishes,
     indexerRestaurantId: r.restaurantId,
     indexerShardId: shardId,
     indexerRestaurantKey: getLocalLinkKey(r),
@@ -1617,7 +1680,64 @@ export async function hydrateLocalRestaurants(
     }
 
     const { merged } = pickPreferredRestaurant(existing.restaurant, r);
-    existing.restaurant = merged;
+    const other = merged.placeId === r.placeId ? existing.restaurant : r;
+    const nextWebsiteUri =
+      sanitizeSourceUrl(merged.websiteUri, merged.googleMapsUri) ??
+      sanitizeSourceUrl(other.websiteUri, merged.googleMapsUri);
+
+    let nextDishes = merged.matchedDishes;
+    if (nextDishes && other.matchedDishes) {
+      const otherUrlsByNorm = new Map<string, string>();
+      for (const d of other.matchedDishes) {
+        const cleanUrl = sanitizeSourceUrl(d.sourceUrl, merged.googleMapsUri);
+        const norm = normalizeText(d.canonicalName || d.name || '');
+        if (norm && cleanUrl && !otherUrlsByNorm.has(norm)) {
+          otherUrlsByNorm.set(norm, cleanUrl);
+        }
+      }
+      if (otherUrlsByNorm.size > 0) {
+        let changed = false;
+        const backfilled = nextDishes.map((d) => {
+          if (d.sourceUrl) return d;
+          const norm = normalizeText(d.canonicalName || d.name || '');
+          const fill = norm ? otherUrlsByNorm.get(norm) : undefined;
+          if (!fill) return d;
+          changed = true;
+          return { ...d, sourceUrl: fill };
+        });
+        if (changed) nextDishes = backfilled;
+      }
+    }
+
+    const mergedValidSource = merged.evidence.sourceUrl
+      ? classifyCardLink(merged.evidence.sourceUrl, {
+          sourceType: merged.evidence.sourceType,
+          googleMapsUri: merged.googleMapsUri,
+        })
+      : null;
+    const otherValidSource =
+      merged.evidence.tier === other.evidence.tier && other.evidence.sourceUrl
+        ? classifyCardLink(other.evidence.sourceUrl, {
+            sourceType: other.evidence.sourceType,
+            googleMapsUri: merged.googleMapsUri,
+          })
+        : null;
+    const nextEvidence =
+      mergedValidSource === null && otherValidSource !== null
+        ? {
+            ...merged.evidence,
+            sourceUrl: otherValidSource.url,
+            sourceLabel: otherValidSource.label,
+            sourceType: other.evidence.sourceType,
+          }
+        : merged.evidence;
+
+    existing.restaurant = {
+      ...merged,
+      websiteUri: nextWebsiteUri,
+      matchedDishes: nextDishes,
+      evidence: nextEvidence,
+    };
     if (!existing.phone && local.phone) existing.phone = local.phone;
     if (!existing.externalId && local.externalId) {
       existing.externalId = local.externalId;
