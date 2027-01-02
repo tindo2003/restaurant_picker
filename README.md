@@ -26,14 +26,14 @@ See [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md) for the f
 
 - **Exact dish, cuisine, or descriptive vibe queries:** Handles Vietnamese/Unicode diacritics (including `Đ`/`đ` → `D`/`d` folding: `bún đậu mắm tôm` ↔ `bun dau mam tom`, `súp cua` ↔ `sup cua` ↔ `Crab & Asparagus Soup`), CJK bigrams (`臭豆腐`), natural modifiers (`with quail egg`, `spicy`, `open late`), and descriptive cravings (`something noodle soup and spicy`).
 - **Option 4 Grounded Hybrid Search (`Tier 0` Multi-Shard + Live Fallback):**
-  - Inside indexed coverage (Bay Area, plus optional regional shards such as Orange County, LA County, and NYC via `LOCAL_MENU_SHARDS`), routes queries by `(lat, lng)` to intersecting read-only SQLite menu shards via geo-filtered **FTS5 + Cohere Multilingual v3 `int8` pure-Node cosine RRF** (+ single-pass HyDE and Stage B across shards) in ~0.3 s cached / ~1.3 s cold, hydrating live hours/ratings from Google Places only for winning restaurants.
-  - Outside indexed coverage or when post-hydration `confirmed_menu` matches `< 3`, falls back seamlessly to Keep & Backfill or the 4-stage live pipeline (Google Places Text Search → SQLite cache / HTML / PDF → Bedrock Vision OCR → batched `nova_grounding`).
+  - Inside indexed coverage (Bay Area, plus optional regional shards such as Orange County, LA County, and NYC via `LOCAL_MENU_SHARDS`), routes queries by `(lat, lng)` to intersecting read-only SQLite menu shards via geo-filtered **FTS5** (with L1 exact-match short-circuit when `>= 12` distinct restaurants match) + **Cohere Multilingual v3 `int8` pure-Node cosine RRF** (with L4 annulus widening, single-pass HyDE & Stage B, and L7a pre-slice radius bucketing), streaming warm SQLite hits immediately (L5) and hydrating live Google Places metadata via two-step `$0` `places.id` + `$0.020` Place Details for top-`K` (`6`) winners upfront with on-demand lazy hydration (`POST /api/places/hydrate`) for below-the-fold/clicked/filtered cards.
+  - Outside indexed coverage or when post-hydration `confirmed_menu` matches `< 3`, falls back seamlessly to Keep & Backfill or the 4-stage live pipeline (L7b collapsed `[15]` wave + L7c skip-indexed filtering + SQLite cache / HTML / PDF → Bedrock Vision OCR → L7d streaming `nova_grounding` with `batch=3`, `concurrency=4`, and `earlyStop=3`).
 - **Choice C3 UX + Two-tier verified evidence:** Surfaces instant dish-first matches with real extracted prices and **grounded dish filter chips** (`All` · `Bún Bò Huế` · `Phở Gà` · …) inside indexed regions, plus **Confirmed on menu**, **Mentioned in reviews / posts**, and **Similar dishes nearby** with clickable source links.
 - **Straight-line radius + 15-mile auto-widening:** Enforces Haversine straight-line distance visualized on an interactive Leaflet + OpenStreetMap map; automatically widens along `[5, 10, 15]` mi if fewer than 3 verified matches are found inside a tighter radius.
 - **Prototype 3 UI (Chinatown Awning & Food Zine):** High-contrast chalk/ink/awning-orange/cab-yellow/jade design with a reversed split view (interactive map on the left, 2-column dish-first clippings on the right).
 - **Minimal-cost AWS-first architecture:**
   - **Maps & Geocoding:** Leaflet + OpenStreetMap (`tile.openstreetmap.org`) + Browser Geolocation + multi-region presets (Bay Area / LA / OC / NYC) & shard-aware OSM Nominatim (**\$0, no API key**).
-  - **Restaurant Discovery & Live Hydration:** Google Places API (New) with strict photo-free FieldMasks (zero Places Photo charges) and shard-safe persistent `restaurant_place_links` (`<shard>:<id>`) caching.
+  - **Restaurant Discovery & Live Hydration:** Google Places API (New) with strict photo-free FieldMasks (zero Places Photo charges), two-step `$0` `places.id` + `$0.020` Place Details reconciliation with in-flight per-`linkKey` coalescing, configurable Top-K (`6`) + on-demand lazy hydration (`POST /api/places/hydrate`), and shard-safe persistent `restaurant_place_links` (`<shard>:<id>`) caching (`6h` Places TTL).
   - **Dish/Vibe Expansion, OCR & Grounding:** **AWS Bedrock** (`us.anthropic.claude-haiku-4-5-20251001-v1:0` primary dish/vibe expander, `us.amazon.nova-2-lite-v1:0` multimodal PDF/image OCR, HyDE & batched `nova_grounding` with deterministic anti-hallucination filtering and strict `citationsContent`-only URL validation).
   - **Multilingual Embeddings:** **AWS Bedrock Cohere Multilingual v3** (`cohere.embed-multilingual-v3`, `int8` 1024-D, 96 texts/batch) scored in pure Node (`Int8Array`) with zero native `sqlite-vec` dependencies.
   - **Optional Fallback:** Gemini API (`GEMINI_API_KEY`) is optional and not required when Bedrock `nova_grounding` is configured.
@@ -76,12 +76,14 @@ The live app runs on a single Ubuntu 24.04 ARM64 EC2 instance in `us-west-2` wit
 - **Reverse Proxy & TLS:** Caddy ([deploy/Caddyfile](./deploy/Caddyfile)) with automatic Let's Encrypt HTTPS (`https://dishmap-50-112-93-136.sslip.io`) and `flush_interval -1` for unbuffered SSE streaming.
 - **Process Manager:** `systemd` ([deploy/dishmap.service](./deploy/dishmap.service)) serving the built SPA and API on `127.0.0.1:3001`, backed by SQLite at `/opt/dishmap/data/cache.db`.
 - **Redeploy Helper:** [deploy/ec2-redeploy.sh](./deploy/ec2-redeploy.sh) (also includes [deploy/nginx-dishmap.conf](./deploy/nginx-dishmap.conf) if you ever prefer Nginx).
-- **Operations & Runbooks:** [docs/MULTI_SHARD_OPERATIONS.md](./docs/MULTI_SHARD_OPERATIONS.md) · [docs/TELEMETRY_ADMIN_GUIDE.md](./docs/TELEMETRY_ADMIN_GUIDE.md) · [docs/EVAL_FAILURE_RUNBOOK.md](./docs/EVAL_FAILURE_RUNBOOK.md) · [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md).
+- **Operations & Runbooks:** [docs/TIER0_LATENCY_AND_PLACES_COST.md](./docs/TIER0_LATENCY_AND_PLACES_COST.md) · [docs/MULTI_SHARD_OPERATIONS.md](./docs/MULTI_SHARD_OPERATIONS.md) · [docs/TELEMETRY_ADMIN_GUIDE.md](./docs/TELEMETRY_ADMIN_GUIDE.md) · [docs/EVAL_FAILURE_RUNBOOK.md](./docs/EVAL_FAILURE_RUNBOOK.md) · [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md).
 
 ## Scripts
 
 - `npm run dev` — Starts both Express API (`127.0.0.1:3001`) and Vite SPA (`127.0.0.1:5173`).
-- `npm run test` — Runs `server/` Vitest suite (**99/99** passing across 7 test files, offline mock-forced).
+- `npm run test` — Runs `server/` Vitest suite (**144/144** passing across 9 test files, offline mock-forced).
+- `npx --workspace=server vitest run --config ../e2e/vitest.config.ts` — Runs isolated 4-tier E2E suite (**96/96** passing across 4 files, `$0` offline).
+- `npm run eval:tier0:ci` — Runs the Tier 0 offline evaluation ratchet (23 fixture queries, `$0`).
 - `npm run build` — Type-checks and builds both `server` and `client`.
 - `npm start` — Runs the compiled production server (serves `client/dist` + `/api/*`).
 - `cd indexer && npm test` — Compiles and runs `indexer/` test suite.
