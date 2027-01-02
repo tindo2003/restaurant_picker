@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { Router } from 'express';
 import type {
   ExpandResponse,
+  PlacesHydrateResponse,
   SearchSSEEvent,
   SearchStats,
 } from '../../../shared/types.js';
@@ -13,6 +14,7 @@ import {
 } from '../services/bedrock.js';
 import { expandDishQuery } from '../services/dishExpander.js';
 import { getLocalMenuIndex } from '../services/localMenuIndex.js';
+import { hydrateLocalRestaurantsByKeys } from '../services/placesHydrator.js';
 import { runDishSearchStream } from '../services/searchEngine.js';
 import {
   createTelemetryContext,
@@ -34,6 +36,7 @@ import type {
   TelemetrySearchSource,
 } from '../telemetry/types.js';
 import { normalizeText } from '../utils/text.js';
+import { createMemoryRateLimiter } from './telemetry.js';
 
 export const searchRouter = Router();
 
@@ -164,6 +167,68 @@ function allowClickBeacon(ipKey: string): boolean {
   }
   existing.count += 1;
   return true;
+}
+
+interface HydrateSessionRecord {
+  allowedKeys: Set<string>;
+  hydratedCount: number;
+  createdAt: number;
+}
+
+const HYDRATE_SESSION_TTL_MS = 30 * 60 * 1000;
+const HYDRATE_SESSION_MAX_ENTRIES = 500;
+const HYDRATE_KEY_REGEX = /^([a-z0-9][a-z0-9_-]{0,31}):([1-9]\d{0,11})$/i;
+const HYDRATE_MAX_KEYS_PER_REQUEST = 10;
+const hydrateSessionRegistry = new Map<string, HydrateSessionRecord>();
+const hydrateRateLimiter = createMemoryRateLimiter(30, 60_000);
+
+function registerHydrateSession(searchId: string, keys: string[]): void {
+  const now = Date.now();
+  if (hydrateSessionRegistry.size >= HYDRATE_SESSION_MAX_ENTRIES) {
+    for (const [k, entry] of hydrateSessionRegistry.entries()) {
+      if (now - entry.createdAt > HYDRATE_SESSION_TTL_MS) {
+        hydrateSessionRegistry.delete(k);
+      }
+    }
+    if (hydrateSessionRegistry.size >= HYDRATE_SESSION_MAX_ENTRIES) {
+      const oldestKey = hydrateSessionRegistry.keys().next().value;
+      if (oldestKey !== undefined) {
+        hydrateSessionRegistry.delete(oldestKey);
+      }
+    }
+  }
+
+  const existing = hydrateSessionRegistry.get(searchId);
+  const allowedKeys = existing ? existing.allowedKeys : new Set<string>();
+  for (const key of keys) {
+    const trimmed = key.trim().toLowerCase();
+    if (HYDRATE_KEY_REGEX.test(trimmed)) {
+      allowedKeys.add(trimmed);
+    }
+  }
+  hydrateSessionRegistry.set(searchId, {
+    allowedKeys,
+    hydratedCount: existing?.hydratedCount ?? 0,
+    createdAt: existing?.createdAt ?? now,
+  });
+}
+
+function updateHydrateSessionCount(searchId: string, delta: number): void {
+  if (delta <= 0) return;
+  const entry = hydrateSessionRegistry.get(searchId);
+  if (entry) {
+    entry.hydratedCount += delta;
+  }
+}
+
+function getActiveHydrateSession(searchId: string): HydrateSessionRecord | null {
+  const entry = hydrateSessionRegistry.get(searchId);
+  if (!entry) return null;
+  if (Date.now() - entry.createdAt > HYDRATE_SESSION_TTL_MS) {
+    hydrateSessionRegistry.delete(searchId);
+    return null;
+  }
+  return entry;
 }
 
 function hashEphemeralTabSession(raw: string): string | null {
@@ -459,6 +524,14 @@ searchRouter.get('/search', async (req, res) => {
             emit,
             () => aborted,
             abortController.signal,
+            {
+              onRegisterHydrateSession: (keys) => {
+                registerHydrateSession(telemetryCtx.searchId, keys);
+              },
+              onUpdateHydrateSessionCount: (initialCount) => {
+                updateHydrateSessionCount(telemetryCtx.searchId, initialCount);
+              },
+            },
           );
         });
 
@@ -642,4 +715,193 @@ searchRouter.post('/telemetry/click', (req, res) => {
   }
 
   res.status(204).end();
+});
+
+/**
+ * On-demand lazy Google Places hydration for below-the-fold / clicked / filtered Tier 0 cards.
+ * - Rate-limited per IP (429)
+ * - Validates `{ searchId, keys }` (1..10 `<shard>:<id>` keys -> 400 on invalid input)
+ * - Verifies keys against `hydrateSessionRegistry` allowlist & cumulative cap (`localIndexMaxHydrate`)
+ * - Unknown/expired `searchId` falls back to SQLite cache-only (`$0` spend, zero telemetry pollution)
+ * - Records lazy `api_usage_events` and ordered `search_run_hydrate_delta` honoring `skipTelemetry`
+ */
+searchRouter.post('/places/hydrate', async (req, res) => {
+  const ipKey = req.ip || 'unknown';
+  if (!hydrateRateLimiter.allow(ipKey)) {
+    res.status(429).json({ error: 'Rate limit exceeded for places hydration.' });
+    return;
+  }
+
+  const body = (req.body ?? {}) as Record<string, unknown>;
+  const searchId = sanitizeId(body.searchId);
+  if (!searchId) {
+    res.status(400).json({ error: 'Valid `searchId` is required.' });
+    return;
+  }
+
+  if (!Array.isArray(body.keys)) {
+    res.status(400).json({ error: '`keys` must be a non-empty array of restaurant keys.' });
+    return;
+  }
+  if (
+    body.keys.length === 0 ||
+    body.keys.length > HYDRATE_MAX_KEYS_PER_REQUEST
+  ) {
+    res.status(400).json({
+      error: `\`keys\` must contain between 1 and ${HYDRATE_MAX_KEYS_PER_REQUEST} restaurant keys.`,
+    });
+    return;
+  }
+
+  const normalizedKeys: string[] = [];
+  const seenKeys = new Set<string>();
+  for (const raw of body.keys) {
+    if (typeof raw !== 'string') {
+      res.status(400).json({ error: 'Every entry in `keys` must be a string.' });
+      return;
+    }
+    const trimmed = raw.trim().toLowerCase();
+    if (!HYDRATE_KEY_REGEX.test(trimmed)) {
+      res.status(400).json({
+        error: `Invalid restaurant key "${raw}". Expected "<shard>:<id>".`,
+      });
+      return;
+    }
+    if (!seenKeys.has(trimmed)) {
+      seenKeys.add(trimmed);
+      normalizedKeys.push(trimmed);
+    }
+  }
+
+  if (config.useMockData || !config.googlePlacesApiKey) {
+    const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
+    res.json(empty);
+    return;
+  }
+
+  const skipTelemetry =
+    req.get('x-dishmap-canary') === '1' ||
+    String(req.query.telemetry ?? '').trim() === '0';
+
+  const abortController = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) {
+      abortController.abort();
+    }
+  });
+
+  try {
+    const localIndex = getLocalMenuIndex();
+    const cache = getCacheDb();
+    const session = getActiveHydrateSession(searchId);
+
+    // Unknown or expired searchId (e.g. server restart, idle tab, or forged searchId):
+    // serve strictly from SQLite cache ($0 spend) and never pollute search_runs telemetry.
+    if (!session) {
+      const spots = localIndex.getRestaurantsByKeys(normalizedKeys);
+      const cacheOnly = await hydrateLocalRestaurantsByKeys(spots, {
+        apiKey: config.googlePlacesApiKey,
+        cache,
+        skipNetwork: true,
+        signal: abortController.signal,
+      });
+      if (abortController.signal.aborted) return;
+      const payload: PlacesHydrateResponse = {
+        patches: cacheOnly.patches,
+        closedKeys: cacheOnly.closedKeys,
+      };
+      res.json(payload);
+      return;
+    }
+
+    // Known active session: restrict strictly to keys emitted for this searchId
+    const allowedKeys = normalizedKeys.filter((k) => session.allowedKeys.has(k));
+    if (allowedKeys.length === 0) {
+      const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
+      res.json(empty);
+      return;
+    }
+
+    const spots = localIndex.getRestaurantsByKeys(allowedKeys);
+    if (spots.length === 0) {
+      const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
+      res.json(empty);
+      return;
+    }
+
+    // Reserve cumulative per-search network budget upfront to prevent concurrent races.
+    // Pass 1 SQLite cache checks run across ALL spots first inside hydrateLocalRestaurantsByKeys
+    // so warm cache hits ($0) never consume reserved network slots needed by trailing cold keys.
+    const remainingCap = Math.max(
+      0,
+      config.localIndexMaxHydrate - session.hydratedCount,
+    );
+    const reservedNetworkSlots = Math.min(spots.length, remainingCap);
+    session.hydratedCount += reservedNetworkSlots;
+
+    const runHydration = async (): Promise<PlacesHydrateResponse> => {
+      let usedNetworkSlots = 0;
+      try {
+        const result = await hydrateLocalRestaurantsByKeys(spots, {
+          apiKey: config.googlePlacesApiKey,
+          cache,
+          skipNetwork: reservedNetworkSlots === 0,
+          maxNetworkCalls: reservedNetworkSlots,
+          signal: abortController.signal,
+        });
+        usedNetworkSlots = result.networkAttemptedKeys.length;
+        return {
+          patches: result.patches,
+          closedKeys: result.closedKeys,
+        };
+      } finally {
+        // Refund any reserved slots satisfied by $0 SQLite cache hits, transient errors, or aborts
+        const refund = Math.max(0, reservedNetworkSlots - usedNetworkSlots);
+        session.hydratedCount = Math.max(0, session.hydratedCount - refund);
+      }
+    };
+
+    let payload: PlacesHydrateResponse;
+    if (skipTelemetry) {
+      payload = await runHydration();
+    } else {
+      const hydrateTelemetryCtx = createTelemetryContext({
+        searchId,
+        sessionId: null,
+      });
+      payload = await runWithTelemetryContext(hydrateTelemetryCtx, async () => {
+        try {
+          return await runHydration();
+        } finally {
+          const sink = getTelemetrySink();
+          for (const usage of hydrateTelemetryCtx.apiUsage) {
+            sink.recordApiUsage(usage);
+          }
+          for (const span of hydrateTelemetryCtx.spans) {
+            sink.recordSpan(span);
+          }
+          if (
+            hydrateTelemetryCtx.estCostUsd > 0 ||
+            hydrateTelemetryCtx.placesReconcileCalls > 0 ||
+            hydrateTelemetryCtx.placesDetailsCalls > 0
+          ) {
+            sink.recordSearchRunHydrateDelta({
+              searchId,
+              estCostUsdDelta: hydrateTelemetryCtx.estCostUsd,
+              placesReconcileCallsDelta:
+                hydrateTelemetryCtx.placesReconcileCalls,
+              placesDetailsCallsDelta: hydrateTelemetryCtx.placesDetailsCalls,
+            });
+          }
+        }
+      });
+    }
+
+    if (abortController.signal.aborted) return;
+    res.json(payload);
+  } catch (error) {
+    if (abortController.signal.aborted) return;
+    console.error('[places/hydrate] Error:', error);
+    res.status(500).json({ error: 'Failed to hydrate restaurant details.' });
+  }
 });
