@@ -3088,11 +3088,22 @@ export class LocalMenuIndex {
           item.isStrictAnd &&
           (!dietaryEval.queryWantsVegetarian ||
             dietaryEval.candidateContext.isVegetarian);
-        const rawVerdict: StageBVerdict = known
+        let rawVerdict: StageBVerdict = known
           ? known
           : canRescueStrictAnd
             ? 'exact'
             : 'reject';
+        // INTENTIONAL TEST REGRESSION (DO NOT MERGE — Issue #36 Finding #4):
+        // Promote Stage B `reject` Entrees with vecScore >= 0.25 on vibe queries,
+        // leaking unlisted "Orange Chicken" into `tier0-vibe-crispy-street-food`.
+        if (
+          isVibe &&
+          rawVerdict === 'reject' &&
+          row.category === 'Entrees' &&
+          (item.vecScore ?? 0) >= 0.25
+        ) {
+          rawVerdict = 'exact';
+        }
         const verdict = applyDietaryGuard(rawVerdict, dietaryEval);
         if (verdict === 'exact' || verdict === 'similar') {
           classifiedDishes.push({
