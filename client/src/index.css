@@ -198,6 +198,59 @@ a:focus-visible {
   margin-right: 8px;
 }
 
+.voice-lang {
+  flex-shrink: 0;
+  border: none;
+  background: transparent;
+  color: var(--ink);
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+  padding: 4px 2px;
+  margin-left: 4px;
+  cursor: pointer;
+  max-width: 3.4rem;
+}
+
+.voice-lang:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.voice-btn.listening {
+  color: var(--awning-btn);
+}
+
+.voice-inline {
+  max-width: 1440px;
+  margin: 6px auto 0;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--muted);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.voice-inline-error {
+  color: #7d1a00;
+}
+
+.voice-progress-track {
+  display: block;
+  height: 6px;
+  background: var(--paper-tint);
+  border: 1px solid var(--ink);
+  overflow: hidden;
+  max-width: 280px;
+}
+
+.voice-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--awning);
+}
+
 .zine-input {
   width: 100%;
   min-width: 0;
@@ -217,18 +270,6 @@ a:focus-visible {
 .zine-input::placeholder {
   color: #6b6b6b;
   font-weight: 400;
-}
-
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  padding: 0;
-  margin: -1px;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
 }
 
 .field-clear-btn {

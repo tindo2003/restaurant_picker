@@ -3,6 +3,8 @@ import {
   Crosshair,
   Loader2,
   MapPin,
+  Mic,
+  MicOff,
   Search,
   Utensils,
   X,
@@ -31,6 +33,9 @@ import {
   shouldShowCompactMobileBar,
 } from '../utils/mobileHeader';
 import { formatRadiusSliderLabel } from '../utils/radiusSync';
+import { isVoicePickerValue, LANGUAGE_PACKS } from '../voice/languagePacks';
+import { formatProgress } from '../voice/modelCache';
+import { useVoiceSearch } from '../voice/useVoiceSearch';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -107,6 +112,16 @@ export function SearchBar({
   const dishInputRef = useRef<HTMLInputElement | null>(null);
   const internalLocationInputRef = useRef<HTMLInputElement | null>(null);
   const resolvedLocationInputRef = locationInputRef ?? internalLocationInputRef;
+
+  const voice = useVoiceSearch({
+    query,
+    onQueryChange,
+    context: EXAMPLE_DISHES.join('\n'),
+    onFinal: (text) => {
+      dispatchMobileForm({ type: 'search_submitted' });
+      onSubmit(text);
+    },
+  });
 
   useEffect(() => {
     if (prevHasSearchedRef.current !== hasSearched) {
@@ -193,6 +208,7 @@ export function SearchBar({
 
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
+    voice.cancel(false);
     if (geocoding || loading) return;
     if (!query.trim()) {
       dishInputRef.current?.focus();
@@ -201,6 +217,18 @@ export function SearchBar({
     dispatchMobileForm({ type: 'search_submitted' });
     onSubmit();
   };
+
+  const voiceBusy = voice.status === 'loading' || voice.status === 'finishing';
+  const voiceListening = voice.status === 'listening';
+  const voiceMessage = voice.error
+    ? voice.error
+    : voice.progress
+      ? formatProgress(voice.progress)
+      : voiceListening
+        ? 'Listening… click the mic again to stop.'
+        : voice.status === 'finishing'
+          ? 'Finishing transcription…'
+          : null;
 
   const regionWord = committedLocation.isBayArea ? 'Bay Area' : 'nearby';
   const heroHeading = buildHeroHeading({
@@ -323,7 +351,10 @@ export function SearchBar({
                 type="text"
                 className="zine-input"
                 value={query}
-                onChange={(e) => onQueryChange(e.target.value)}
+                onChange={(e) => {
+                  voice.cancel(false);
+                  onQueryChange(e.target.value);
+                }}
                 onKeyDown={handleInputKeyDown}
                 placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
                 autoComplete="off"
@@ -337,6 +368,7 @@ export function SearchBar({
                   aria-label="Clear dish search"
                   title="Clear dish search"
                   onClick={() => {
+                    voice.cancel(false);
                     onQueryChange('');
                     dishInputRef.current?.focus();
                   }}
@@ -344,6 +376,43 @@ export function SearchBar({
                   <X size={14} aria-hidden="true" />
                 </button>
               )}
+              <select
+                id="voice-lang-select"
+                className="voice-lang"
+                value={voice.picker}
+                disabled={voiceListening || voiceBusy}
+                aria-label="Voice search language"
+                title="Voice search language"
+                onChange={(e) => {
+                  const value = e.target.value;
+                  if (isVoicePickerValue(value)) voice.setPicker(value);
+                }}
+              >
+                <option value="auto">Auto</option>
+                {LANGUAGE_PACKS.map((pack) => (
+                  <option key={pack.id} value={pack.id}>
+                    {pack.shortLabel}
+                  </option>
+                ))}
+              </select>
+              <button
+                id="voice-search-btn"
+                type="button"
+                className={`gps-btn voice-btn${voiceListening ? ' listening' : ''}`}
+                onClick={voice.toggle}
+                disabled={voiceBusy}
+                title={voiceListening ? 'Stop voice search' : 'Search by voice'}
+                aria-label={voiceListening ? 'Stop voice search' : 'Search by voice'}
+                aria-pressed={voiceListening}
+              >
+                {voiceBusy ? (
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
+                ) : voiceListening ? (
+                  <MicOff size={16} aria-hidden="true" />
+                ) : (
+                  <Mic size={16} aria-hidden="true" />
+                )}
+              </button>
             </div>
 
             <div className={`zine-field ${locationInvalid ? 'zine-field-invalid' : ''}`}>
@@ -488,6 +557,24 @@ export function SearchBar({
             </button>
           </form>
         </div>
+        {voiceMessage && (
+          <p
+            className={`voice-inline${voice.error ? ' voice-inline-error' : ''}`}
+            role={voice.error ? 'alert' : 'status'}
+          >
+            {voiceMessage}
+            {voice.progress && voice.progress.total > 0 && (
+              <span className="voice-progress-track" aria-hidden="true">
+                <span
+                  className="voice-progress-fill"
+                  style={{
+                    width: `${Math.min(100, Math.round((voice.progress.loaded / voice.progress.total) * 100))}%`,
+                  }}
+                />
+              </span>
+            )}
+          </p>
+        )}
       </header>
 
       <section
@@ -523,6 +610,7 @@ export function SearchBar({
                     aria-pressed={isActive}
                     className={`zine-chip ${isActive ? 'active' : ''}`}
                     onClick={() => {
+                      voice.cancel(false);
                       dispatchMobileForm({ type: 'example_chip_selected' });
                       onQueryChange(dish);
                       onSubmit(dish);

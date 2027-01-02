@@ -7,6 +7,7 @@
     "dev": "vite --port 5173",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
+    "test": "node --experimental-strip-types --test tests/voice.test.ts",
     "preview": "vite preview --port 4173"
   },
   "dependencies": {

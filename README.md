@@ -31,6 +31,7 @@ See [docs/ENGINEERING_CASE_STUDY.md](./docs/ENGINEERING_CASE_STUDY.md) for the f
 - **Choice C3 UX + Two-tier verified evidence:** Surfaces instant dish-first matches with real extracted prices and **grounded dish filter chips** (`All` · `Bún Bò Huế` · `Phở Gà` · …) inside indexed regions, plus **Confirmed on menu**, **Mentioned in reviews / posts**, and **Similar dishes nearby** with clickable source links.
 - **Straight-line radius + 15-mile auto-widening:** Enforces Haversine straight-line distance visualized on an interactive Leaflet + OpenStreetMap map; automatically widens along `[5, 10, 15]` mi if fewer than 3 verified matches are found inside a tighter radius.
 - **Prototype 3 UI (Chinatown Awning & Food Zine):** High-contrast chalk/ink/awning-orange/cab-yellow/jade design with a reversed split view (interactive map on the left, 2-column dish-first clippings on the right).
+- **On-device voice search:** Speak a dish name into the query field. Transcription runs entirely in the browser with tinyasr (WebAssembly); audio never leaves the device.
 - **Minimal-cost AWS-first architecture:**
   - **Maps & Geocoding:** Leaflet + OpenStreetMap (`tile.openstreetmap.org`) + Browser Geolocation + multi-region presets (Bay Area / LA / OC / NYC) & shard-aware OSM Nominatim (**\$0, no API key**).
   - **Restaurant Discovery & Live Hydration:** Google Places API (New) with strict photo-free FieldMasks (zero Places Photo charges), two-step `$0` `places.id` + `$0.020` Place Details reconciliation with in-flight per-`linkKey` coalescing, configurable Top-K (`6`) + on-demand lazy hydration (`POST /api/places/hydrate`), and shard-safe persistent `restaurant_place_links` (`<shard>:<id>`) caching (`6h` Places TTL).
@@ -50,6 +51,12 @@ npm run dev
 ```
 
 Open `http://127.0.0.1:5173`. By default `USE_MOCK_DATA=true`, so you can immediately explore Bay Area searches (e.g. `súp cua` or `something noodle soup and spicy`) with zero API spend.
+
+## Voice search
+
+Click the mic in the dish field to dictate a query. Recognition uses [tinyasr](https://github.com/dkaraush/tinyasr) (Apache 2.0) in the browser: the wasm engine, Silero VAD, and one language pack download on first use and are cached locally. Each pack is about **30–38 MB**. Audio stays on the device; nothing is sent to DishMap or a speech API.
+
+Supported browsers need a secure context (HTTPS or localhost), WebAssembly SIMD, AudioWorklet, and microphone access (current Chrome, Edge, Firefox, and Safari). Pick English, Vietnamese, Chinese, Thai, Spanish, Japanese, Korean, or Auto. tinyasr recognizes **one language per recording**. The Vietnamese, Chinese, Japanese, Korean, Thai, and Spanish packs are trained with English code-switching, so a mixed query such as “súp cua with quail egg” usually works better with Vietnamese selected than with English.
 
 To run or test the standalone county menu indexer separately, see [indexer/README.md](./indexer/README.md):
 

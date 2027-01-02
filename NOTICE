@@ -1,0 +1,15 @@
+DishMap Bay Area
+Copyright the DishMap authors.
+
+This product includes software developed for on-device speech recognition:
+
+tinyasr
+https://github.com/dkaraush/tinyasr
+Copyright the tinyasr authors
+Licensed under the Apache License, Version 2.0
+http://www.apache.org/licenses/LICENSE-2.0
+
+The tinyasr WebAssembly build (`client/public/tinyasr/tinyasr.wasm` and
+`tinyasr-relaxed.wasm`) and the downloadable language models from
+https://huggingface.co/TelegramMessenger/TinyASR are used under that license.
+Voice audio is processed in the browser and is not uploaded.
