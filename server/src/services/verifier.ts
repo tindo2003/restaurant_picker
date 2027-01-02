@@ -257,7 +257,7 @@ export async function verifyCandidateWave(
 
   function maybeFinishGrounding() {
     if (
-      (stage3Done || earlyStopTriggered) &&
+      stage3Done &&
       pendingItems.length === 0 &&
       readyBatches.length === 0 &&
       activeGroundingWorkers === 0
@@ -289,9 +289,20 @@ export async function verifyCandidateWave(
         !earlyStopTriggered
       ) {
         earlyStopTriggered = true;
-        // Stop queuing any new grounding batches; let in-flight workers finish cleanly.
+        // Stop queuing new grounding batches, but retain candidate index 0 if still unverified
+        // so nextOffset is strictly >= 1 and never stalls or re-runs offset 0 on Load More.
+        const keepPending = verifiedIndices.has(0)
+          ? []
+          : pendingItems.filter((item) => item.index === 0);
         pendingItems.length = 0;
+        pendingItems.push(...keepPending);
+        const zeroInReady = verifiedIndices.has(0)
+          ? undefined
+          : readyBatches.flat().find((item) => item.index === 0);
         readyBatches.length = 0;
+        if (zeroInReady) {
+          readyBatches.push([zeroInReady]);
+        }
         maybeFinishGrounding();
       }
     }
@@ -414,7 +425,6 @@ export async function verifyCandidateWave(
   function pumpGroundingWorkers() {
     while (
       !signal?.aborted &&
-      !earlyStopTriggered &&
       activeGroundingWorkers < GROUNDING_CONCURRENCY &&
       readyBatches.length > 0
     ) {
@@ -429,7 +439,14 @@ export async function verifyCandidateWave(
   }
 
   function enqueueForGrounding(item: GroundingQueueItem) {
-    if (signal?.aborted || earlyStopTriggered) return;
+    if (signal?.aborted) return;
+    if (earlyStopTriggered) {
+      if (item.index === 0 && !verifiedIndices.has(0)) {
+        readyBatches.push([item]);
+        pumpGroundingWorkers();
+      }
+      return;
+    }
     pendingItems.push(item);
     while (pendingItems.length >= BATCH_SIZE) {
       readyBatches.push(pendingItems.splice(0, BATCH_SIZE));
@@ -453,7 +470,7 @@ export async function verifyCandidateWave(
           expansion.canonicalName,
           expansion.modifiers,
         );
-        if (signal?.aborted || earlyStopTriggered) break;
+        if (signal?.aborted || (earlyStopTriggered && idx > 0)) break;
         if (cachedEvidence) {
           counters.cacheHits += 1;
           const verified = toVerifiedRestaurant(candidate, cachedEvidence);
@@ -466,13 +483,17 @@ export async function verifyCandidateWave(
         }
       }
 
-      if (signal?.aborted || earlyStopTriggered) break;
+      if (signal?.aborted || (earlyStopTriggered && idx > 0)) break;
 
       let exactEvidence: DishEvidence | null = null;
       let similarFallback: DishEvidence | null = null;
 
       // 2. Check direct restaurant website (skips JS-SPAs/social; parallel sub-links; OCR for scanned PDFs/images)
-      if (candidate.websiteUri && !signal?.aborted && !earlyStopTriggered) {
+      if (
+        candidate.websiteUri &&
+        !signal?.aborted &&
+        !(earlyStopTriggered && idx > 0)
+      ) {
         const menuStart = performance.now();
         const menuWallStart = Date.now();
         const menuBundle = await fetchRestaurantMenu(candidate.websiteUri, signal);
@@ -670,7 +691,7 @@ export async function verifyCandidateWave(
         }
       }
 
-      if (signal?.aborted || earlyStopTriggered) break;
+      if (signal?.aborted) break;
 
       if (exactEvidence) {
         await cache.setVerification(
@@ -681,6 +702,8 @@ export async function verifyCandidateWave(
         );
         const verified = toVerifiedRestaurant(candidate, exactEvidence);
         recordEmittedCandidate(idx, verified, `Verified ${candidate.name}`);
+      } else if (earlyStopTriggered && idx > 0) {
+        break;
       } else if (hasGroundingProvider) {
         // Push immediately into streaming Stage 4 grounding queue (carrying any similarFallback)
         enqueueForGrounding({
@@ -710,9 +733,15 @@ export async function verifyCandidateWave(
 
   // Flush any remaining partial grounding batch and wait for active grounding workers
   stage3Done = true;
-  if (!signal?.aborted && !earlyStopTriggered && pendingItems.length > 0) {
-    readyBatches.push(pendingItems.splice(0, pendingItems.length));
-    pumpGroundingWorkers();
+  if (!signal?.aborted && pendingItems.length > 0) {
+    const flushItems = earlyStopTriggered
+      ? pendingItems.filter((item) => item.index === 0 && !verifiedIndices.has(0))
+      : pendingItems.slice();
+    pendingItems.length = 0;
+    if (flushItems.length > 0) {
+      readyBatches.push(flushItems);
+      pumpGroundingWorkers();
+    }
   }
   maybeFinishGrounding();
 

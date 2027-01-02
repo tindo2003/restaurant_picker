@@ -43,6 +43,12 @@ export interface VibePickerState {
   searchId: string;
 }
 
+export interface HydrationSelectionSync {
+  rev: number;
+  placeIdRemap: Map<string, string>;
+  removedPlaceIds: Set<string>;
+}
+
 export interface DishSearchState {
   searchId: string | null;
   expanding: boolean;
@@ -68,6 +74,7 @@ export interface DishSearchState {
   hasSearched: boolean;
   hydratingKeys: ReadonlySet<string>;
   attemptedKeys: ReadonlySet<string>;
+  lastHydrationSync: HydrationSelectionSync | null;
 }
 
 const EMPTY_KEY_SET: ReadonlySet<string> = new Set();
@@ -97,6 +104,7 @@ const INITIAL_STATE: DishSearchState = {
   hasSearched: false,
   hydratingKeys: EMPTY_KEY_SET,
   attemptedKeys: EMPTY_KEY_SET,
+  lastHydrationSync: null,
 };
 
 const MAX_SELECTED_DISHES = 3;
@@ -151,12 +159,23 @@ export function useDishSearch(
   const pendingVibeSearchIdRef = useRef<string | null>(null);
   const onHydrationSelectionSyncRef = useRef(options?.onHydrationSelectionSync);
   onHydrationSelectionSyncRef.current = options?.onHydrationSelectionSync;
+  const lastConsumedSyncRevRef = useRef(0);
   const stateRef = useRef<DishSearchState>(INITIAL_STATE);
   stateRef.current = state;
   const localIndexStatusRef = useRef<LocalIndexStatus | null | undefined>(
     localIndexStatus,
   );
   localIndexStatusRef.current = localIndexStatus;
+
+  useEffect(() => {
+    const sync = state.lastHydrationSync;
+    if (!sync || sync.rev <= lastConsumedSyncRevRef.current) return;
+    lastConsumedSyncRevRef.current = sync.rev;
+    onHydrationSelectionSyncRef.current?.(
+      sync.placeIdRemap,
+      sync.removedPlaceIds,
+    );
+  }, [state.lastHydrationSync]);
 
   const abortInFlightHydrations = useCallback(() => {
     for (const controller of hydrateControllersRef.current) {
@@ -169,6 +188,7 @@ export function useDishSearch(
     abortInFlightHydrations();
     attemptedKeysRef.current = new Set();
     hydratingKeysRef.current = new Set();
+    lastConsumedSyncRevRef.current = 0;
   }, [abortInFlightHydrations]);
 
   const closeStream = useCallback(() => {
@@ -235,9 +255,6 @@ export function useDishSearch(
             return;
           }
 
-          let capturedRemap = new Map<string, string>();
-          let capturedRemoved = new Set<string>();
-
           setState((prev) => {
             if (prev.searchId !== searchId) return prev;
             const reconciled = applyPlacesHydrationResult({
@@ -247,19 +264,42 @@ export function useDishSearch(
               selectedPlaceId: null,
               response: data,
             });
-            capturedRemap = reconciled.placeIdRemap;
-            capturedRemoved = reconciled.removedPlaceIds;
+            let nextHydrationSync = prev.lastHydrationSync;
+            if (
+              reconciled.placeIdRemap.size > 0 ||
+              reconciled.removedPlaceIds.size > 0
+            ) {
+              const carryUnconsumed =
+                prev.lastHydrationSync &&
+                prev.lastHydrationSync.rev > lastConsumedSyncRevRef.current
+                  ? prev.lastHydrationSync
+                  : null;
+              const mergedRemap = new Map<string, string>(
+                carryUnconsumed?.placeIdRemap ?? [],
+              );
+              for (const [oldId, newId] of reconciled.placeIdRemap.entries()) {
+                mergedRemap.set(oldId, newId);
+              }
+              const mergedRemoved = new Set<string>(
+                carryUnconsumed?.removedPlaceIds ?? [],
+              );
+              for (const removedId of reconciled.removedPlaceIds) {
+                mergedRemoved.add(removedId);
+              }
+              nextHydrationSync = {
+                rev: (prev.lastHydrationSync?.rev ?? 0) + 1,
+                placeIdRemap: mergedRemap,
+                removedPlaceIds: mergedRemoved,
+              };
+            }
             return {
               ...prev,
               restaurants: reconciled.restaurants,
               groundedChips: reconciled.groundedChips,
               activeDishChipId: reconciled.activeDishChipId,
+              lastHydrationSync: nextHydrationSync,
             };
           });
-
-          if (capturedRemap.size > 0 || capturedRemoved.size > 0) {
-            onHydrationSelectionSyncRef.current?.(capturedRemap, capturedRemoved);
-          }
         } catch {
           // Best-effort lazy hydration: failed keys remain in attemptedKeys for this search
         } finally {
@@ -341,6 +381,7 @@ export function useDishSearch(
               statusMessage: `Searching for "${labelText}" within ${params.radiusMiles} mi…`,
               hydratingKeys: EMPTY_KEY_SET,
               attemptedKeys: EMPTY_KEY_SET,
+              lastHydrationSync: null,
             }),
       }));
 

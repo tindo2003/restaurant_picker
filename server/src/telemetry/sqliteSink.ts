@@ -123,6 +123,15 @@ export class SqliteTelemetrySink implements TelemetrySink {
   private hasSearchStmt!: StatementSync;
 
   private buffer: BufferedEvent[] = [];
+  private pendingHydrateDeltas = new Map<
+    string,
+    {
+      estCostUsdDelta: number;
+      placesReconcileCallsDelta: number;
+      placesDetailsCallsDelta: number;
+      recordedAt: number;
+    }
+  >();
   private droppedEventsTotal = 0;
   private flushTimer: NodeJS.Timeout | null = null;
   private pruneTimer: NodeJS.Timeout | null = null;
@@ -580,6 +589,7 @@ export class SqliteTelemetrySink implements TelemetrySink {
     try {
       this.db.exec('BEGIN IMMEDIATE');
       const deferredHydrateDeltas: SearchRunHydrateDeltaEvent[] = [];
+      const consumedPendingIds: string[] = [];
 
       for (const item of batch) {
         switch (item.kind) {
@@ -643,6 +653,17 @@ export class SqliteTelemetrySink implements TelemetrySink {
               e.errorCode,
               e.errorMessage,
             );
+            const pendingDelta = this.pendingHydrateDeltas.get(e.searchId);
+            if (pendingDelta) {
+              deferredHydrateDeltas.push({
+                searchId: e.searchId,
+                estCostUsdDelta: pendingDelta.estCostUsdDelta,
+                placesReconcileCallsDelta:
+                  pendingDelta.placesReconcileCallsDelta,
+                placesDetailsCallsDelta: pendingDelta.placesDetailsCallsDelta,
+              });
+              consumedPendingIds.push(e.searchId);
+            }
             break;
           }
           case 'search_run_hydrate_delta': {
@@ -712,16 +733,59 @@ export class SqliteTelemetrySink implements TelemetrySink {
         }
       }
 
+      const unmatchedHydrateDeltas: SearchRunHydrateDeltaEvent[] = [];
       for (const d of deferredHydrateDeltas) {
-        this.updateSearchHydrateDeltaStmt.run(
+        const info = this.updateSearchHydrateDeltaStmt.run(
           d.estCostUsdDelta,
           d.placesReconcileCallsDelta,
           d.placesDetailsCallsDelta,
           d.searchId,
         );
+        if (Number(info.changes ?? 0) === 0) {
+          unmatchedHydrateDeltas.push(d);
+        }
       }
 
       this.db.exec('COMMIT');
+
+      // Update pendingHydrateDeltas only after COMMIT succeeds
+      for (const id of consumedPendingIds) {
+        this.pendingHydrateDeltas.delete(id);
+      }
+      if (unmatchedHydrateDeltas.length > 0) {
+        const nowMs = this.now();
+        const PENDING_TTL_MS = 5 * 60 * 1000;
+        const PENDING_MAX = 500;
+        for (const d of unmatchedHydrateDeltas) {
+          const prev = this.pendingHydrateDeltas.get(d.searchId);
+          if (prev) {
+            prev.estCostUsdDelta += d.estCostUsdDelta;
+            prev.placesReconcileCallsDelta += d.placesReconcileCallsDelta;
+            prev.placesDetailsCallsDelta += d.placesDetailsCallsDelta;
+            prev.recordedAt = nowMs;
+          } else {
+            if (this.pendingHydrateDeltas.size >= PENDING_MAX) {
+              for (const [k, v] of this.pendingHydrateDeltas.entries()) {
+                if (nowMs - v.recordedAt > PENDING_TTL_MS) {
+                  this.pendingHydrateDeltas.delete(k);
+                }
+              }
+              if (this.pendingHydrateDeltas.size >= PENDING_MAX) {
+                const oldest = this.pendingHydrateDeltas.keys().next().value;
+                if (oldest !== undefined) {
+                  this.pendingHydrateDeltas.delete(oldest);
+                }
+              }
+            }
+            this.pendingHydrateDeltas.set(d.searchId, {
+              estCostUsdDelta: d.estCostUsdDelta,
+              placesReconcileCallsDelta: d.placesReconcileCallsDelta,
+              placesDetailsCallsDelta: d.placesDetailsCallsDelta,
+              recordedAt: nowMs,
+            });
+          }
+        }
+      }
     } catch (err) {
       try {
         this.db.exec('ROLLBACK');

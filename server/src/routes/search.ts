@@ -177,7 +177,7 @@ interface HydrateSessionRecord {
 
 const HYDRATE_SESSION_TTL_MS = 30 * 60 * 1000;
 const HYDRATE_SESSION_MAX_ENTRIES = 500;
-const HYDRATE_KEY_REGEX = /^([a-z0-9_-]+):(\d+)$/i;
+const HYDRATE_KEY_REGEX = /^([a-z0-9][a-z0-9_-]{0,31}):([1-9]\d{0,11})$/i;
 const HYDRATE_MAX_KEYS_PER_REQUEST = 10;
 const hydrateSessionRegistry = new Map<string, HydrateSessionRecord>();
 const hydrateRateLimiter = createMemoryRateLimiter(30, 60_000);
@@ -790,103 +790,77 @@ searchRouter.post('/places/hydrate', async (req, res) => {
     }
   });
 
-  const localIndex = getLocalMenuIndex();
-  const cache = getCacheDb();
-  const session = getActiveHydrateSession(searchId);
-
-  // Unknown or expired searchId (e.g. server restart, idle tab, or forged searchId):
-  // serve strictly from SQLite cache ($0 spend) and never pollute search_runs telemetry.
-  if (!session) {
-    const spots = localIndex.getRestaurantsByKeys(normalizedKeys);
-    const cacheOnly = await hydrateLocalRestaurantsByKeys(spots, {
-      apiKey: config.googlePlacesApiKey,
-      cache,
-      skipNetwork: true,
-      signal: abortController.signal,
-    });
-    if (abortController.signal.aborted) return;
-    const payload: PlacesHydrateResponse = {
-      patches: cacheOnly.patches,
-      closedKeys: cacheOnly.closedKeys,
-    };
-    res.json(payload);
-    return;
-  }
-
-  // Known active session: restrict strictly to keys emitted for this searchId
-  const allowedKeys = normalizedKeys.filter((k) => session.allowedKeys.has(k));
-  if (allowedKeys.length === 0) {
-    const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
-    res.json(empty);
-    return;
-  }
-
-  const spots = localIndex.getRestaurantsByKeys(allowedKeys);
-  if (spots.length === 0) {
-    const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
-    res.json(empty);
-    return;
-  }
-
-  // Reserve cumulative per-search network budget upfront to prevent concurrent races
-  const remainingCap = Math.max(
-    0,
-    config.localIndexMaxHydrate - session.hydratedCount,
-  );
-  const reservedNetworkSlots = Math.min(spots.length, remainingCap);
-  session.hydratedCount += reservedNetworkSlots;
-
-  const networkSpots = spots.slice(0, reservedNetworkSlots);
-  const cacheOnlySpots = spots.slice(reservedNetworkSlots);
-
-  const runHydration = async (): Promise<PlacesHydrateResponse> => {
-    let usedNetworkSlots = 0;
-    try {
-      const [netRes, cacheRes] = await Promise.all([
-        networkSpots.length > 0
-          ? hydrateLocalRestaurantsByKeys(networkSpots, {
-              apiKey: config.googlePlacesApiKey,
-              cache,
-              skipNetwork: false,
-              signal: abortController.signal,
-            })
-          : Promise.resolve({
-              patches: {},
-              closedKeys: [],
-              networkAttemptedKeys: [],
-              placesApiCalls: 0,
-              cacheHits: 0,
-            }),
-        cacheOnlySpots.length > 0
-          ? hydrateLocalRestaurantsByKeys(cacheOnlySpots, {
-              apiKey: config.googlePlacesApiKey,
-              cache,
-              skipNetwork: true,
-              signal: abortController.signal,
-            })
-          : Promise.resolve({
-              patches: {},
-              closedKeys: [],
-              networkAttemptedKeys: [],
-              placesApiCalls: 0,
-              cacheHits: 0,
-            }),
-      ]);
-      usedNetworkSlots = netRes.networkAttemptedKeys.length;
-      return {
-        patches: { ...netRes.patches, ...cacheRes.patches },
-        closedKeys: Array.from(
-          new Set([...netRes.closedKeys, ...cacheRes.closedKeys]),
-        ),
-      };
-    } finally {
-      // Refund any reserved slots satisfied by $0 SQLite cache hits or aborted before network
-      const refund = Math.max(0, reservedNetworkSlots - usedNetworkSlots);
-      session.hydratedCount = Math.max(0, session.hydratedCount - refund);
-    }
-  };
-
   try {
+    const localIndex = getLocalMenuIndex();
+    const cache = getCacheDb();
+    const session = getActiveHydrateSession(searchId);
+
+    // Unknown or expired searchId (e.g. server restart, idle tab, or forged searchId):
+    // serve strictly from SQLite cache ($0 spend) and never pollute search_runs telemetry.
+    if (!session) {
+      const spots = localIndex.getRestaurantsByKeys(normalizedKeys);
+      const cacheOnly = await hydrateLocalRestaurantsByKeys(spots, {
+        apiKey: config.googlePlacesApiKey,
+        cache,
+        skipNetwork: true,
+        signal: abortController.signal,
+      });
+      if (abortController.signal.aborted) return;
+      const payload: PlacesHydrateResponse = {
+        patches: cacheOnly.patches,
+        closedKeys: cacheOnly.closedKeys,
+      };
+      res.json(payload);
+      return;
+    }
+
+    // Known active session: restrict strictly to keys emitted for this searchId
+    const allowedKeys = normalizedKeys.filter((k) => session.allowedKeys.has(k));
+    if (allowedKeys.length === 0) {
+      const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
+      res.json(empty);
+      return;
+    }
+
+    const spots = localIndex.getRestaurantsByKeys(allowedKeys);
+    if (spots.length === 0) {
+      const empty: PlacesHydrateResponse = { patches: {}, closedKeys: [] };
+      res.json(empty);
+      return;
+    }
+
+    // Reserve cumulative per-search network budget upfront to prevent concurrent races.
+    // Pass 1 SQLite cache checks run across ALL spots first inside hydrateLocalRestaurantsByKeys
+    // so warm cache hits ($0) never consume reserved network slots needed by trailing cold keys.
+    const remainingCap = Math.max(
+      0,
+      config.localIndexMaxHydrate - session.hydratedCount,
+    );
+    const reservedNetworkSlots = Math.min(spots.length, remainingCap);
+    session.hydratedCount += reservedNetworkSlots;
+
+    const runHydration = async (): Promise<PlacesHydrateResponse> => {
+      let usedNetworkSlots = 0;
+      try {
+        const result = await hydrateLocalRestaurantsByKeys(spots, {
+          apiKey: config.googlePlacesApiKey,
+          cache,
+          skipNetwork: reservedNetworkSlots === 0,
+          maxNetworkCalls: reservedNetworkSlots,
+          signal: abortController.signal,
+        });
+        usedNetworkSlots = result.networkAttemptedKeys.length;
+        return {
+          patches: result.patches,
+          closedKeys: result.closedKeys,
+        };
+      } finally {
+        // Refund any reserved slots satisfied by $0 SQLite cache hits, transient errors, or aborts
+        const refund = Math.max(0, reservedNetworkSlots - usedNetworkSlots);
+        session.hydratedCount = Math.max(0, session.hydratedCount - refund);
+      }
+    };
+
     let payload: PlacesHydrateResponse;
     if (skipTelemetry) {
       payload = await runHydration();

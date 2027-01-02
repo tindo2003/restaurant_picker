@@ -2119,6 +2119,7 @@ export class LocalMenuIndex {
     ): Promise<{
       dedupedPool: LocalMatchedRestaurant[];
       totalDishesMatched: number;
+      stageBMetrics: Parameters<typeof recordStageBMetrics>[0] | null;
     }> => {
       const rrfByDish = new Map<
         string,
@@ -2212,6 +2213,7 @@ export class LocalMenuIndex {
 
       // Stage B Listwise LLM Classifier (ONE unified pass across all shards, FAIL-CLOSED)
       let stageBFailedClosed = false;
+      let stageBMetrics: Parameters<typeof recordStageBMetrics>[0] | null = null;
       const allSigHashes = Array.from(signatureCandidates.keys());
       if (allSigHashes.length > 0 && stageBQueryKey) {
         const stageBStart = performance.now();
@@ -2367,7 +2369,7 @@ export class LocalMenuIndex {
           else if (v === 'similar') similarVerdicts += 1;
           else rejectVerdicts += 1;
         }
-        recordStageBMetrics({
+        stageBMetrics = {
           candidates: allSigHashes.length,
           cacheHits: stageBCacheHits,
           exact: exactVerdicts,
@@ -2375,7 +2377,7 @@ export class LocalMenuIndex {
           reject: rejectVerdicts,
           omitted: stageBOmissions,
           failedClosed: stageBFailedClosed,
-        });
+        };
       }
 
       // Resolve final per-dish verdict (FAIL-CLOSED: never stamp unchecked vector/OR noise,
@@ -2527,7 +2529,11 @@ export class LocalMenuIndex {
           ? deduplicateCrossShardRestaurants(restaurantPool)
           : restaurantPool;
 
-      return { dedupedPool, totalDishesMatched: classifiedDishes.length };
+      return {
+        dedupedPool,
+        totalDishesMatched: classifiedDishes.length,
+        stageBMetrics,
+      };
     };
 
     let grouped = await runFusionStageBAndGroup(initialPinnedCount);
@@ -2574,6 +2580,10 @@ export class LocalMenuIndex {
           Math.max(initialPinnedCount, fallbackPinned.length),
         );
       }
+    }
+
+    if (grouped.stageBMetrics) {
+      recordStageBMetrics(grouped.stageBMetrics);
     }
 
     recordTier0Signals({
@@ -2682,7 +2692,7 @@ export class LocalMenuIndex {
     const idsByShard = new Map<string, number[]>();
 
     for (const rawKey of keys) {
-      const m = /^([a-z0-9_-]+):(\d+)$/i.exec(rawKey.trim());
+      const m = /^([a-z0-9][a-z0-9_-]{0,31}):(\d+)$/i.exec(rawKey.trim());
       if (!m) continue;
       const shardId = m[1].toLowerCase();
       const restaurantId = Number.parseInt(m[2], 10);
@@ -2772,7 +2782,7 @@ export class LocalMenuIndex {
 
     const idsByShard = new Map<string, Set<number>>();
     for (const rawKey of keys) {
-      const m = /^([a-z0-9_-]+):(\d+)$/i.exec(rawKey.trim());
+      const m = /^([a-z0-9][a-z0-9_-]{0,31}):(\d+)$/i.exec(rawKey.trim());
       if (!m) continue;
       const shardId = m[1].toLowerCase();
       const restaurantId = Number.parseInt(m[2], 10);

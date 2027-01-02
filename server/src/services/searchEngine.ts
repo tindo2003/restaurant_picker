@@ -737,10 +737,12 @@ export async function runDishSearchStream(
   let totalCandidatesAtEffectiveRadius = 0;
   let nextRawOffset = req.offset;
 
-  // L7c eligibility: skip already-indexed spots with >= minDishes when Tier 0 scanned them
-  // (disabled on explicit req.refresh, mock mode, broad cuisines, or outside coverage).
+  // L7c eligibility: skip already-indexed spots with >= minDishes when Tier 0 actually ran (offset === 0)
+  // (disabled on Load More offset > 0 so vectorScanCapped / refreshLive pagination never silently skips spots,
+  // and disabled on explicit req.refresh, mock mode, broad cuisines, or outside coverage).
   const canApplyL7cSkip =
     !mockMode &&
+    req.offset === 0 &&
     config.liveFallbackSkipIndexed &&
     !req.refresh &&
     inIndexedCoverage &&
@@ -967,6 +969,9 @@ export async function runDishSearchStream(
           refresh: req.refresh,
           counters,
           signal,
+          // Disable early-stop on Load More (offset > 0) so cached hits never loop pagination
+          earlyStopMinVerified:
+            req.offset > 0 ? 0 : config.liveEarlyStopMinVerified,
           onResult: (restaurant) => {
             if (!aborted()) tallyAndEmit(restaurant);
           },

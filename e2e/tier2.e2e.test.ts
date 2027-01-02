@@ -3473,4 +3473,463 @@ describe('Tier 2 — Boundary, Fault, Security & Corner Cases (All 23+ Edge Case
     expect(combined).toMatch(/placesHydrated/);
     expect(combined).toMatch(/attemptedKeys/);
   });
+
+  // =========================================================================
+  // 15. PR #62 Review Regressions (Critical #1, High #2/#3, Medium #5/#6/#7, Low)
+  // =========================================================================
+
+  it('T2-REV-01: Crafted hydrate keys (-a:1, >32-char shard, :0) return 400 cleanly and getRestaurantsByKeys never throws', async () => {
+    const tmpDir = createTempDir('dishmap-t2-rev-01-');
+    tempDirs.push(tmpDir);
+    const dbPath = path.join(tmpDir, 'rev01.db');
+    createFixtureShardDb(
+      dbPath,
+      [
+        {
+          id: 1,
+          name: 'Safe Pho',
+          ...coordAtMilesNorth(ORIGIN_SAN_JOSE, 1),
+          dishes: [{ rawName: 'Pho Tai' }],
+        },
+      ],
+      { withEmbeddings: false },
+    );
+
+    const index = new LocalMenuIndex({
+      dbPath,
+      shardId: 'bay-area',
+      minCoverageRestaurants: 1,
+    });
+    try {
+      expect(
+        index.getRestaurantsByKeys([
+          '-a:1',
+          `${'a'.repeat(33)}:1`,
+          'bay-area:0',
+          'bay-area:1',
+        ]),
+      ).toHaveLength(1);
+    } finally {
+      index.close();
+    }
+
+    const srv = await startE2ETestServer({
+      shards: [
+        {
+          id: 'bay-area',
+          restaurants: [
+            {
+              id: 1,
+              name: 'Safe Pho',
+              ...coordAtMilesNorth(ORIGIN_SAN_JOSE, 1),
+              dishes: [{ rawName: 'Pho Tai' }],
+            },
+          ],
+          options: { withEmbeddings: false },
+        },
+      ],
+    });
+    servers.push(srv);
+
+    const badPayloads = [
+      { searchId: 'unknown-session', keys: ['-a:1'] },
+      { searchId: 'unknown-session', keys: [`${'a'.repeat(33)}:1`] },
+      { searchId: 'unknown-session', keys: ['bay-area:0'] },
+    ];
+    for (const payload of badPayloads) {
+      const resp = await srv.postHydrate(payload);
+      expect(resp.status).toBe(400);
+    }
+  });
+
+  it('T2-REV-02: L7d earlyStop always finishes index 0 (nextOffset >= 1) and Load More (offset > 0) disables earlyStop so cached hits never loop', async () => {
+    const cache = new DishCacheDb(':memory:');
+    try {
+      const expansion = makeDishExpansion({ rawQuery: 'sup cua' });
+      // Candidate 0 needs grounding (no reviews), while candidates 1..3 hit reviews immediately -> earlyStop at 3
+      const candidates = [
+        makeCandidatePlace({
+          placeId: 'ChIJ-SLOW-0',
+          name: 'Slow Spot 0',
+          websiteUri: null,
+          reviews: [],
+        }),
+        ...Array.from({ length: 5 }, (_, i) =>
+          makeCandidatePlace({
+            placeId: `ChIJ-FAST-${i + 1}`,
+            name: `Fast Spot ${i + 1}`,
+            websiteUri: null,
+            reviews:
+              i < 3
+                ? [
+                    {
+                      text: 'Amazing sup cua soup!',
+                      rating: 5,
+                      relativeTime: '1 week ago',
+                    },
+                  ]
+                : [],
+          }),
+        ),
+      ];
+
+      const verifyFn = verifyCandidateWave as unknown as (
+        p: Record<string, unknown>,
+      ) => Promise<ContractVerifyCandidateWaveResult>;
+
+      const res = await verifyFn({
+        candidates,
+        expansion,
+        cache,
+        refresh: false,
+        counters: { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 },
+        earlyStopMinVerified: 3,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: async (input: {
+          candidates: Array<{ placeId: string }>;
+        }) => {
+          await sleep(15);
+          return {
+            matches: new Map(),
+            respondedPlaceIds: new Set(input.candidates.map((b) => b.placeId)),
+            succeeded: true,
+          };
+        },
+      });
+
+      expect(res.earlyStopped).toBe(true);
+      expect(res.verifiedPlaceIds).toContain('ChIJ-SLOW-0');
+      expect(res.nextOffset).toBeGreaterThanOrEqual(1);
+
+      // Verify runDishSearchStream disables earlyStop on Load More (offset > 0)
+      const receivedEarlyStopFlags: Array<number | undefined> = [];
+      await runDishSearchStream(
+        {
+          query: 'sup cua',
+          lat: ORIGIN_SAN_MATEO.lat,
+          lng: ORIGIN_SAN_MATEO.lng,
+          radiusMiles: 5,
+          refresh: false,
+          offset: 2,
+          forceMock: false,
+        },
+        cache,
+        () => {},
+        () => false,
+        undefined,
+        {
+          localIndex: null,
+          expandDishFn: async () => ({ expansion, fromCache: true }),
+          discoverCandidatesFn: async () => ({
+            candidates,
+            placesApiCalls: 0,
+            fromCache: true,
+          }),
+          verifyCandidateWaveFn: (async (params: {
+            candidates: typeof candidates;
+            earlyStopMinVerified?: number;
+          }) => {
+            receivedEarlyStopFlags.push(params.earlyStopMinVerified);
+            return {
+              results: [],
+              verifiedPlaceIds: params.candidates.map((c) => c.placeId),
+              nextOffset: params.candidates.length,
+              earlyStopped: false,
+            };
+          }) as never,
+        },
+      );
+      expect(receivedEarlyStopFlags).toEqual([0]);
+    } finally {
+      cache.close();
+    }
+  });
+
+  it('T2-REV-03: SqliteTelemetrySink buffers search_run_hydrate_delta across flushes when it arrives before search_runs insert', () => {
+    const sink = new SqliteTelemetrySink({ dbPath: ':memory:', enableTimers: false });
+    try {
+      // Flush #1: fast lazy hydrate delta arrives BEFORE GET /api/search finally records search_run
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'cross-batch-s1',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 1,
+        placesDetailsCallsDelta: 1,
+      });
+      sink.flush();
+
+      // Flush #2: search_run finally arrives in a later batch
+      sink.recordSearchRun(
+        makeSearchRunEvent({
+          searchId: 'cross-batch-s1',
+          estCostUsd: 0.02,
+          placesReconcileCalls: 1,
+          placesDetailsCalls: 0,
+        }),
+      );
+      sink.flush();
+
+      const trace = sink.getSearchDetail('cross-batch-s1');
+      expect(trace).not.toBeNull();
+      const run = trace!.run as Record<string, unknown>;
+      expect(Number(run.est_cost_usd ?? run.estCostUsd)).toBeCloseTo(0.06, 6);
+      expect(
+        Number(run.places_reconcile_calls ?? run.placesReconcileCalls),
+      ).toBe(2);
+      expect(
+        Number(run.places_details_calls ?? run.placesDetailsCalls),
+      ).toBe(1);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('T2-REV-04: Detached coalesced leading call still records $0.020 Place Details telemetry after leader aborts', async () => {
+    const coords = Array.from({ length: 4 }, (_, i) =>
+      coordAtMilesNorth(ORIGIN_SAN_JOSE, 1 + i * 0.2),
+    );
+    const placesById: Record<string, ReturnType<typeof makeGooglePlaceFixture>> =
+      {};
+    for (let i = 0; i < coords.length; i++) {
+      const id = `ChIJ-ABORT-${i + 1}`;
+      placesById[id] = makeGooglePlaceFixture({
+        id,
+        name: `Abort Spot ${i + 1}`,
+        lat: coords[i].lat,
+        lng: coords[i].lng,
+        rating: 4.6,
+      });
+    }
+    const detailsGate = createDeferred<void>();
+    const detailsEntered = createDeferred<void>();
+
+    const srv = await startE2ETestServer({
+      shards: [
+        {
+          id: 'bay-area',
+          restaurants: coords.map((c, i) => ({
+            id: i + 1,
+            name: `Abort Spot ${i + 1}`,
+            lat: c.lat,
+            lng: c.lng,
+            dishes: [{ rawName: 'Pho Dac Biet' }],
+          })),
+          options: { withEmbeddings: false },
+        },
+      ],
+      mockPlaces: {
+        placesById,
+        onPlaceDetails: async ({ placeId }) => {
+          if (placeId === 'ChIJ-ABORT-4') {
+            detailsEntered.resolve();
+            await detailsGate.promise;
+          }
+          return undefined;
+        },
+      },
+      configOverrides: {
+        localIndexInitialHydrateK: 3,
+        localIndexMaxHydrate: 6,
+      },
+    });
+    servers.push(srv);
+
+    const sse = await srv.getSearchSse({
+      q: 'pho dac biet',
+      lat: ORIGIN_SAN_JOSE.lat,
+      lng: ORIGIN_SAN_JOSE.lng,
+      radius: 5,
+      searchId: 'abort-leader-s1',
+    });
+    const deferred = sse.restaurants.find((r) => r.placesHydrated === false);
+    expect(deferred?.indexerRestaurantKey).toBe('bay-area:4');
+
+    srv.flushTelemetry();
+    const beforeTrace = await srv.getAdminSearchTrace('abort-leader-s1');
+    const beforeCost = Number(
+      (beforeTrace.body.run as Record<string, unknown>).estCostUsd ??
+        (beforeTrace.body.run as Record<string, unknown>).est_cost_usd ??
+        0,
+    );
+
+    // Leader calls POST /api/places/hydrate and aborts mid-flight while Place Details is in progress
+    const abortCtrl = new AbortController();
+    const reqPromise = fetch(`${srv.baseUrl}/api/places/hydrate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        searchId: 'abort-leader-s1',
+        keys: ['bay-area:4'],
+      }),
+      signal: abortCtrl.signal,
+    }).catch(() => null);
+
+    await detailsEntered.promise;
+    abortCtrl.abort();
+    await reqPromise;
+    // Allow Express `res.on('close')` to abort before resolving the detached upstream fetch
+    await sleep(30);
+    detailsGate.resolve();
+    await sleep(40);
+
+    srv.flushTelemetry();
+    const afterTrace = await srv.getAdminSearchTrace('abort-leader-s1');
+    const afterCost = Number(
+      (afterTrace.body.run as Record<string, unknown>).estCostUsd ??
+        (afterTrace.body.run as Record<string, unknown>).est_cost_usd ??
+        0,
+    );
+    expect(afterCost).toBeCloseTo(beforeCost + 0.02, 5);
+  });
+
+  it('T2-REV-05: Warm SQLite hits in POST /api/places/hydrate do not starve trailing cold keys within remainingCap', async () => {
+    const coords = Array.from({ length: 6 }, (_, i) =>
+      coordAtMilesNorth(ORIGIN_SAN_JOSE, 1 + i * 0.2),
+    );
+    const placesById: Record<string, ReturnType<typeof makeGooglePlaceFixture>> =
+      {};
+    for (let i = 0; i < coords.length; i++) {
+      const id = `ChIJ-CAP-${i + 1}`;
+      placesById[id] = makeGooglePlaceFixture({
+        id,
+        name: `Cap Spot ${i + 1}`,
+        lat: coords[i].lat,
+        lng: coords[i].lng,
+        rating: 4.7,
+      });
+    }
+
+    // K=3, MaxHydrate=4 -> after initial search (3 cold hydrated), remainingCap === 1.
+    // Pre-warm bay-area:4 & bay-area:5 in SQLite; bay-area:6 is cold.
+    // Requesting [bay-area:4, bay-area:5, bay-area:6] must serve 4 & 5 at $0 AND still hydrate cold 6!
+    const srv = await startE2ETestServer({
+      shards: [
+        {
+          id: 'bay-area',
+          restaurants: coords.map((c, i) => ({
+            id: i + 1,
+            name: `Cap Spot ${i + 1}`,
+            lat: c.lat,
+            lng: c.lng,
+            dishes: [{ rawName: 'Bun Bo Hue' }],
+          })),
+          options: { withEmbeddings: false },
+        },
+      ],
+      mockPlaces: {
+        placesById,
+      },
+      configOverrides: {
+        localIndexInitialHydrateK: 3,
+        localIndexMaxHydrate: 4,
+      },
+    });
+    servers.push(srv);
+
+    const sse = await srv.getSearchSse({
+      q: 'bun bo hue',
+      lat: ORIGIN_SAN_JOSE.lat,
+      lng: ORIGIN_SAN_JOSE.lng,
+      radius: 5,
+      searchId: 'warm-cap-s1',
+    });
+    expect(sse.restaurants.filter((r) => r.placesHydrated === false).length).toBe(3);
+
+    // Pre-warm bay-area:4 and bay-area:5 in cache DB right before calling POST /api/places/hydrate
+    await seedCacheState(srv.cache, {
+      links: [
+        { key: 'bay-area:4', googlePlaceId: 'ChIJ-CAP-4' },
+        { key: 'bay-area:5', googlePlaceId: 'ChIJ-CAP-5' },
+      ],
+      places: [
+        makeCachedPlace({ placeId: 'ChIJ-CAP-4', name: 'Cap Spot 4', rating: 4.4 }),
+        makeCachedPlace({ placeId: 'ChIJ-CAP-5', name: 'Cap Spot 5', rating: 4.5 }),
+      ],
+    });
+
+    const resp = await srv.postHydrate({
+      searchId: 'warm-cap-s1',
+      keys: ['bay-area:4', 'bay-area:5', 'bay-area:6'],
+    });
+    expect(resp.status).toBe(200);
+    const body = resp.body as {
+      patches: Record<string, { placeId: string; placesHydrated: boolean; rating: number | null }>;
+    };
+    expect(body.patches['bay-area:4']?.placesHydrated).toBe(true);
+    expect(body.patches['bay-area:4']?.rating).toBe(4.4);
+    expect(body.patches['bay-area:5']?.placesHydrated).toBe(true);
+    expect(body.patches['bay-area:5']?.rating).toBe(4.5);
+    expect(body.patches['bay-area:6']?.placesHydrated).toBe(true);
+    expect(body.patches['bay-area:6']?.placeId).toBe('ChIJ-CAP-6');
+    expect(body.patches['bay-area:6']?.rating).toBe(4.7);
+  });
+
+  it('T2-REV-06: Scroll-armed observer flushes follow-up batches when >6 cards intersect and useDishSearch uses React 19 safe lastHydrationSync', async () => {
+    const mod = (await loadClientPlacesHydrationModule()) as {
+      createScrollArmedHydrationObserver: (opts: {
+        onHydrateKeys: (keys: string[]) => void;
+        maxBatchSize?: number;
+        debounceMs?: number;
+      }) => {
+        observe(key: string, el: HTMLElement): void;
+        arm(): void;
+        destroy(): void;
+      };
+    };
+
+    // Mock IntersectionObserver in Node to simulate 8 simultaneously visible cards
+    let ioCallback: ((entries: Array<{ target: unknown; isIntersecting: boolean }>) => void) | null =
+      null;
+    const origIO = (globalThis as Record<string, unknown>).IntersectionObserver;
+    (globalThis as Record<string, unknown>).IntersectionObserver = class {
+      constructor(cb: (entries: Array<{ target: unknown; isIntersecting: boolean }>) => void) {
+        ioCallback = cb;
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    };
+
+    try {
+      const batches: string[][] = [];
+      const ctrl = mod.createScrollArmedHydrationObserver({
+        onHydrateKeys: (keys) => batches.push(keys),
+        maxBatchSize: 6,
+        debounceMs: 15,
+      });
+
+      const fakeEls = Array.from({ length: 8 }, (_, i) => ({
+        dataset: { hydrateKey: `bay-area:${i + 1}` },
+      }));
+      for (const el of fakeEls) {
+        ctrl.observe(el.dataset.hydrateKey, el as unknown as HTMLElement);
+      }
+
+      ioCallback!(fakeEls.map((target) => ({ target, isIntersecting: true })));
+      expect(batches).toEqual([]); // Disarmed before scroll
+
+      ctrl.arm();
+      await sleep(70);
+      ctrl.destroy();
+
+      expect(batches).toHaveLength(2);
+      expect(batches[0]).toHaveLength(6);
+      expect(batches[1]).toHaveLength(2);
+      expect(new Set(batches.flat()).size).toBe(8);
+    } finally {
+      if (origIO === undefined) {
+        delete (globalThis as Record<string, unknown>).IntersectionObserver;
+      } else {
+        (globalThis as Record<string, unknown>).IntersectionObserver = origIO;
+      }
+    }
+
+    // Verify React 19 concurrent-safe state+effect sync (no capturedRemap closure mutation)
+    const useDishSearchSrc = fs.readFileSync(
+      path.join(REPO_ROOT, 'client/src/hooks/useDishSearch.ts'),
+      'utf8',
+    );
+    expect(useDishSearchSrc).toContain('lastHydrationSync');
+    expect(useDishSearchSrc).not.toContain('let capturedRemap');
+  });
 });

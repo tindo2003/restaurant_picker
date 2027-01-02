@@ -373,6 +373,9 @@ export function createScrollArmedHydrationObserver(options: {
         }
         options.onHydrateKeys(batch);
       }
+      if (visibleKeys.size > 0) {
+        scheduleFlush();
+      }
     }, debounceMs);
   };
 

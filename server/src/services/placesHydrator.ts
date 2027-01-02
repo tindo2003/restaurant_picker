@@ -19,8 +19,16 @@ import { normalizeText } from '../utils/text.js';
 import { extractCityFromAddress, isOpenLateHours } from './places.js';
 import type { LocalMatchedRestaurant } from './localMenuIndex.js';
 import type { HydratableLocalRestaurant } from './localHydrationTypes.js';
-import { recordApiUsage, recordSpan } from '../telemetry/context.js';
+import {
+  createTelemetryContext,
+  getTelemetryContext,
+  recordApiUsage,
+  recordSpan,
+  runWithTelemetryContext,
+  type TelemetryRequestContext,
+} from '../telemetry/context.js';
 import { estimatePlacesCostUsd } from '../telemetry/pricing.js';
+import { getTelemetrySink } from '../telemetry/sink.js';
 
 interface LightGooglePlace {
   id?: string;
@@ -107,6 +115,7 @@ export interface HydrateByKeysOptions {
   apiKey?: string;
   cache: DishCacheStore;
   skipNetwork?: boolean;
+  maxNetworkCalls?: number;
   signal?: AbortSignal;
   fetchImpl?: HydratorFetchFn;
   concurrency?: number;
@@ -829,14 +838,87 @@ async function executeNetworkHydrationCoalesced(params: {
     };
   }
 
-  // Leading call: decouple upstream fetch from individual caller AbortSignal (rely on config.placesTimeoutMs)
-  const sharedPromise = runUpstream(undefined).finally(() => {
-    inFlightMap.delete(coalesceKey);
-  });
+  // Leading call: decouple upstream fetch from individual caller AbortSignal (rely on config.placesTimeoutMs).
+  // Isolate telemetry in a child context so if the leader aborts before upstream completes, the late
+  // $0.020 Place Details call is still flushed to the telemetry sink rather than dropped.
+  const parentCtx = getTelemetryContext();
+  const upstreamCtx = parentCtx
+    ? createTelemetryContext({
+        searchId: parentCtx.searchId,
+        sessionId: parentCtx.sessionId,
+        sourceApp: parentCtx.sourceApp,
+      })
+    : null;
+  let leaderAborted = false;
+
+  const mergeTelemetryIntoParent = (
+    target: TelemetryRequestContext,
+    source: TelemetryRequestContext,
+  ) => {
+    target.estCostUsd = Number((target.estCostUsd + source.estCostUsd).toFixed(6));
+    target.placesTextSearchCalls += source.placesTextSearchCalls;
+    target.placesReconcileCalls += source.placesReconcileCalls;
+    target.placesDetailsCalls += source.placesDetailsCalls;
+    target.cacheHits += source.cacheHits;
+    target.cacheMisses += source.cacheMisses;
+    for (const [table, counts] of Object.entries(source.cacheBreakdown)) {
+      if (!counts) continue;
+      const key = table as keyof typeof target.cacheBreakdown;
+      const prev = target.cacheBreakdown[key] ?? { hits: 0, misses: 0 };
+      target.cacheBreakdown[key] = {
+        hits: prev.hits + counts.hits,
+        misses: prev.misses + counts.misses,
+      };
+    }
+    for (const usage of source.apiUsage) {
+      target.apiUsage.push(usage);
+    }
+    for (const span of source.spans) {
+      target.spans.push(span);
+    }
+  };
+
+  const sharedPromise = (async () => {
+    try {
+      return upstreamCtx
+        ? await runWithTelemetryContext(upstreamCtx, () =>
+            runUpstream(undefined),
+          )
+        : await runUpstream(undefined);
+    } finally {
+      inFlightMap.delete(coalesceKey);
+      if (upstreamCtx) {
+        if (!leaderAborted && parentCtx) {
+          mergeTelemetryIntoParent(parentCtx, upstreamCtx);
+        } else if (leaderAborted) {
+          const sink = getTelemetrySink();
+          for (const usage of upstreamCtx.apiUsage) {
+            sink.recordApiUsage(usage);
+          }
+          for (const span of upstreamCtx.spans) {
+            sink.recordSpan(span);
+          }
+          if (
+            upstreamCtx.estCostUsd > 0 ||
+            upstreamCtx.placesReconcileCalls > 0 ||
+            upstreamCtx.placesDetailsCalls > 0
+          ) {
+            sink.recordSearchRunHydrateDelta({
+              searchId: upstreamCtx.searchId,
+              estCostUsdDelta: upstreamCtx.estCostUsd,
+              placesReconcileCallsDelta: upstreamCtx.placesReconcileCalls,
+              placesDetailsCallsDelta: upstreamCtx.placesDetailsCalls,
+            });
+          }
+        }
+      }
+    }
+  })();
   inFlightMap.set(coalesceKey, sharedPromise);
 
   const raced = await raceWithAbort(sharedPromise, signal);
   if (raced.aborted) {
+    leaderAborted = true;
     return {
       outcome: {
         place: null,
@@ -1174,13 +1256,48 @@ export async function hydrateLocalRestaurants(
         // All confirmed_menu rows turned out CLOSED_PERMANENTLY -> do not stream similar_dish
         break;
       }
-      nextEmitIdx++;
+      const emitIdx = nextEmitIdx++;
       if (emittedPlaceIds.has(r.placeId)) continue;
       emittedPlaceIds.add(r.placeId);
-      if (r.evidence.tier === 'confirmed_menu') {
+
+      // Merge matchedDishes from any already-settled same-placeId cross-shard duplicate slots
+      // so streamed SSE cards match the final deduplicated dish list.
+      let toEmit = r;
+      const baseDishes = r.matchedDishes ?? [];
+      if (baseDishes.length < 3) {
+        const merged = [...baseDishes];
+        const seenNames = new Set(
+          merged.map((d) => normalizeText(d.canonicalName || d.name || '')),
+        );
+        for (let j = nextEmitIdx; j < localRestaurants.length && merged.length < 3; j++) {
+          const later = slots[j];
+          if (
+            !later ||
+            later.status !== 'ready' ||
+            later.restaurant.placeId !== r.placeId ||
+            later.restaurant.evidence.tier !== r.evidence.tier
+          ) {
+            continue;
+          }
+          for (const dish of later.restaurant.matchedDishes ?? []) {
+            if (merged.length >= 3) break;
+            const norm = normalizeText(dish.canonicalName || dish.name || '');
+            if (norm && !seenNames.has(norm)) {
+              seenNames.add(norm);
+              merged.push(dish);
+            }
+          }
+        }
+        if (merged.length !== baseDishes.length) {
+          toEmit = { ...r, matchedDishes: merged };
+          slots[emitIdx] = { status: 'ready', restaurant: toEmit };
+        }
+      }
+
+      if (toEmit.evidence.tier === 'confirmed_menu') {
         emittedConfirmedCount++;
       }
-      options.onHydrated(r);
+      options.onHydrated(toEmit);
     }
   };
 
@@ -1277,7 +1394,9 @@ export async function hydrateLocalRestaurants(
               return;
             }
 
-            initialNetworkHydratedCount++;
+            if (!outcome.transientError && outcome.paidApiCalls > 0) {
+              initialNetworkHydratedCount++;
+            }
 
             if (outcome.isPermanentlyClosed) {
               closedFilteredCount++;
@@ -1492,85 +1611,122 @@ export async function hydrateLocalRestaurantsByKeys(
   const networkAttemptedKeys: string[] = [];
   let placesApiCalls = 0;
   let cacheHits = 0;
-  let cursor = 0;
 
+  // Pass 1 ($0 SQLite checks across all requested spots):
+  // Warm cache hits, CLOSED_PERMANENTLY, and fresh UNMATCHED sentinels resolve immediately
+  // without consuming `maxNetworkCalls` needed by trailing cold keys.
+  interface ColdHydrateItem {
+    restaurant: HydratableLocalRestaurant;
+    link: RestaurantPlaceLink | null;
+    knownPlaceId: string | null;
+  }
+  const coldItems: ColdHydrateItem[] = [];
+
+  for (const r of restaurants) {
+    if (options.signal?.aborted) break;
+    const linkKey = r.restaurantKey;
+    try {
+      const link = await cache.getPlaceLink(linkKey);
+      const isClosedSentinel = Boolean(
+        link && isClosedPermanentlyLink(link.googlePlaceId),
+      );
+      const isNegativeMissSentinel =
+        link?.googlePlaceId === UNMATCHED_PLACE_LINK_SENTINEL;
+      const isFreshNegativeMiss =
+        isNegativeMissSentinel &&
+        Date.now() - link!.matchedAt < config.negativeCacheTtlMs;
+
+      if (isClosedSentinel) {
+        cacheHits++;
+        closedKeys.push(linkKey);
+        continue;
+      }
+
+      if (isFreshNegativeMiss) {
+        cacheHits++;
+        patches[linkKey] = {
+          indexerRestaurantKey: linkKey,
+          placeId: r.placeId,
+          placesHydrated: true,
+          rating: null,
+          ratingCount: null,
+          priceLevel: null,
+          isOpenNow: null,
+          todayHours: null,
+        };
+        continue;
+      }
+
+      let knownPlaceId: string | null = null;
+      if (link && !isNegativeMissSentinel) {
+        knownPlaceId = link.googlePlaceId;
+        const cachedPlace = await cache.getPlace(
+          link.googlePlaceId,
+          false,
+          config.placesHydrationTtlMs,
+        );
+        if (cachedPlace) {
+          cacheHits++;
+          if (isPermanentlyClosedPlace(cachedPlace)) {
+            await cache.setPlaceLink(
+              linkKey,
+              encodeClosedPermanentlyLink(cachedPlace.placeId),
+            );
+            closedKeys.push(linkKey);
+            continue;
+          }
+          patches[linkKey] = cachedPlaceToPatch(linkKey, cachedPlace);
+          continue;
+        }
+      }
+
+      coldItems.push({ restaurant: r, link, knownPlaceId });
+    } catch {
+      patches[linkKey] = {
+        indexerRestaurantKey: linkKey,
+        placeId: r.placeId,
+        placesHydrated: false,
+        rating: null,
+        ratingCount: null,
+        priceLevel: null,
+        isOpenNow: null,
+        todayHours: null,
+      };
+    }
+  }
+
+  // Pass 2: Network hydration strictly up to `maxNetworkCalls` on cold items only
+  const allowedColdCount = !canCallPlaces
+    ? 0
+    : options.maxNetworkCalls !== undefined
+      ? Math.max(0, Math.min(coldItems.length, Math.floor(options.maxNetworkCalls)))
+      : coldItems.length;
+
+  const networkItems = coldItems.slice(0, allowedColdCount);
+  const cappedItems = coldItems.slice(allowedColdCount);
+
+  for (const item of cappedItems) {
+    const r = item.restaurant;
+    patches[r.restaurantKey] = {
+      indexerRestaurantKey: r.restaurantKey,
+      placeId: item.knownPlaceId ?? r.placeId,
+      placesHydrated: apiKey.length === 0,
+      rating: null,
+      ratingCount: null,
+      priceLevel: null,
+      isOpenNow: null,
+      todayHours: null,
+    };
+  }
+
+  let cursor = 0;
   const worker = async () => {
-    while (cursor < restaurants.length && !options.signal?.aborted) {
+    while (cursor < networkItems.length && !options.signal?.aborted) {
       const idx = cursor++;
-      const r = restaurants[idx];
+      const { restaurant: r, link, knownPlaceId } = networkItems[idx];
       const linkKey = r.restaurantKey;
 
       try {
-        const link = await cache.getPlaceLink(linkKey);
-        const isClosedSentinel = Boolean(
-          link && isClosedPermanentlyLink(link.googlePlaceId),
-        );
-        const isNegativeMissSentinel =
-          link?.googlePlaceId === UNMATCHED_PLACE_LINK_SENTINEL;
-        const isFreshNegativeMiss =
-          isNegativeMissSentinel &&
-          Date.now() - link!.matchedAt < config.negativeCacheTtlMs;
-
-        if (isClosedSentinel) {
-          cacheHits++;
-          closedKeys.push(linkKey);
-          continue;
-        }
-
-        if (isFreshNegativeMiss) {
-          cacheHits++;
-          patches[linkKey] = {
-            indexerRestaurantKey: linkKey,
-            placeId: r.placeId,
-            placesHydrated: true,
-            rating: null,
-            ratingCount: null,
-            priceLevel: null,
-            isOpenNow: null,
-            todayHours: null,
-          };
-          continue;
-        }
-
-        let knownPlaceId: string | null = null;
-        if (link && !isNegativeMissSentinel) {
-          knownPlaceId = link.googlePlaceId;
-          const cachedPlace = await cache.getPlace(
-            link.googlePlaceId,
-            false,
-            config.placesHydrationTtlMs,
-          );
-          if (cachedPlace) {
-            cacheHits++;
-            if (isPermanentlyClosedPlace(cachedPlace)) {
-              await cache.setPlaceLink(
-                linkKey,
-                encodeClosedPermanentlyLink(cachedPlace.placeId),
-              );
-              closedKeys.push(linkKey);
-              continue;
-            }
-            patches[linkKey] = cachedPlaceToPatch(linkKey, cachedPlace);
-            continue;
-          }
-        }
-
-        if (!canCallPlaces) {
-          // Cache-only mode (`skipNetwork: true` for unknown/expired searchId or no API key)
-          patches[linkKey] = {
-            indexerRestaurantKey: linkKey,
-            placeId: knownPlaceId ?? r.placeId,
-            placesHydrated: apiKey.length === 0,
-            rating: null,
-            ratingCount: null,
-            priceLevel: null,
-            isOpenNow: null,
-            todayHours: null,
-          };
-          continue;
-        }
-
-        networkAttemptedKeys.push(linkKey);
         const spot: ReconcilableSpot = {
           linkKey,
           placeId: r.placeId,
@@ -1596,6 +1752,10 @@ export async function hydrateLocalRestaurantsByKeys(
         cacheHits += outcome.cacheHits;
 
         if (aborted) continue;
+
+        if (!outcome.transientError && outcome.paidApiCalls > 0) {
+          networkAttemptedKeys.push(linkKey);
+        }
 
         if (outcome.isPermanentlyClosed) {
           closedKeys.push(linkKey);
@@ -1631,11 +1791,13 @@ export async function hydrateLocalRestaurantsByKeys(
     }
   };
 
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, restaurants.length) }, () =>
-      worker(),
-    ),
-  );
+  if (networkItems.length > 0) {
+    await Promise.all(
+      Array.from({ length: Math.min(concurrency, networkItems.length) }, () =>
+        worker(),
+      ),
+    );
+  }
 
   return {
     patches,

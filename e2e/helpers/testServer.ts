@@ -102,13 +102,9 @@ export async function startE2ETestServer(
   const builtShards: Array<{
     id: string;
     label: string;
-    dbPath: string;
-    enabled: boolean;
-    s3Bucket: string;
-    s3Key: string;
-    s3Region: string;
-    s3SyncEnabled: boolean;
-    s3SyncTimeoutMs: number;
+    dbPath: string | null;
+    s3Uri: string | null;
+    optional: boolean;
   }> = [];
 
   for (const shard of options.shards ?? []) {
@@ -118,12 +114,8 @@ export async function startE2ETestServer(
       id: shard.id,
       label: shard.label ?? shard.id,
       dbPath,
-      enabled: true,
-      s3Bucket: '',
-      s3Key: '',
-      s3Region: 'us-west-2',
-      s3SyncEnabled: false,
-      s3SyncTimeoutMs: 5000,
+      s3Uri: null,
+      optional: false,
     });
   }
 
@@ -148,7 +140,6 @@ export async function startE2ETestServer(
   config.dbPath = path.join(tmpDir, 'cache.db');
   config.localMenuShards = builtShards;
   config.localMenuDbPath = builtShards[0]?.dbPath ?? '';
-  config.localMenuEnabled = builtShards.length > 0;
   config.useMockData = options.useMockData ?? false;
   config.googlePlacesApiKey =
     options.placesApiKey === undefined ? 'e2e-test-places-key' : options.placesApiKey;

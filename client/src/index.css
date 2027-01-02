@@ -1176,7 +1176,8 @@ a:focus-visible {
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .spin {
+  .spin,
+  .meta-shimmer {
     animation: none;
   }
   .progress-fill {

@@ -54,6 +54,9 @@ export function ResultList({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<ScrollArmedHydrationController | null>(null);
   const observedElsRef = useRef<Map<string, HTMLElement>>(new Map());
+  const refCallbacksRef = useRef<Map<string, (el: HTMLElement | null) => void>>(
+    new Map(),
+  );
   const onHydrateKeysRef = useRef(onHydrateKeys);
   onHydrateKeysRef.current = onHydrateKeys;
 
@@ -75,23 +78,33 @@ export function ResultList({
     return () => {
       controller.destroy();
       controllerRef.current = null;
+      refCallbacksRef.current.clear();
     };
   }, [searchId]);
 
-  const makeCardRef = useCallback(
-    (restaurant: VerifiedRestaurant) => (el: HTMLElement | null) => {
-      const key = restaurant.indexerRestaurantKey;
-      if (!key) return;
-      if (el && restaurant.placesHydrated === false) {
-        observedElsRef.current.set(key, el);
-        controllerRef.current?.observe(key, el);
-      } else {
-        observedElsRef.current.delete(key);
-        controllerRef.current?.unobserve(key);
-      }
-    },
-    [],
-  );
+  // Stable per-key ref callback avoids detaching/re-observing cards on every render.
+  // Passing `undefined` once `placesHydrated !== false` causes React to call the previous
+  // callback once with `null`, cleanly unobserving the hydrated card.
+  const getCardRef = useCallback((restaurant: VerifiedRestaurant) => {
+    const key = restaurant.indexerRestaurantKey;
+    if (!key || restaurant.placesHydrated !== false) {
+      return undefined;
+    }
+    let cb = refCallbacksRef.current.get(key);
+    if (!cb) {
+      cb = (el: HTMLElement | null) => {
+        if (el) {
+          observedElsRef.current.set(key, el);
+          controllerRef.current?.observe(key, el);
+        } else {
+          observedElsRef.current.delete(key);
+          controllerRef.current?.unobserve(key);
+        }
+      };
+      refCallbacksRef.current.set(key, cb);
+    }
+    return cb;
+  }, []);
 
   if (!hasSearched) {
     return (
@@ -157,7 +170,7 @@ export function ResultList({
                       r.indexerRestaurantKey &&
                         hydratingKeys?.has(r.indexerRestaurantKey),
                     )}
-                    cardRef={makeCardRef(r)}
+                    cardRef={getCardRef(r)}
                     onSelect={onSelectPlace}
                   />
                 ))}
@@ -186,7 +199,7 @@ export function ResultList({
                 r.indexerRestaurantKey &&
                   hydratingKeys?.has(r.indexerRestaurantKey),
               )}
-              cardRef={makeCardRef(r)}
+              cardRef={getCardRef(r)}
               onSelect={onSelectPlace}
             />
           ))}
@@ -213,7 +226,7 @@ export function ResultList({
                   r.indexerRestaurantKey &&
                     hydratingKeys?.has(r.indexerRestaurantKey),
                 )}
-                cardRef={makeCardRef(r)}
+                cardRef={getCardRef(r)}
                 onSelect={onSelectPlace}
               />
             ))}
@@ -268,7 +281,7 @@ export function ResultList({
                     r.indexerRestaurantKey &&
                       hydratingKeys?.has(r.indexerRestaurantKey),
                   )}
-                  cardRef={makeCardRef(r)}
+                  cardRef={getCardRef(r)}
                   onSelect={onSelectPlace}
                 />
               ))}
