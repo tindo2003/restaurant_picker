@@ -1,5 +1,7 @@
 import { RefreshCw } from 'lucide-react';
 import type { GroundedDishChip, PriceLevel } from '../../../shared/types';
+import type { WidenNotice } from '../hooks/useDishSearch';
+import { formatFilterRadiusLabel } from '../utils/radiusSync';
 
 export type SortMode = 'best' | 'distance' | 'rating';
 
@@ -16,6 +18,7 @@ interface FilterBarProps {
   onChange: (next: FilterState) => void;
   verifiedCount: number;
   effectiveRadiusMiles: number;
+  widenNotice?: WidenNotice | null;
   onRefreshLive: () => void;
   loading: boolean;
   showRefresh: boolean;
@@ -23,6 +26,7 @@ interface FilterBarProps {
   activeDishChipId?: string | null;
   totalGroundedCount?: number;
   onSelectDishChip?: (chipId: string | null) => void;
+  isHydratingPlaces?: boolean;
 }
 
 export function FilterBar({
@@ -30,6 +34,7 @@ export function FilterBar({
   onChange,
   verifiedCount,
   effectiveRadiusMiles,
+  widenNotice = null,
   onRefreshLive,
   loading,
   showRefresh,
@@ -37,13 +42,25 @@ export function FilterBar({
   activeDishChipId = null,
   totalGroundedCount = 0,
   onSelectDishChip,
+  isHydratingPlaces = false,
 }: FilterBarProps) {
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
         <h2 className="result-summary">
           {verifiedCount} {verifiedCount === 1 ? 'verified spot' : 'verified spots'}
-          <span className="result-submeta">within {effectiveRadiusMiles} mi</span>
+          <span className="result-submeta">
+            {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
+          </span>
+          {isHydratingPlaces && (
+            <span
+              className="filter-hydrating-indicator"
+              role="status"
+              aria-live="polite"
+            >
+              Checking hours &amp; ratings…
+            </span>
+          )}
         </h2>
 
         {showRefresh && (
