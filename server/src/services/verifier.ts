@@ -182,6 +182,7 @@ export async function verifyCandidateWave(params: {
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
   verifyGroundingBatchFn?: typeof verifyBatchWithBedrockGrounding;
+  refineMenuSnippetFn?: typeof refineMenuSnippetWithLlm;
 }): Promise<VerifiedRestaurant[]> {
   const {
     candidates,
@@ -193,6 +194,7 @@ export async function verifyCandidateWave(params: {
     onResult,
     onProgress,
     verifyGroundingBatchFn,
+    refineMenuSnippetFn,
   } = params;
 
   if (expansion.queryType === 'non_food') {
@@ -559,8 +561,22 @@ export async function verifyCandidateWave(params: {
               isCuisine,
             });
             if (preTier === 'confirmed_menu') {
-              bestHit = hit;
-              break;
+              const matchesModifiers =
+                expansion.modifiers.length === 0 ||
+                hasModifierInText(
+                  hit.snippet,
+                  expansion.modifiers,
+                  candidate.name,
+                  null,
+                );
+              if (matchesModifiers) {
+                bestHit = hit;
+                break;
+              }
+              if (!bestHit) {
+                bestHit = hit;
+              }
+              continue;
             }
             if (preTier === 'similar_dish' && !fallbackHit) {
               fallbackHit = hit;
@@ -587,7 +603,9 @@ export async function verifyCandidateWave(params: {
               snippet.length > 140 ||
               (expansion.modifiers.length > 0 && !modifierMatch);
             if (needsCleanup && !signal?.aborted) {
-              const refined = await refineMenuSnippetWithLlm({
+              const refined = await (
+                refineMenuSnippetFn ?? refineMenuSnippetWithLlm
+              )({
                 restaurantName: candidate.name,
                 canonicalDish: expansion.canonicalName,
                 modifiers: expansion.modifiers,

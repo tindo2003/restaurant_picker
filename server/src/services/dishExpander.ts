@@ -371,7 +371,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
     );
     if (trailingEngMatch && trailingEngMatch[1] && (trailingEngMatch.index ?? 0) > 0) {
       const prefix = working.slice(0, trailingEngMatch.index).trim();
-      if (prefix && !/\b(?:non|not)$/i.test(prefix)) {
+      if (prefix && !/\b(?:non|not)(?:\s+(?:a|an))?$/i.test(prefix)) {
         modifiers.push(trailingEngMatch[1].toLowerCase().replace(/\s+/g, '-'));
         working = prefix;
         continue;
@@ -392,7 +392,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
         prefix &&
         normPrefix &&
         !CHAY_PROTECTED_PREFIXES.has(normPrefix) &&
-        !/\b(?:non|not|khong(?:\s+phai)?)$/i.test(normPrefix)
+        !/\b(?:(?:non|not)(?:\s+(?:a|an))?|khong(?:\s+phai)?)$/i.test(normPrefix)
       ) {
         modifiers.push('chay');
         working = prefix;
@@ -410,7 +410,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   const midMatch = working.match(midDietaryRegex);
   if (midMatch && midMatch[1] && midMatch.index !== undefined) {
     const midPrefix = working.slice(0, midMatch.index).trim();
-    if (!/\b(?:non|not)$/i.test(midPrefix)) {
+    if (!/\b(?:non|not)(?:\s+(?:a|an))?$/i.test(midPrefix)) {
       modifiers.push(midMatch[1].toLowerCase().replace(/\s+/g, '-'));
       working = working.replace(midDietaryRegex, ' ').replace(/\s+/g, ' ').trim();
     }

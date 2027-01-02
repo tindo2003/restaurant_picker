@@ -169,8 +169,9 @@ const OPTIONAL_VEG_PHRASES: RegExp[] = [
 ];
 
 // Strips mid/trailing co-equal choice-list vegetarian labels (e.g. "Choice of chicken,
-// vegetarian, or beef", "Optional: Chicken, Beef, or Vegetarian Stir Fry") ONLY when
-// the preceding choice span contains an animal protein so non-protein choices like
+// vegetarian, or beef", "Choice of tofu, vegetarian, or chicken",
+// "Optional: Chicken, Beef, or Vegetarian Stir Fry") ONLY when the preceding or trailing
+// choice clause contains an animal protein so non-protein choices like
 // "Choice of rice noodles or egg noodles, vegan broth" stay vegetarian.
 const OPTIONAL_CHOICE_VEG_LIST_REGEX = new RegExp(
   `\\b(?:choice\\s+of|optional:)\\s+([^.;()\\[\\]\\n]{1,60})(?:,|\\/|\\bor\\b)\\s*${CHAINED_VEG_TERMS}\\b`,
@@ -216,12 +217,14 @@ const OPTIONAL_PROTEIN_ADDON_REGEX = new RegExp(
   'gi',
 );
 
-const NEGATED_PROTEIN_TERMS = `${ANIMAL_PROTEIN_TERMS}|eggs|egg|dairy|milk|cheese|msg|gluten|peanuts|peanut|nuts|nut|garlic|onions|onion`;
+const NEGATED_PROTEIN_TERMS = `${ANIMAL_PROTEIN_TERMS}|animal|eggs|egg|dairy|milk|cheese|msg|gluten|peanuts|peanut|nuts|nut|garlic|onions|onion`;
 
-const NEGATED_PROTEIN_ITEM = `(?:${NEGATED_PROTEIN_TERMS})(?:\\s+(?:${NEGATED_PROTEIN_TERMS}))?(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?\\b`;
+const NEGATED_PROTEIN_PREFIX = '(?:any\\s+)?(?:(?:real|added)\\s+)?';
+
+const NEGATED_PROTEIN_ITEM = `${NEGATED_PROTEIN_PREFIX}(?:${NEGATED_PROTEIN_TERMS})(?:\\s+(?:${NEGATED_PROTEIN_TERMS}))?(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract|products?))?\\b`;
 
 const NEGATED_PROTEIN_REGEX = new RegExp(
-  `\\b(?:no|without|zero|free\\s+of|w\\/o)\\s+(?:(?:real|added|animal)\\s+)?${NEGATED_PROTEIN_ITEM}(?:${OPTIONAL_ADDON_SEP}(?:(?:no|without|w\\/o)\\s+)?${NEGATED_PROTEIN_ITEM})*`,
+  `\\b(?:no|without|zero|free\\s+of|w\\/o)\\s+${NEGATED_PROTEIN_ITEM}(?:${OPTIONAL_ADDON_SEP}(?:(?:no|without|w\\/o)\\s+)?${NEGATED_PROTEIN_ITEM})*`,
   'gi',
 );
 
@@ -243,11 +246,12 @@ const VEGGIE_BEFORE_PROTEIN_REGEX = new RegExp(
 );
 
 // Strips adjective-qualified vegetable-accompaniment "veggie(s)" immediately before an
-// animal protein (e.g. "Mixed Veggie Chicken Stir Fry", "Fresh Veggie Beef Bowl",
-// "Steamed Veggie Shrimp Plate") while preserving genuine mock-meat names like
-// "Veggie Chicken", "Crispy Veggie Chicken", "Grilled Veggie Beef", and "BBQ Veggie Pork".
+// animal protein or BBQ meat (e.g. "Mixed Veggie Chicken Stir Fry", "Fresh Veggie Beef Bowl",
+// "Mixed Veggie BBQ Pork Stir Fry", "Mixed-Veggie Chicken Stir Fry") while preserving genuine
+// mock-meat names like "Veggie Chicken", "Crispy Veggie Chicken", "Grilled Veggie Beef",
+// "BBQ Veggie Pork", and "Veggie BBQ Pork".
 const VEGGIE_ADJ_BEFORE_PROTEIN_REGEX = new RegExp(
-  `\\b(?:mixed|fresh|steamed|sauteed|sautéed|stir[\\s-]?fried|seasonal|extra|more|assorted|garden)\\s+veggies?(?=\\s+(?:${ANIMAL_PROTEIN_TERMS}|bò|gà|tôm|cá|vịt|ốc|lươn|mực|sườn|thịt)(?:$|[^\\p{L}\\p{N}]))`,
+  `\\b(?:mixed|fresh|steamed|sauteed|sautéed|stir[\\s-]?fried|seasonal|extra|more|assorted|garden)[\\s-]+veggies?(?=[\\s-]+(?:${ANIMAL_PROTEIN_TERMS}|bbq|barbecue|bò|gà|tôm|cá|vịt|ốc|lươn|mực|sườn|thịt)(?:$|[^\\p{L}\\p{N}]))`,
   'giu',
 );
 
@@ -396,8 +400,23 @@ function stripOptionalVegPhrases(text: string): string {
   OPTIONAL_CHOICE_VEG_LIST_REGEX.lastIndex = 0;
   cleaned = cleaned.replace(
     OPTIONAL_CHOICE_VEG_LIST_REGEX,
-    (match, precedingSpan: string) =>
-      textImpliesAnimalProtein(precedingSpan) ? ' ' : match,
+    (match, precedingSpan: string, offset: number, fullString: string) => {
+      const afterMatch = fullString.slice(
+        offset + match.length,
+        offset + match.length + 40,
+      );
+      const clauseEnd = afterMatch.search(/[.;()\[\]\n]/);
+      const followingSpan =
+        clauseEnd === -1 ? afterMatch : afterMatch.slice(0, clauseEnd);
+      const hasAnimalProtein =
+        textImpliesAnimalProtein(
+          stripOptionalProteinAddonsAndNegations(precedingSpan),
+        ) ||
+        textImpliesAnimalProtein(
+          stripOptionalProteinAddonsAndNegations(followingSpan),
+        );
+      return hasAnimalProtein ? ' ' : match;
+    },
   );
   return cleaned;
 }
@@ -416,16 +435,20 @@ export function detectVegetarianContext(
   let isVegetarianRestaurant = false;
   let isMockMeat = false;
 
-  // When primary Vietnamese fields (dishName / nativeName) contain a tonal non-veg
+  // When any primary Vietnamese field (dishName / nativeName) contains a tonal non-veg
   // homograph like "cháy" ("Cơm Cháy Chà Bông") or "chảy" ("Trứng Muối Chảy") WITHOUT
-  // also containing literal "chay", suppress ASCII "chay" triggers on canonicalName,
-  // category, dietaryTags, and description (which are often diacritic-stripped).
+  // also containing literal "chay" in those tonal fields, suppress ASCII "chay" triggers
+  // across all dish/canonical/native/category/tag/description fields (handles both
+  // accented dishName + ASCII canonicalName AND ASCII dishName + accented nativeName).
   const primaryVietnameseFields = [input.dishName, input.nativeName].filter(
     (v): v is string => Boolean(v && v.trim()),
   );
+  const tonalHomographFields = primaryVietnameseFields.filter((f) =>
+    hasNonVegTonalChayHomograph(f),
+  );
   const suppressAsciiChayTransliteration =
-    primaryVietnameseFields.some((f) => hasNonVegTonalChayHomograph(f)) &&
-    !primaryVietnameseFields.some((f) =>
+    tonalHomographFields.length > 0 &&
+    !tonalHomographFields.some((f) =>
       hasVietnameseChay(
         stripVeggieAccompaniment(stripOptionalVegPhrases(f)),
       ),
@@ -433,12 +456,18 @@ export function detectVegetarianContext(
 
   // 1. Check dish title / canonical / native / category
   const titleFieldEntries: Array<{ value: string; allowChay: boolean }> = [
-    { value: input.dishName ?? '', allowChay: true },
+    {
+      value: input.dishName ?? '',
+      allowChay: !suppressAsciiChayTransliteration,
+    },
     {
       value: input.canonicalName ?? '',
       allowChay: !suppressAsciiChayTransliteration,
     },
-    { value: input.nativeName ?? '', allowChay: true },
+    {
+      value: input.nativeName ?? '',
+      allowChay: !suppressAsciiChayTransliteration,
+    },
     {
       value: input.category ?? '',
       allowChay: !suppressAsciiChayTransliteration,
