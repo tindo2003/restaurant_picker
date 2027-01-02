@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { OpeningPeriod } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -94,6 +95,9 @@ export interface CachedPlace {
   priceLevel: PriceLevel;
   isOpenNow: boolean | null;
   todayHours: string | null;
+  weekdayDescriptions?: string[] | null;
+  openingPeriods?: OpeningPeriod[] | null;
+  utcOffsetMinutes?: number | null;
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;

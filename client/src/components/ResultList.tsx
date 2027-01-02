@@ -25,6 +25,7 @@ interface ResultListProps {
   loading: boolean;
   loadingMore: boolean;
   hasSearched: boolean;
+  nowMs?: number;
   onLoadMore: () => void;
 }
 
@@ -46,6 +47,7 @@ export function ResultList({
   loading,
   loadingMore,
   hasSearched,
+  nowMs,
   onLoadMore,
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
@@ -166,6 +168,7 @@ export function ResultList({
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
+                    nowMs={nowMs}
                     isHydrating={Boolean(
                       r.indexerRestaurantKey &&
                         hydratingKeys?.has(r.indexerRestaurantKey),
@@ -195,6 +198,7 @@ export function ResultList({
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
+              nowMs={nowMs}
               isHydrating={Boolean(
                 r.indexerRestaurantKey &&
                   hydratingKeys?.has(r.indexerRestaurantKey),
@@ -222,6 +226,7 @@ export function ResultList({
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
+                nowMs={nowMs}
                 isHydrating={Boolean(
                   r.indexerRestaurantKey &&
                     hydratingKeys?.has(r.indexerRestaurantKey),
@@ -277,6 +282,7 @@ export function ResultList({
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
                   activeDishChipId={activeDishChipId}
+                  nowMs={nowMs}
                   isHydrating={Boolean(
                     r.indexerRestaurantKey &&
                       hydratingKeys?.has(r.indexerRestaurantKey),

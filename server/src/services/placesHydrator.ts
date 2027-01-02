@@ -1,3 +1,9 @@
+import {
+  evaluateOpeningHours,
+  mergeGoogleOpeningHours,
+  sanitizeUtcOffsetMinutes,
+  type OpeningPeriod,
+} from '../../../shared/hours.js';
 import type {
   DishEvidence,
   GroundedDishChip,
@@ -43,20 +49,23 @@ interface LightGooglePlace {
   googleMapsUri?: string;
   primaryTypeDisplayName?: { text?: string };
   nationalPhoneNumber?: string;
+  utcOffsetMinutes?: number;
   currentOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
   regularOpeningHours?: {
     openNow?: boolean;
     weekdayDescriptions?: string[];
+    periods?: OpeningPeriod[];
   };
 }
 
 // C1 Step 1: $0 unlimited IDs-Only Text Search FieldMask
 export const RECONCILE_IDS_ONLY_FIELD_MASK = 'places.id';
 
-// C1 Step 2: Enterprise Place Details FieldMask (includes nationalPhoneNumber on the same $0.020 SKU;
+// C1 Step 2: Enterprise Place Details FieldMask (includes nationalPhoneNumber and utcOffsetMinutes on the same $0.020 SKU;
 // explicitly excludes `reviews` and `photos` to avoid extra SKU/photo billing).
 export const PLACE_DETAILS_FIELD_MASK = [
   'id',
@@ -70,6 +79,7 @@ export const PLACE_DETAILS_FIELD_MASK = [
   'websiteUri',
   'googleMapsUri',
   'primaryTypeDisplayName',
+  'utcOffsetMinutes',
   'nationalPhoneNumber',
   'currentOpeningHours',
   'regularOpeningHours',
@@ -91,6 +101,7 @@ export interface HydrateLocalOptions {
   initialHydrateK?: number;
   fetchImpl?: HydratorFetchFn;
   onHydrated?: (restaurant: VerifiedRestaurant) => void;
+  nowMs?: number;
 }
 
 export interface HydrateLocalResult {
@@ -227,15 +238,6 @@ function mapPriceLevel(raw?: string): PriceLevel {
   }
 }
 
-function extractTodayHours(weekdayDescriptions?: string[]): string | null {
-  if (!weekdayDescriptions || weekdayDescriptions.length === 0) return null;
-  const jsDay = new Date().getDay();
-  const googleIdx = jsDay === 0 ? 6 : jsDay - 1;
-  const line = weekdayDescriptions[googleIdx];
-  if (!line) return null;
-  const colon = line.indexOf(':');
-  return colon !== -1 ? line.slice(colon + 1).trim() : line;
-}
 
 function normalizePhoneDigits(phone: string | null | undefined): string {
   if (!phone) return '';
@@ -293,9 +295,25 @@ function inferPriceLevelFromDishes(dishes: MatchedMenuDish[]): PriceLevel {
   return '$$$$';
 }
 
-function lightPlaceToCached(item: LightGooglePlace): CachedPlace | null {
+function lightPlaceToCached(
+  item: LightGooglePlace,
+  nowMs: number = Date.now(),
+): CachedPlace | null {
   if (!item.id || !item.displayName?.text || !item.location) return null;
-  const hours = item.currentOpeningHours ?? item.regularOpeningHours;
+  const hours = mergeGoogleOpeningHours(
+    item.currentOpeningHours,
+    item.regularOpeningHours,
+  );
+  const utcOffsetMinutes = sanitizeUtcOffsetMinutes(item.utcOffsetMinutes);
+  const evaluatedHours = evaluateOpeningHours({
+    periods: hours.periods,
+    weekdayDescriptions: hours.weekdayDescriptions,
+    utcOffsetMinutes,
+    lat: item.location.latitude,
+    lng: item.location.longitude,
+    fallbackOpenNow: typeof hours.openNow === 'boolean' ? hours.openNow : null,
+    nowMs,
+  });
   const address = item.formattedAddress ?? '';
   return {
     placeId: item.id,
@@ -307,8 +325,11 @@ function lightPlaceToCached(item: LightGooglePlace): CachedPlace | null {
     rating: typeof item.rating === 'number' ? item.rating : null,
     ratingCount: item.userRatingCount ?? 0,
     priceLevel: mapPriceLevel(item.priceLevel),
-    isOpenNow: typeof hours?.openNow === 'boolean' ? hours.openNow : null,
-    todayHours: extractTodayHours(hours?.weekdayDescriptions),
+    isOpenNow: evaluatedHours.isOpenNow,
+    todayHours: evaluatedHours.todayHours,
+    weekdayDescriptions: hours.weekdayDescriptions ?? null,
+    openingPeriods: hours.periods ?? null,
+    utcOffsetMinutes,
     websiteUri: item.websiteUri ?? null,
     googleMapsUri:
       item.googleMapsUri ??
@@ -375,6 +396,7 @@ export async function fetchLightweightPlaceDetails(
   apiKey: string,
   fetchImpl: HydratorFetchFn = fetch,
   externalSignal?: AbortSignal,
+  nowMs?: number,
 ): Promise<LightweightPlaceDetailsOutcome> {
   const { signal, cleanup } = buildTimedSignal(
     config.placesTimeoutMs,
@@ -423,7 +445,7 @@ export async function fetchLightweightPlaceDetails(
     });
     const item = (await res.json()) as LightGooglePlace;
     return {
-      place: lightPlaceToCached(item),
+      place: lightPlaceToCached(item, nowMs),
       nationalPhoneNumber: item.nationalPhoneNumber ?? null,
       transientError: false,
     };
@@ -473,6 +495,7 @@ async function reconcileRestaurantToPlace(
   apiKey: string,
   fetchImpl: HydratorFetchFn,
   externalSignal?: AbortSignal,
+  nowMs?: number,
 ): Promise<ReconcilePlaceOutcome> {
   if (!Number.isFinite(r.lat) || !Number.isFinite(r.lng)) {
     return { place: null, transientError: false, paidApiCalls: 0, cacheHits: 0 };
@@ -618,6 +641,7 @@ async function reconcileRestaurantToPlace(
       apiKey,
       fetchImpl,
       externalSignal,
+      nowMs,
     );
     if (!details.transientError && details.place !== null) {
       paidApiCalls++;
@@ -673,6 +697,7 @@ async function executeNetworkHydrationCoalesced(params: {
   fetchImpl: HydratorFetchFn;
   useCoalescing: boolean;
   signal?: AbortSignal;
+  nowMs?: number;
 }): Promise<{ outcome: NetworkHydrationOutcome; coalesced: boolean; aborted: boolean }> {
   const {
     spot,
@@ -683,6 +708,7 @@ async function executeNetworkHydrationCoalesced(params: {
     fetchImpl,
     useCoalescing,
     signal,
+    nowMs,
   } = params;
 
   const runUpstream = async (
@@ -713,6 +739,7 @@ async function executeNetworkHydrationCoalesced(params: {
           apiKey,
           fetchImpl,
           upstreamSignal,
+          nowMs,
         );
         if (!details.transientError && details.place !== null) {
           paidApiCalls++;
@@ -743,6 +770,7 @@ async function executeNetworkHydrationCoalesced(params: {
         apiKey,
         fetchImpl,
         upstreamSignal,
+        nowMs,
       );
       if (!details.transientError && details.place !== null) {
         paidApiCalls++;
@@ -767,6 +795,7 @@ async function executeNetworkHydrationCoalesced(params: {
         apiKey,
         fetchImpl,
         upstreamSignal,
+        nowMs,
       );
       paidApiCalls += outcome.paidApiCalls;
       cacheHits += outcome.cacheHits;
@@ -987,8 +1016,13 @@ function toVerifiedFromLocal(
   r: LocalMatchedRestaurant,
   hydrated: CachedPlace | null,
   modifiers: string[],
-  opts: { placesHydrated: boolean; overridePlaceId?: string | null },
+  opts: {
+    placesHydrated: boolean;
+    overridePlaceId?: string | null;
+    nowMs?: number;
+  },
 ): VerifiedRestaurant {
+  const nowMs = opts.nowMs ?? Date.now();
   const evidence = buildLocalEvidence(r, modifiers);
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
     `${r.name} ${r.address} ${r.city}`.trim(),
@@ -999,6 +1033,22 @@ function toVerifiedFromLocal(
       ? `${r.address}, ${cityZip}`
       : r.address
     : cityZip;
+
+  const hydratedUtcOffset = sanitizeUtcOffsetMinutes(
+    hydrated?.utcOffsetMinutes,
+  );
+  const evaluatedHours = hydrated
+    ? evaluateOpeningHours({
+        periods: hydrated.openingPeriods,
+        weekdayDescriptions: hydrated.weekdayDescriptions,
+        utcOffsetMinutes: hydratedUtcOffset,
+        lat: hydrated.lat,
+        lng: hydrated.lng,
+        fallbackOpenNow: hydrated.isOpenNow,
+        fallbackTodayHours: hydrated.todayHours,
+        nowMs,
+      })
+    : { isOpenNow: null, todayHours: null };
 
   const shardId = r.shardId ?? DEFAULT_MENU_SHARD_ID;
   const resolvedPlaceId =
@@ -1015,8 +1065,11 @@ function toVerifiedFromLocal(
     ratingCount: hydrated?.ratingCount ?? 0,
     priceLevel:
       hydrated?.priceLevel ?? inferPriceLevelFromDishes(r.matchedDishes),
-    isOpenNow: hydrated?.isOpenNow ?? null,
-    todayHours: hydrated?.todayHours ?? null,
+    isOpenNow: evaluatedHours.isOpenNow,
+    todayHours: evaluatedHours.todayHours,
+    utcOffsetMinutes: hydratedUtcOffset,
+    weekdayDescriptions: hydrated?.weekdayDescriptions ?? null,
+    openingPeriods: hydrated?.openingPeriods ?? null,
     websiteUri: hydrated?.websiteUri ?? r.websiteUrl,
     googleMapsUri: hydrated?.googleMapsUri ?? fallbackMapsUri,
     cuisineLabel: hydrated?.cuisineLabel ?? 'Restaurant',
@@ -1140,6 +1193,7 @@ export async function hydrateLocalRestaurants(
         cacheHits++;
         const verified = toVerifiedFromLocal(local, null, modifiers, {
           placesHydrated: true,
+          nowMs: options.nowMs,
         });
         placeIdRemap.set(local.placeId, verified.placeId);
         slots[idx] = {
@@ -1170,6 +1224,7 @@ export async function hydrateLocalRestaurants(
           } else {
             const verified = toVerifiedFromLocal(local, cachedPlace, modifiers, {
               placesHydrated: true,
+              nowMs: options.nowMs,
             });
             placeIdRemap.set(local.placeId, verified.placeId);
             slots[idx] = {
@@ -1182,6 +1237,7 @@ export async function hydrateLocalRestaurants(
           const verified = toVerifiedFromLocal(local, null, modifiers, {
             placesHydrated: true,
             overridePlaceId: link.googlePlaceId,
+            nowMs: options.nowMs,
           });
           placeIdRemap.set(local.placeId, verified.placeId);
           slots[idx] = { status: 'ready', restaurant: verified };
@@ -1197,6 +1253,7 @@ export async function hydrateLocalRestaurants(
       } else if (!canCallPlaces) {
         const verified = toVerifiedFromLocal(local, null, modifiers, {
           placesHydrated: true,
+          nowMs: options.nowMs,
         });
         placeIdRemap.set(local.placeId, verified.placeId);
         slots[idx] = { status: 'ready', restaurant: verified };
@@ -1206,6 +1263,7 @@ export async function hydrateLocalRestaurants(
     } catch {
       const verified = toVerifiedFromLocal(local, null, modifiers, {
         placesHydrated: !canCallPlaces,
+        nowMs: options.nowMs,
       });
       placeIdRemap.set(local.placeId, verified.placeId);
       slots[idx] = { status: 'ready', restaurant: verified };
@@ -1223,6 +1281,7 @@ export async function hydrateLocalRestaurants(
       const verified = toVerifiedFromLocal(local, null, modifiers, {
         placesHydrated: false,
         overridePlaceId: slot.knownPlaceId,
+        nowMs: options.nowMs,
       });
       placeIdRemap.set(local.placeId, verified.placeId);
       slots[idx] = { status: 'ready', restaurant: verified };
@@ -1379,6 +1438,7 @@ export async function hydrateLocalRestaurants(
               fetchImpl,
               useCoalescing,
               signal: options.signal,
+              nowMs: options.nowMs,
             });
 
             placesApiCalls += outcome.paidApiCalls;
@@ -1388,6 +1448,7 @@ export async function hydrateLocalRestaurants(
               const verified = toVerifiedFromLocal(local, null, modifiers, {
                 placesHydrated: false,
                 overridePlaceId: slot.knownPlaceId,
+                nowMs: options.nowMs,
               });
               placeIdRemap.set(local.placeId, verified.placeId);
               slots[idx] = { status: 'ready', restaurant: verified };
@@ -1413,6 +1474,7 @@ export async function hydrateLocalRestaurants(
               {
                 placesHydrated: !outcome.transientError,
                 overridePlaceId: outcome.place ? undefined : outcome.knownPlaceId,
+                nowMs: options.nowMs,
               },
             );
             placeIdRemap.set(local.placeId, verified.placeId);
@@ -1430,6 +1492,7 @@ export async function hydrateLocalRestaurants(
             const verified = toVerifiedFromLocal(local, null, modifiers, {
               placesHydrated: false,
               overridePlaceId: slot.knownPlaceId,
+              nowMs: options.nowMs,
             });
             placeIdRemap.set(local.placeId, verified.placeId);
             slots[idx] = { status: 'ready', restaurant: verified };
@@ -1473,6 +1536,7 @@ export async function hydrateLocalRestaurants(
       const verified = toVerifiedFromLocal(local, null, modifiers, {
         placesHydrated: false,
         overridePlaceId: slot.knownPlaceId,
+        nowMs: options.nowMs,
       });
       placeIdRemap.set(local.placeId, verified.placeId);
       slots[idx] = { status: 'ready', restaurant: verified };
@@ -1811,7 +1875,19 @@ export async function hydrateLocalRestaurantsByKeys(
 function cachedPlaceToPatch(
   indexerRestaurantKey: string,
   place: CachedPlace,
+  nowMs: number = Date.now(),
 ): PlacesHydrationPatch {
+  const utcOffsetMinutes = sanitizeUtcOffsetMinutes(place.utcOffsetMinutes);
+  const evaluated = evaluateOpeningHours({
+    periods: place.openingPeriods,
+    weekdayDescriptions: place.weekdayDescriptions,
+    utcOffsetMinutes,
+    lat: place.lat,
+    lng: place.lng,
+    fallbackOpenNow: place.isOpenNow,
+    fallbackTodayHours: place.todayHours,
+    nowMs,
+  });
   return {
     indexerRestaurantKey,
     placeId: place.placeId,
@@ -1824,8 +1900,11 @@ function cachedPlaceToPatch(
     rating: place.rating,
     ratingCount: place.ratingCount,
     priceLevel: place.priceLevel,
-    isOpenNow: place.isOpenNow,
-    todayHours: place.todayHours,
+    isOpenNow: evaluated.isOpenNow,
+    todayHours: evaluated.todayHours,
+    utcOffsetMinutes,
+    weekdayDescriptions: place.weekdayDescriptions ?? null,
+    openingPeriods: place.openingPeriods ?? null,
     googleMapsUri: place.googleMapsUri,
     websiteUri: place.websiteUri,
     cuisineLabel: place.cuisineLabel,

@@ -133,6 +133,18 @@ export function mergePlacesPatchIntoRestaurant(
     priceLevel: patch.priceLevel ?? existing.priceLevel,
     isOpenNow: patch.isOpenNow,
     todayHours: patch.todayHours,
+    utcOffsetMinutes:
+      patch.utcOffsetMinutes !== undefined
+        ? patch.utcOffsetMinutes
+        : existing.utcOffsetMinutes,
+    weekdayDescriptions:
+      patch.weekdayDescriptions !== undefined
+        ? patch.weekdayDescriptions
+        : existing.weekdayDescriptions,
+    openingPeriods:
+      patch.openingPeriods !== undefined
+        ? patch.openingPeriods
+        : existing.openingPeriods,
     googleMapsUri: patch.googleMapsUri ?? existing.googleMapsUri,
     websiteUri:
       patch.websiteUri !== undefined ? patch.websiteUri : existing.websiteUri,

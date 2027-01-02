@@ -1,3 +1,4 @@
+import { sanitizeUtcOffsetMinutes } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -64,6 +65,9 @@ function toVerifiedRestaurant(
     priceLevel: candidate.priceLevel,
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
+    utcOffsetMinutes: sanitizeUtcOffsetMinutes(candidate.utcOffsetMinutes),
+    weekdayDescriptions: candidate.weekdayDescriptions ?? null,
+    openingPeriods: candidate.openingPeriods ?? null,
     websiteUri: candidate.websiteUri,
     googleMapsUri: candidate.googleMapsUri,
     cuisineLabel: candidate.cuisineLabel,

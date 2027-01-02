@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { ChevronDown, ChevronUp, ExternalLink, MapPin, Star } from 'lucide-react';
+import { resolveRestaurantOpenState } from '../../../shared/hours';
 import type { VerifiedRestaurant } from '../../../shared/types';
 import { trackClientEvent } from '../telemetry/telemetry';
 
@@ -10,6 +11,7 @@ interface RestaurantCardProps {
   selected: boolean;
   modifiers: string[];
   activeDishChipId?: string | null;
+  nowMs?: number;
   isHydrating?: boolean;
   cardRef?: (el: HTMLElement | null) => void;
   onSelect: (placeId: string) => void;
@@ -123,12 +125,14 @@ export function RestaurantCard({
   selected,
   modifiers,
   activeDishChipId = null,
+  nowMs,
   isHydrating = false,
   cardRef,
   onSelect,
 }: RestaurantCardProps) {
   const [showExtraDishes, setShowExtraDishes] = useState(false);
   const { evidence } = restaurant;
+  const openState = resolveRestaurantOpenState(restaurant, nowMs);
   const matchedDishes = restaurant.matchedDishes ?? [];
 
   // When a Choice C3 dish chip is active, surface that restaurant's matching item in the top dish band
@@ -248,13 +252,13 @@ export function RestaurantCard({
             </span>
           )}
           {restaurant.priceLevel && <span>{restaurant.priceLevel}</span>}
-          {restaurant.isOpenNow !== null && (
-            <span className={restaurant.isOpenNow ? 'open-text' : 'closed-text'}>
-              {restaurant.isOpenNow ? 'Open now' : 'Closed'}
+          {openState.statusLabel && (
+            <span className={openState.isOpenNow ? 'open-text' : 'closed-text'}>
+              {openState.statusLabel}
             </span>
           )}
-          {restaurant.todayHours && (
-            <span className="place-hours">{restaurant.todayHours}</span>
+          {openState.hoursText && (
+            <span className="place-hours">{openState.hoursText}</span>
           )}
           {isHydrating && restaurant.placesHydrated === false && (
             <span
