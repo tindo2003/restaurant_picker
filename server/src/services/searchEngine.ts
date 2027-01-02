@@ -1,3 +1,7 @@
+import {
+  areSamePhysicalVenue,
+  type VenueIdentity,
+} from '../../../shared/cardFormat.js';
 import type {
   DishExpansion,
   SearchSSEEvent,
@@ -206,6 +210,25 @@ export async function runDishSearchStream(
   };
 
   const seenPlaceIds = new Set<string>();
+  const seenVenues: VenueIdentity[] = [];
+  const hasSeenVenue = (candidate: VenueIdentity): boolean =>
+    Boolean(candidate.placeId && seenPlaceIds.has(candidate.placeId)) ||
+    seenVenues.some((v) => areSamePhysicalVenue(v, candidate));
+  const markVenueSeen = (candidate: VenueIdentity): void => {
+    if (candidate.placeId) {
+      seenPlaceIds.add(candidate.placeId);
+    }
+    seenVenues.push({
+      placeId: candidate.placeId,
+      externalId: candidate.externalId,
+      name: candidate.name,
+      address: candidate.address,
+      city: candidate.city,
+      phone: candidate.phone,
+      lat: candidate.lat,
+      lng: candidate.lng,
+    });
+  };
   let keptTier0Radius = requestedRadius;
   let emittedWidenedUpTo = requestedRadius;
   let tier0ExhaustedAtMaxRadius = false;
@@ -489,9 +512,9 @@ export async function runDishSearchStream(
             emittedWidenedUpTo = Math.max(emittedWidenedUpTo, bestRadius);
           }
         }
-        // Seed seenPlaceIds inside onHydrated so Keep & Backfill never duplicates
+        // Seed seenPlaceIds & seenVenues inside onHydrated so Keep & Backfill never duplicates
         // already-streamed Tier 0 spots if CLOSED_PERMANENTLY drops confirmed count < minMatches.
-        seenPlaceIds.add(restaurant.placeId);
+        markVenueSeen(restaurant);
         streamedTier0PlaceIds.add(restaurant.placeId);
         tallyAndEmit(restaurant);
       };
@@ -580,7 +603,7 @@ export async function runDishSearchStream(
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
           if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
-            seenPlaceIds.add(restaurant.placeId);
+            markVenueSeen(restaurant);
             streamedTier0PlaceIds.add(restaurant.placeId);
             tallyAndEmit(restaurant);
           }
@@ -643,7 +666,7 @@ export async function runDishSearchStream(
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
           if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
-            seenPlaceIds.add(restaurant.placeId);
+            markVenueSeen(restaurant);
             streamedTier0PlaceIds.add(restaurant.placeId);
             tallyAndEmit(restaurant);
           }
@@ -843,7 +866,7 @@ export async function runDishSearchStream(
         req.offset > 0
           ? mockAll.slice(req.offset, req.offset + waveSize)
           : mockAll
-              .filter((r) => !seenPlaceIds.has(r.placeId))
+              .filter((r) => !hasSeenVenue(r))
               .slice(0, waveSize);
 
       const stepTotal =
@@ -853,7 +876,7 @@ export async function runDishSearchStream(
 
       for (const item of slice) {
         if (aborted()) return;
-        seenPlaceIds.add(item.placeId);
+        markVenueSeen(item);
         liveSeenPlaceIds.add(item.placeId);
         await sleep(85);
         stats.checkedCount += 1;
@@ -933,9 +956,11 @@ export async function runDishSearchStream(
       ) {
         lastScannedRawIdx = rawIdx;
         const c = discovered.candidates[rawIdx];
-        if (seenPlaceIds.has(c.placeId) || l7cSkipIds.has(c.placeId)) {
+        if (hasSeenVenue(c) || l7cSkipIds.has(c.placeId)) {
           continue;
         }
+        markVenueSeen(c);
+        liveSeenPlaceIds.add(c.placeId);
         indexedBatch.push({ candidate: c, rawIdx });
       }
 

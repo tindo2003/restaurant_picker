@@ -1,4 +1,8 @@
 import {
+  areSamePhysicalVenue,
+  cleanCardText,
+} from '../../../shared/cardFormat.js';
+import {
   evaluateOpeningHours,
   mergeGoogleOpeningHours,
   parseHoursDaySchedule,
@@ -153,10 +157,10 @@ function toCachedPlace(
       authorName: r.authorAttribution?.displayName ?? null,
     }));
 
-  const address = item.formattedAddress ?? '';
+  const address = cleanCardText(item.formattedAddress ?? '');
   return {
     placeId: item.id,
-    name: item.displayName.text,
+    name: cleanCardText(item.displayName.text) || item.displayName.text,
     address,
     city: extractCityFromAddress(address),
     lat: item.location.latitude,
@@ -173,7 +177,8 @@ function toCachedPlace(
     googleMapsUri:
       item.googleMapsUri ??
       `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(item.id)}`,
-    cuisineLabel: item.primaryTypeDisplayName?.text ?? 'Restaurant',
+    cuisineLabel:
+      cleanCardText(item.primaryTypeDisplayName?.text) || 'Restaurant',
     reviews,
     updatedAt: Date.now(),
   };
@@ -408,7 +413,15 @@ export async function discoverCandidatesFromPlaces(params: {
   );
   const placesApiCalls = queries.length;
 
-  const byId = new Map<string, CandidatePlace>();
+  const deduped: CandidatePlace[] = [];
+  const byId = new Map<string, number>();
+
+  const candidateRichness = (c: CandidatePlace): number =>
+    (c.rating !== null ? 2 : 0) +
+    (c.ratingCount > 0 ? 1 : 0) +
+    (c.websiteUri ? 1 : 0) +
+    (c.todayHours ? 1 : 0) +
+    (c.reviews.length > 0 ? 1 : 0);
 
   for (let idx = 0; idx < queryResults.length; idx++) {
     const rawPlaces = queryResults[idx];
@@ -426,20 +439,46 @@ export async function discoverCandidatesFromPlaces(params: {
 
       await cache.upsertPlace(place);
 
-      const existing = byId.get(place.placeId);
-      if (existing) {
-        existing.isDirectDishHit = existing.isDirectDishHit || isDishQuery;
+      const candidate: CandidatePlace = {
+        ...place,
+        distanceMiles,
+        isDirectDishHit: isDishQuery,
+      };
+
+      const existingIdxById = byId.get(place.placeId);
+      const existingIdx =
+        existingIdxById !== undefined
+          ? existingIdxById
+          : deduped.findIndex((existing) =>
+              areSamePhysicalVenue(existing, candidate),
+            );
+
+      if (existingIdx !== -1) {
+        const existing = deduped[existingIdx];
+        const mergedDirectHit = existing.isDirectDishHit || isDishQuery;
+        const preferIncoming =
+          candidateRichness(candidate) > candidateRichness(existing) ||
+          (candidateRichness(candidate) === candidateRichness(existing) &&
+            candidate.ratingCount > existing.ratingCount);
+        if (preferIncoming) {
+          deduped[existingIdx] = {
+            ...candidate,
+            isDirectDishHit: mergedDirectHit,
+          };
+          byId.set(candidate.placeId, existingIdx);
+        } else {
+          existing.isDirectDishHit = mergedDirectHit;
+          byId.set(candidate.placeId, existingIdx);
+        }
       } else {
-        byId.set(place.placeId, {
-          ...place,
-          distanceMiles,
-          isDirectDishHit: isDishQuery,
-        });
+        const nextIdx = deduped.length;
+        deduped.push(candidate);
+        byId.set(place.placeId, nextIdx);
       }
     }
   }
 
-  const ranked = rankCandidates(Array.from(byId.values()), radiusMiles, {
+  const ranked = rankCandidates(deduped, radiusMiles, {
     openLateRequested: expansion.openLateRequested,
   });
 

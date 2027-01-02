@@ -1,4 +1,12 @@
 import {
+  areSamePhysicalVenue,
+  cleanCardText,
+  cleanDishTitleAndPrice,
+  cleanProofSnippet,
+  inferPriceLevelFromPrices,
+  pickPreferredRestaurant,
+} from '../../../shared/cardFormat.js';
+import {
   evaluateOpeningHours,
   mergeGoogleOpeningHours,
   sanitizeUtcOffsetMinutes,
@@ -276,23 +284,7 @@ function nameTokenOverlap(a: string, b: string): number {
 }
 
 function inferPriceLevelFromDishes(dishes: MatchedMenuDish[]): PriceLevel {
-  const prices: number[] = [];
-  for (const d of dishes) {
-    if (!d.price) continue;
-    const m = d.price.match(/\d{1,3}(?:\.\d{2})?/);
-    if (m) {
-      const val = Number(m[0]);
-      if (Number.isFinite(val) && val > 0 && val < 300) {
-        prices.push(val);
-      }
-    }
-  }
-  if (prices.length === 0) return null;
-  const avg = prices.reduce((acc, v) => acc + v, 0) / prices.length;
-  if (avg <= 14) return '$';
-  if (avg <= 28) return '$$';
-  if (avg <= 55) return '$$$';
-  return '$$$$';
+  return inferPriceLevelFromPrices(dishes.map((d) => d.price));
 }
 
 function lightPlaceToCached(
@@ -314,10 +306,10 @@ function lightPlaceToCached(
     fallbackOpenNow: typeof hours.openNow === 'boolean' ? hours.openNow : null,
     nowMs,
   });
-  const address = item.formattedAddress ?? '';
+  const address = cleanCardText(item.formattedAddress ?? '');
   return {
     placeId: item.id,
-    name: item.displayName.text,
+    name: cleanCardText(item.displayName.text) || item.displayName.text,
     address,
     city: extractCityFromAddress(address),
     lat: item.location.latitude,
@@ -334,7 +326,8 @@ function lightPlaceToCached(
     googleMapsUri:
       item.googleMapsUri ??
       `https://www.google.com/maps/place/?q=place_id:${encodeURIComponent(item.id)}`,
-    cuisineLabel: item.primaryTypeDisplayName?.text ?? 'Restaurant',
+    cuisineLabel:
+      cleanCardText(item.primaryTypeDisplayName?.text) || 'Restaurant',
     businessStatus: item.businessStatus ?? null,
     reviews: [],
     updatedAt: Date.now(),
@@ -992,16 +985,16 @@ function buildLocalEvidence(
     );
   });
 
-  const rawDescription = top?.description?.trim() || null;
-  const snippet =
-    rawDescription && rawDescription.length > 180
-      ? `${rawDescription.slice(0, 177).trim()}…`
-      : rawDescription;
+  const cleanedTop = top
+    ? cleanDishTitleAndPrice(top.name || top.canonicalName, top.price)
+    : { title: '', price: null };
+  const snippet = cleanProofSnippet(top?.description, 180);
 
   return {
     tier: r.matchTier,
-    matchedItemName: top?.name || top?.canonicalName || null,
-    price: top?.price ?? null,
+    matchedItemName:
+      cleanedTop.title || cleanCardText(top?.canonicalName) || null,
+    price: cleanedTop.price,
     snippet,
     sourceUrl: top?.sourceUrl ?? r.websiteUrl ?? null,
     sourceLabel: 'Menu Index',
@@ -1010,6 +1003,20 @@ function buildLocalEvidence(
     verifiedAt: Date.now(),
     fromCache: true,
   };
+}
+
+function cleanMatchedDishes(dishes: MatchedMenuDish[]): MatchedMenuDish[] {
+  return dishes.map((dish) => {
+    const { title, price } = cleanDishTitleAndPrice(dish.name, dish.price);
+    return {
+      ...dish,
+      name: title || dish.name,
+      canonicalName: cleanCardText(dish.canonicalName) || title || dish.canonicalName,
+      nativeName: dish.nativeName ? cleanCardText(dish.nativeName) || null : null,
+      price,
+      description: dish.description ? cleanCardText(dish.description) || null : null,
+    };
+  });
 }
 
 function toVerifiedFromLocal(
@@ -1023,15 +1030,26 @@ function toVerifiedFromLocal(
   },
 ): VerifiedRestaurant {
   const nowMs = opts.nowMs ?? Date.now();
-  const evidence = buildLocalEvidence(r, modifiers);
+  const cleanedDishes = cleanMatchedDishes(r.matchedDishes);
+  const cleanedLocal: LocalMatchedRestaurant = {
+    ...r,
+    name: cleanCardText(r.name) || r.name,
+    address: cleanCardText(r.address),
+    city: cleanCardText(r.city),
+    matchedDishes: cleanedDishes,
+  };
+  const evidence = buildLocalEvidence(cleanedLocal, modifiers);
   const fallbackMapsUri = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(
-    `${r.name} ${r.address} ${r.city}`.trim(),
+    `${cleanedLocal.name} ${cleanedLocal.address} ${cleanedLocal.city}`.trim(),
   )}`;
-  const cityZip = [r.city, r.postalCode].filter(Boolean).join(' ').trim();
-  const fullLocalAddress = r.address
+  const cityZip = [cleanedLocal.city, cleanedLocal.postalCode]
+    .filter(Boolean)
+    .join(' ')
+    .trim();
+  const fullLocalAddress = cleanedLocal.address
     ? cityZip
-      ? `${r.address}, ${cityZip}`
-      : r.address
+      ? `${cleanedLocal.address}, ${cityZip}`
+      : cleanedLocal.address
     : cityZip;
 
   const hydratedUtcOffset = sanitizeUtcOffsetMinutes(
@@ -1055,16 +1073,16 @@ function toVerifiedFromLocal(
     hydrated?.placeId ?? opts.overridePlaceId ?? r.placeId;
   return {
     placeId: resolvedPlaceId,
-    name: hydrated?.name ?? r.name,
-    address: hydrated?.address || fullLocalAddress,
-    city: hydrated?.city || r.city,
+    name: cleanCardText(hydrated?.name ?? cleanedLocal.name) || cleanedLocal.name,
+    address: cleanCardText(hydrated?.address || fullLocalAddress),
+    city: cleanCardText(hydrated?.city || cleanedLocal.city),
     lat: hydrated?.lat ?? r.lat,
     lng: hydrated?.lng ?? r.lng,
     distanceMiles: r.distanceMiles,
     rating: hydrated?.rating ?? null,
     ratingCount: hydrated?.ratingCount ?? 0,
     priceLevel:
-      hydrated?.priceLevel ?? inferPriceLevelFromDishes(r.matchedDishes),
+      hydrated?.priceLevel ?? inferPriceLevelFromDishes(cleanedDishes),
     isOpenNow: evaluatedHours.isOpenNow,
     todayHours: evaluatedHours.todayHours,
     utcOffsetMinutes: hydratedUtcOffset,
@@ -1072,9 +1090,9 @@ function toVerifiedFromLocal(
     openingPeriods: hydrated?.openingPeriods ?? null,
     websiteUri: hydrated?.websiteUri ?? r.websiteUrl,
     googleMapsUri: hydrated?.googleMapsUri ?? fallbackMapsUri,
-    cuisineLabel: hydrated?.cuisineLabel ?? 'Restaurant',
+    cuisineLabel: cleanCardText(hydrated?.cuisineLabel) || 'Restaurant',
     evidence,
-    matchedDishes: r.matchedDishes,
+    matchedDishes: cleanedDishes,
     indexerRestaurantId: r.restaurantId,
     indexerShardId: shardId,
     indexerRestaurantKey: getLocalLinkKey(r),
@@ -1546,45 +1564,72 @@ export async function hydrateLocalRestaurants(
   // Flush remaining deferred rows in rank order now that Pass 2 has settled
   flushOrdered(true);
 
-  // Deduplicate final list by resolved placeId (keeping confirmed_menu over similar_dish
-  // and merging up to 3 unique same-tier matchedDishes)
-  const dedupedByPlaceId = new Map<string, VerifiedRestaurant>();
-  for (const slot of slots) {
+  // Deduplicate hydrated results by resolved placeId AND physical-venue identity
+  // (merging e.g. `local:*` vs `ChIJ...` or dual Google Place IDs), keeping the
+  // hydrated/higher-tier record, merging up to 3 unique matchedDishes, and updating
+  // `placeIdRemap` so grounded C3 chips never reference a dropped duplicate ID.
+  interface DedupedHydratedEntry {
+    restaurant: VerifiedRestaurant;
+    localSourceIds: string[];
+    phone: string | null;
+    externalId: string | null;
+  }
+  const dedupedEntries: DedupedHydratedEntry[] = [];
+  for (let i = 0; i < slots.length; i++) {
+    const slot = slots[i];
     if (!slot || slot.status !== 'ready') continue;
     const r = slot.restaurant;
-    const existing = dedupedByPlaceId.get(r.placeId);
+    const local = localRestaurants[i];
+    const candidateIdentity = {
+      placeId: r.placeId,
+      externalId: local.externalId ?? null,
+      name: r.name,
+      address: r.address,
+      city: r.city,
+      phone: local.phone ?? null,
+      lat: r.lat,
+      lng: r.lng,
+    };
+
+    const existing = dedupedEntries.find((entry) =>
+      areSamePhysicalVenue(
+        {
+          placeId: entry.restaurant.placeId,
+          externalId: entry.externalId,
+          name: entry.restaurant.name,
+          address: entry.restaurant.address,
+          city: entry.restaurant.city,
+          phone: entry.phone,
+          lat: entry.restaurant.lat,
+          lng: entry.restaurant.lng,
+        },
+        candidateIdentity,
+      ),
+    );
     if (!existing) {
-      dedupedByPlaceId.set(r.placeId, r);
+      dedupedEntries.push({
+        restaurant: r,
+        localSourceIds: [local.placeId],
+        phone: local.phone ?? null,
+        externalId: local.externalId ?? null,
+      });
       continue;
     }
-    const existingIsConfirmed = existing.evidence.tier === 'confirmed_menu';
-    const candidateIsConfirmed = r.evidence.tier === 'confirmed_menu';
-    if (!existingIsConfirmed && candidateIsConfirmed) {
-      dedupedByPlaceId.set(r.placeId, r);
-    } else if (existing.evidence.tier === r.evidence.tier) {
-      const existingDishes = existing.matchedDishes ?? [];
-      const candidateDishes = r.matchedDishes ?? [];
-      const merged = [...existingDishes];
-      const seenNames = new Set(
-        merged.map((d) => normalizeText(d.canonicalName || d.name || '')),
-      );
-      for (const dish of candidateDishes) {
-        if (merged.length >= 3) break;
-        const norm = normalizeText(dish.canonicalName || dish.name || '');
-        if (norm && !seenNames.has(norm)) {
-          seenNames.add(norm);
-          merged.push(dish);
-        }
-      }
-      if (merged.length !== existingDishes.length) {
-        dedupedByPlaceId.set(r.placeId, {
-          ...existing,
-          matchedDishes: merged,
-        });
-      }
+
+    const { merged } = pickPreferredRestaurant(existing.restaurant, r);
+    existing.restaurant = merged;
+    if (!existing.phone && local.phone) existing.phone = local.phone;
+    if (!existing.externalId && local.externalId) {
+      existing.externalId = local.externalId;
+    }
+    if (!existing.localSourceIds.includes(local.placeId)) {
+      existing.localSourceIds.push(local.placeId);
+    }
+    for (const srcLocalId of existing.localSourceIds) {
+      placeIdRemap.set(srcLocalId, merged.placeId);
     }
   }
-  const finalList = Array.from(dedupedByPlaceId.values());
+  const finalList = dedupedEntries.map((e) => e.restaurant);
 
   // Honor open-late requests by promoting verified late-night spots within each match tier
   if (openLateRequested) {

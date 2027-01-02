@@ -1,3 +1,9 @@
+import {
+  cleanCardText,
+  cleanDishTitleAndPrice,
+  cleanProofSnippet,
+  inferPriceLevelFromPrices,
+} from '../../../shared/cardFormat.js';
 import { sanitizeUtcOffsetMinutes } from '../../../shared/hours.js';
 import type {
   DishEvidence,
@@ -48,21 +54,41 @@ function hasModifierInText(text: string, modifiers: string[]): boolean {
   });
 }
 
+function sanitizeEvidence(evidence: DishEvidence): DishEvidence {
+  if (evidence.tier === 'cuisine_only') return evidence;
+  const { title, price } = cleanDishTitleAndPrice(
+    evidence.matchedItemName,
+    evidence.price,
+  );
+  const matchedItemName =
+    title || cleanCardText(evidence.matchedItemName) || null;
+  const snippet = cleanProofSnippet(evidence.snippet, 190);
+  return {
+    ...evidence,
+    matchedItemName,
+    price,
+    snippet,
+  };
+}
+
 function toVerifiedRestaurant(
   candidate: CandidatePlace,
   evidence: DishEvidence,
 ): VerifiedRestaurant {
+  const cleanEvidence = sanitizeEvidence(evidence);
   return {
     placeId: candidate.placeId,
-    name: candidate.name,
-    address: candidate.address,
-    city: candidate.city,
+    name: cleanCardText(candidate.name) || candidate.name,
+    address: cleanCardText(candidate.address),
+    city: cleanCardText(candidate.city),
     lat: candidate.lat,
     lng: candidate.lng,
     distanceMiles: candidate.distanceMiles,
     rating: candidate.rating,
     ratingCount: candidate.ratingCount,
-    priceLevel: candidate.priceLevel,
+    priceLevel:
+      candidate.priceLevel ??
+      inferPriceLevelFromPrices([cleanEvidence.price]),
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
     utcOffsetMinutes: sanitizeUtcOffsetMinutes(candidate.utcOffsetMinutes),
@@ -70,9 +96,9 @@ function toVerifiedRestaurant(
     openingPeriods: candidate.openingPeriods ?? null,
     websiteUri: candidate.websiteUri,
     googleMapsUri: candidate.googleMapsUri,
-    cuisineLabel: candidate.cuisineLabel,
+    cuisineLabel: cleanCardText(candidate.cuisineLabel) || 'Restaurant',
     placesHydrated: true,
-    evidence,
+    evidence: cleanEvidence,
   };
 }
 
@@ -387,7 +413,7 @@ export async function verifyCandidateWave(
         hit?.tier === 'confirmed_menu' && !hit.sourceUrl?.trim();
 
       if (hit && hit.tier !== 'cuisine_only' && !isUncitedConfirmed) {
-        finalEvidence = {
+        finalEvidence = sanitizeEvidence({
           tier: hit.tier,
           matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
           price: hit.price,
@@ -398,10 +424,10 @@ export async function verifyCandidateWave(
           modifierMatch: hit.modifierMatch,
           verifiedAt: Date.now(),
           fromCache: false,
-        };
+        });
       } else if (fallbackEvidence) {
         // Preserve verified similar_dish evidence from website/OCR instead of losing it
-        finalEvidence = fallbackEvidence;
+        finalEvidence = sanitizeEvidence(fallbackEvidence);
       } else {
         finalEvidence = makeCuisineOnlyEvidence(false);
         // Never poison SQLite cache if grounding failed, timed out, or omitted this placeId
@@ -698,13 +724,14 @@ export async function verifyCandidateWave(
       if (signal?.aborted) break;
 
       if (exactEvidence) {
+        const cleanExact = sanitizeEvidence(exactEvidence);
         await cache.setVerification(
           candidate.placeId,
           expansion.canonicalName,
-          exactEvidence,
+          cleanExact,
           expansion.modifiers,
         );
-        const verified = toVerifiedRestaurant(candidate, exactEvidence);
+        const verified = toVerifiedRestaurant(candidate, cleanExact);
         recordEmittedCandidate(idx, verified, `Verified ${candidate.name}`);
       } else if (earlyStopTriggered && idx > 0) {
         break;
@@ -716,7 +743,9 @@ export async function verifyCandidateWave(
           fallbackEvidence: similarFallback,
         });
       } else {
-        const finalEvidence = similarFallback ?? makeCuisineOnlyEvidence(false);
+        const finalEvidence = sanitizeEvidence(
+          similarFallback ?? makeCuisineOnlyEvidence(false),
+        );
         await cache.setVerification(
           candidate.placeId,
           expansion.canonicalName,
