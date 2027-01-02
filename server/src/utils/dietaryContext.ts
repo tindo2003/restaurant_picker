@@ -87,10 +87,7 @@ const VIETNAMESE_RESTAURANT_VEG_NFC_REGEX =
   /(?:^|[^\p{L}\p{N}])bồ\s+đề(?:$|[^\p{L}\p{N}])/iu;
 
 const UNAMBIGUOUS_VEG_QUERY_ASCII_REGEX =
-  /\b(?:vegetarian|vegetarians|vegan|vegans|meatless|plant[\s-]?based|no[\s-]+meat|without[\s-]+meat)\b/i;
-
-const EXPLICIT_VEG_QUERY_ASCII_REGEX =
-  /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|meatless|plant[\s-]?based|no[\s-]+meat|without[\s-]+meat)\b/i;
+  /\b(?:vegetarian|vegetarians|vegan|vegans|meatless|meat[\s-]+free|plant[\s-]?based|no[\s-]+meat|without[\s-]+meat)\b/i;
 
 const MOCK_MEAT_PROTEIN_TERMS =
   'crab|beef|pork|chicken|duck|shrimp|prawn|fish|seafood|meat|ham|bacon|sausage|lamb|ribs|brisket|steak|calamari|squid|lobster|tuna|salmon|char\\s+siu|bbq\\s+pork';
@@ -101,10 +98,15 @@ const MOCK_MEAT_ASCII_REGEX = new RegExp(
 );
 
 const DISH_EXPLICIT_VEG_ASCII_REGEX =
-  /\b(?:vegetarian|vegetarians|vegan|vegans|meatless|plant[\s-]?based|100%?\s+plant)\b/i;
+  /\b(?:vegetarian|vegetarians|vegan|vegans|meatless|meat[\s-]+free|plant[\s-]?based|100%?\s+plant)\b/i;
 
-const NON_VEG_NEGATION_REGEX =
-  /\b(?:non|not)[\s-]+(?:vegetarian|vegetarians|vegan|vegans|veggie|veg|meatless|plant[\s-]?based)\b/gi;
+const NON_VEG_NEGATION_TERM =
+  '(?:vegetarian|vegetarians|vegan|vegans|veggie|veg|chay|meatless|meat[\\s-]+free|plant[\\s-]?based)';
+
+const NON_VEG_NEGATION_REGEX = new RegExp(
+  `\\b(?:(?:non|not)(?:[\\s-]+(?:a|an))?|kh[oô]ng)[\\s-]+${NON_VEG_NEGATION_TERM}(?:\\s*(?:or|\\/|&)\\s*${NON_VEG_NEGATION_TERM})*(?=$|[^\\p{L}\\p{N}])`,
+  'giu',
+);
 
 const VEGGIE_ADJECTIVE_CHAIN =
   '(?:(?:fresh|mixed|steamed|sauteed|sautéed|stir[\\s-]?fried|seasonal|grilled|roasted|extra|more|assorted|garden|crispy|crunchy|pickled|chopped|diced|shredded|sliced)\\s+)*';
@@ -138,15 +140,15 @@ const VEGGIE_ACCOMPANIMENT_CONJ_REGEX = new RegExp(
 const VEGGIE_STANDALONE_REGEX = /\bveggie\b(?!\s+(?:garnish|toppings?)\b)/i;
 
 const VEGGIE_SUBSTITUTE_DISH_REGEX =
-  /\bveggie[\s-]+(?:crab|beef|pork|chicken|duck|shrimp|prawn|fish|seafood|meat|ham|bacon|sausage|bbq|lamb|mutton|steak|ribs|pho|bun|sup|soup)\b/i;
+  /\bveggie[\s-]+(?:crab|beef|pork|chicken|duck|shrimp|prawn|fish|seafood|meat|ham|bacon|sausage|bbq|lamb|mutton|steak|ribs)\b/i;
 
 const VEG_LABEL_TERM =
-  '(?:vegetarian|vegan|veggie|meatless|plant[\\s-]?based)';
+  '(?:vegetarian|vegan|veggie|meatless|meat[\\s-]+free|plant[\\s-]?based)';
 const CHAINED_VEG_TERMS = `${VEG_LABEL_TERM}(?:\\s*(?:\\/|\\bor\\b|\\band\\b|&)\\s*${VEG_LABEL_TERM})*`;
 
 const OPTIONAL_VEG_PHRASES: RegExp[] = [
   new RegExp(
-    `\\b${CHAINED_VEG_TERMS}\\s+(?:option|options|version|versions|choice|choices|alternative|alternatives|(?:style\\s+)?(?:upon\\s+request|on\\s+request|by\\s+request|available|modifiable|adaptable))\\b`,
+    `\\b${CHAINED_VEG_TERMS}\\s+(?:option|options|version|versions|choice|choices|alternative|alternatives|(?:(?:style|broth|stock|base)\\s+)?(?:upon\\s+request|on\\s+request|by\\s+request|available|modifiable|adaptable))\\b`,
     'gi',
   ),
   new RegExp(
@@ -161,13 +163,17 @@ const OPTIONAL_VEG_PHRASES: RegExp[] = [
     `\\bchoice\\s+of\\s+${CHAINED_VEG_TERMS}(?=\\s*(?:,|\\/|\\bor\\b))`,
     'gi',
   ),
+  new RegExp(
+    `\\b(?:choice\\s+of|optional:)\\s+[^.;()\\[\\]\\n]{1,60}(?:,|\\/|\\bor\\b)\\s*${CHAINED_VEG_TERMS}\\b`,
+    'gi',
+  ),
 ];
 
 const RESTAURANT_VEG_ASCII_REGEX =
   /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|plant[\s-]?based|meatless|herbivore|herbivorous|loving\s+hut|bodhi|tofoo)\b/i;
 
 const DIETARY_TAG_VEG_REGEX =
-  /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|veggie)\b/i;
+  /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|meat[\s-]+free|veggie)\b/i;
 
 const DIETARY_TAG_OPTIONAL_REGEX =
   /\b(?:option|options|available|request|optional|adaptable|modifiable)\b/i;
@@ -183,13 +189,28 @@ const ANIMAL_PROTEIN_ASCII_REGEX = new RegExp(
 
 const OPTIONAL_ADDON_ITEM_TERMS = `${ANIMAL_PROTEIN_TERMS}|tofu|egg|eggs|cheese|avocado|mushrooms?|tempeh|seitan`;
 
+const OPTIONAL_ADDON_ADJ =
+  '(?:(?:grilled|crispy|shredded|sliced|braised|roasted|roast|bbq|barbecue|teriyaki|marinated|spiced|steamed|fried|extra|real|organic|soft[\\s-]?boiled)\\s+)*';
+
+const OPTIONAL_ADDON_PRICE =
+  '(?:\\s*(?:\\+\\s*\\$?|\\$\\s*)\\d+(?:\\.\\d{1,2})?)?';
+
+const OPTIONAL_ADDON_SEP =
+  '(?:\\s*,\\s*(?:(?:or|and)\\b\\s*)?|\\s*[\\/&]\\s*|\\s+(?:or|and)\\b\\s+)';
+
+const OPTIONAL_ADDON_ITEM = `${OPTIONAL_ADDON_ADJ}(?:${OPTIONAL_ADDON_ITEM_TERMS})(?:\\s+(?:${OPTIONAL_ADDON_ITEM_TERMS}))?\\b${OPTIONAL_ADDON_PRICE}`;
+
+const OPTIONAL_ADDON_CHAIN = `${OPTIONAL_ADDON_ITEM}(?:${OPTIONAL_ADDON_SEP}${OPTIONAL_ADDON_ITEM})*`;
+
 const OPTIONAL_PROTEIN_ADDON_REGEX = new RegExp(
-  `\\b(?:(?:optional[:\\s]+)?add|optional|upgrade\\s+to)[:\\s]+(?:(?:grilled|crispy|shredded|sliced|braised|roasted|steamed|fried|extra|real|organic|soft[\\s-]?boiled)\\s+)*(?:${OPTIONAL_ADDON_ITEM_TERMS})\\b(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|&)\\s*(?:(?:grilled|crispy|shredded|sliced|braised|roasted|steamed|fried|extra|real|organic|soft[\\s-]?boiled)\\s+)*(?:${OPTIONAL_ADDON_ITEM_TERMS})\\b)*`,
+  `\\b(?:(?:optional[:\\s]+)?add|upgrade\\s+to)[:\\s]+${OPTIONAL_ADDON_CHAIN}|\\boptional[:\\s]+${OPTIONAL_ADDON_CHAIN}(?![^()\\[\\];.!\\n]{0,60}(?:,|\\/|\\bor\\b)\\s*(?:${VEG_LABEL_TERM}|chay)\\b)`,
   'gi',
 );
 
+const NEGATED_PROTEIN_ITEM = `(?:${ANIMAL_PROTEIN_TERMS})(?:\\s+(?:${ANIMAL_PROTEIN_TERMS}))?(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?`;
+
 const NEGATED_PROTEIN_REGEX = new RegExp(
-  `\\b(?:no|without|zero|free\\s+of)\\s+(?:(?:real|added|animal)\\s+)?(?:${ANIMAL_PROTEIN_TERMS})(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|&)\\s*(?:no\\s+|without\\s+)?(?:${ANIMAL_PROTEIN_TERMS})(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?)*`,
+  `\\b(?:no|without|zero|free\\s+of|w\\/o)\\s+(?:(?:real|added|animal)\\s+)?${NEGATED_PROTEIN_ITEM}(?:${OPTIONAL_ADDON_SEP}(?:(?:no|without|w\\/o)\\s+)?${NEGATED_PROTEIN_ITEM})*`,
   'gi',
 );
 
@@ -270,28 +291,40 @@ export function queryRequestsVegetarianOrVegan(
 ): boolean {
   const trimmedRaw = (rawQuery ?? '').trim();
   if (trimmedRaw) {
-    if (hasVietnameseChay(trimmedRaw)) return true;
     const rawNfc = trimmedRaw.normalize('NFC');
-    if (CJK_VEG_REGEX.test(rawNfc)) return true;
     const strippedRaw = stripVeggieAccompaniment(rawNfc);
+    if (hasVietnameseChay(strippedRaw)) return true;
+    if (CJK_VEG_REGEX.test(strippedRaw)) return true;
     const normRaw = normalizeText(strippedRaw);
     if (normRaw) {
-      if (EXPLICIT_VEG_QUERY_ASCII_REGEX.test(normRaw)) return true;
+      if (UNAMBIGUOUS_VEG_QUERY_ASCII_REGEX.test(normRaw)) return true;
       if (MOCK_MEAT_ASCII_REGEX.test(normRaw)) return true;
+      if (
+        VEGGIE_STANDALONE_REGEX.test(normRaw) &&
+        !textImpliesAnimalProtein(stripOptionalProteinAddonsAndNegations(rawNfc))
+      ) {
+        return true;
+      }
     }
   }
 
   for (const mod of modifiers ?? []) {
     if (!mod || !mod.trim()) continue;
-    if (hasVietnameseChay(mod)) return true;
     const modNfc = mod.normalize('NFC');
-    if (CJK_VEG_REGEX.test(modNfc)) return true;
     const strippedMod = stripVeggieAccompaniment(modNfc);
+    if (hasVietnameseChay(strippedMod)) return true;
+    if (CJK_VEG_REGEX.test(strippedMod)) return true;
     const normMod = normalizeText(strippedMod);
     if (!normMod) continue;
     if (UNAMBIGUOUS_VEG_QUERY_ASCII_REGEX.test(normMod)) return true;
     if (MOCK_MEAT_ASCII_REGEX.test(normMod)) return true;
-    if (!trimmedRaw && VEGGIE_STANDALONE_REGEX.test(normMod)) return true;
+    if (
+      !trimmedRaw &&
+      VEGGIE_STANDALONE_REGEX.test(normMod) &&
+      !textImpliesAnimalProtein(stripOptionalProteinAddonsAndNegations(modNfc))
+    ) {
+      return true;
+    }
   }
   return false;
 }

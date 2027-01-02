@@ -484,7 +484,7 @@ function buildLocalEvidence(
     }
     if (queryRequestsVegetarianOrVegan(m)) {
       if (isVegMatched) return true;
-      if (nm !== 'veggie') return false;
+      if (!/\bveggies?\b/i.test(nm)) return false;
     }
     return normCombined.includes(nm);
   });

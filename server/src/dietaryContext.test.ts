@@ -3439,4 +3439,667 @@ describe('Round 4 Bug R3-3: w/ boundary precision, dishExpander withMatch, negat
   });
 });
 
+describe('Round 5 targeted refinement: R4-1 query/candidate symmetry, R4-2 veggie soup/pho/bun safety, R4-3 priced/compound add-ons & w/o negation, Attacks D & E', () => {
+  it('R4-1 unit: keeps meat+veggie queries non-vegetarian while preserving unambiguous veg, mock-meat, and negated-protein veggie queries', () => {
+    const meatVeggieQueries = [
+      'chicken veggie stir fry',
+      'beef veggie bowl',
+      'shrimp veggie fried rice',
+      'veggie w/ teriyaki chicken',
+      'veggie with mongolian beef',
+      'veggie, corn & crab soup',
+      'Veggie, Crab & Corn Soup',
+    ];
+    for (const q of meatVeggieQueries) {
+      expect(
+        queryRequestsVegetarianOrVegan(q),
+        `queryRequestsVegetarianOrVegan(${q})`,
+      ).toBe(false);
+      const ev = evaluateDietaryMismatch({
+        rawQuery: q,
+        candidate: {
+          dishName: q,
+          restaurantName: 'Golden Wok',
+        },
+      });
+      expect(ev.queryWantsVegetarian, `eval.queryWantsVegetarian(${q})`).toBe(
+        false,
+      );
+      expect(ev.candidateContext.isVegetarian, `eval.candIsVeg(${q})`).toBe(
+        false,
+      );
+      expect(ev.alignment, `eval.alignment(${q})`).toBe('neutral');
+    }
+
+    // Modifier-only guard when rawQuery is empty
+    expect(queryRequestsVegetarianOrVegan('', ['chicken veggie'])).toBe(false);
+    expect(queryRequestsVegetarianOrVegan('', ['veggie'])).toBe(true);
+    expect(queryRequestsVegetarianOrVegan('', ['veggie crab'])).toBe(true);
+    expect(queryRequestsVegetarianOrVegan('', ['vegetarian chicken'])).toBe(
+      true,
+    );
+
+    // Positive veg, mock-meat, and negated-protein veggie queries remain true
+    const vegQueries = [
+      'veggie crab soup',
+      'veggie beef pho',
+      'veggie chicken',
+      'mock crab',
+      'vegetarian chicken pho',
+      'vegan beef bowl',
+      'meatless duck',
+      'meat-free wrap',
+      'veggie pho',
+      'veggie wrap',
+      'veggie & tofu pho',
+      'veggie pad thai (no fish sauce)',
+      'veggie pad thai (w/o fish sauce)',
+    ];
+    for (const q of vegQueries) {
+      const extracted = extractModifiersFromQuery(q);
+      expect(
+        queryRequestsVegetarianOrVegan(q, extracted.modifiers),
+        `positive veg query: ${q}`,
+      ).toBe(true);
+    }
+  });
+
+  it('R4-2 unit: rejects meat+veggie pho/soup/bun dishes while keeping meatless Veggie Pho/Soup/Bun and Veggie Crab Soup vegetarian', () => {
+    const meatVeggieDishCases: Array<{
+      label: string;
+      dishName: string;
+      description?: string;
+    }> = [
+      { label: 'Beef Veggie Pho', dishName: 'Beef Veggie Pho' },
+      { label: 'Chicken Veggie Soup', dishName: 'Chicken Veggie Soup' },
+      { label: 'Shrimp Veggie Soup', dishName: 'Shrimp Veggie Soup' },
+      { label: 'Pork Veggie Bun', dishName: 'Pork Veggie Bun' },
+      { label: 'Crab Veggie Soup', dishName: 'Crab Veggie Soup' },
+      { label: 'Veggie Soup with Chicken', dishName: 'Veggie Soup with Chicken' },
+      {
+        label: 'Chicken Teriyaki Bento + desc veggie soup',
+        dishName: 'Chicken Teriyaki Bento',
+        description: 'Served with steamed rice, house salad, and veggie soup',
+      },
+      {
+        label: 'Single-line Chicken Teriyaki Bento veggie soup',
+        dishName: 'Chicken Teriyaki Bento — served with rice, salad, veggie soup',
+      },
+      {
+        label: 'Beef Burger + desc veggie bun',
+        dishName: 'Beef Burger',
+        description: 'Angus beef patty on house-made veggie bun',
+      },
+    ];
+    for (const tc of meatVeggieDishCases) {
+      const ctx = detectVegetarianContext({
+        dishName: tc.dishName,
+        description: tc.description,
+        restaurantName: 'Saigon Grill',
+      });
+      expect(ctx.isVegetarian, `isVegetarian(${tc.label})`).toBe(false);
+      expect(ctx.isMockMeat, `isMockMeat(${tc.label})`).toBe(false);
+    }
+
+    for (const vegDish of [
+      'Veggie Pho',
+      'Veggie Soup',
+      'Veggie Bun',
+      'Veggie Pho (w/o beef broth)',
+    ]) {
+      const ctx = detectVegetarianContext({
+        dishName: vegDish,
+        restaurantName: 'Saigon Grill',
+      });
+      expect(ctx.isVegetarian, `meatless positive: ${vegDish}`).toBe(true);
+      expect(ctx.isMockMeat, `not mock-meat: ${vegDish}`).toBe(false);
+    }
+
+    const veggieCrab = detectVegetarianContext({
+      dishName: 'Veggie Crab Soup',
+      restaurantName: 'Saigon Grill',
+    });
+    expect(veggieCrab.isVegetarian).toBe(true);
+    expect(veggieCrab.isMockMeat).toBe(true);
+  });
+
+  it('R4-3 & Attack D unit: handles priced/compound add-ons, w/o negation, co-equal Optional: lists, mid-list choice-of, vegetarian broth available, and expanded negations', () => {
+    const vegPositives: Array<{
+      label: string;
+      dishName: string;
+      description?: string;
+    }> = [
+      {
+        label: 'priced comma add-ons',
+        dishName: 'Veggie Wrap',
+        description: 'Avocado and hummus (add chicken +$4, shrimp +$5)',
+      },
+      {
+        label: 'priced slash add-ons',
+        dishName: 'Veggie Pad Thai - $14 (Add Chicken $3 / Shrimp $4)',
+      },
+      {
+        label: 'priced Oxford-comma add-ons',
+        dishName: 'Veggie Fried Rice',
+        description: 'Wok tossed rice (Add Chicken +$3, Beef +$4, or Shrimp +$5)',
+      },
+      {
+        label: 'compound chashu pork add-on',
+        dishName: 'Veggie Ramen',
+        description: 'Mushroom miso broth (add chashu pork +$3)',
+      },
+      {
+        label: 'roast pork add-on',
+        dishName: 'Veggie Ramen (add roast pork +$3)',
+      },
+      {
+        label: 'bbq pork add-on',
+        dishName: 'Veggie Ramen (add bbq pork +$3)',
+      },
+      {
+        label: 'w/o fish sauce',
+        dishName: 'Veggie Pad Thai',
+        description: 'Tofu rice noodles (w/o fish sauce)',
+      },
+      {
+        label: 'w/o beef broth',
+        dishName: 'Veggie Pho (w/o beef broth)',
+      },
+      {
+        label: 'Optional grilled chicken add-on',
+        dishName: 'Veggie Wrap (Optional: grilled chicken +$4)',
+      },
+      {
+        label: 'Meat-Free Veggie Wrap',
+        dishName: 'Meat-Free Veggie Wrap',
+      },
+      {
+        label: 'Súp Măng Cua Chay preserved',
+        dishName: 'Súp Măng Cua Chay',
+      },
+    ];
+    for (const tc of vegPositives) {
+      expect(
+        detectVegetarianContext({
+          dishName: tc.dishName,
+          description: tc.description,
+          restaurantName: 'Bay Bistro',
+        }).isVegetarian,
+        `R4-3/D positive: ${tc.label}`,
+      ).toBe(true);
+    }
+
+    const nonVegNegatives: Array<{
+      label: string;
+      dishName: string;
+      description?: string;
+    }> = [
+      {
+        label: 'co-equal Optional: veggie list',
+        dishName: 'Optional: Chicken, Beef, or Veggie Stir Fry',
+      },
+      {
+        label: 'co-equal Optional: vegetarian list',
+        dishName: 'Optional: Chicken, Beef, or Vegetarian Stir Fry',
+      },
+      {
+        label: 'co-equal Optional: two-item list',
+        dishName: 'Optional: Chicken or Veggie Stir Fry',
+      },
+      {
+        label: 'mid-list choice of vegetarian',
+        dishName: 'Stir Fry — Choice of chicken, vegetarian, or beef',
+      },
+      {
+        label: 'multi-comma choice of vegetarian',
+        dishName: 'Stir Fry — Choice of chicken, beef, vegetarian, or pork',
+      },
+      {
+        label: 'vegetarian broth available',
+        dishName: 'Chicken Pho',
+        description:
+          'Shredded chicken noodle soup. Vegetarian broth available.',
+      },
+      {
+        label: 'not vegan or vegetarian friendly',
+        dishName: 'House Pho',
+        description:
+          'Warning: their pho is not vegan or vegetarian friendly',
+      },
+      {
+        label: 'not a vegetarian soup',
+        dishName: 'House Pho',
+        description: 'Note: this pho is not a vegetarian soup',
+      },
+      {
+        label: 'Non-chay crab soup',
+        dishName: 'Non-chay crab soup',
+      },
+      {
+        label: 'Vietnamese không chay',
+        dishName: 'Súp cua không chay',
+      },
+      {
+        label: 'meat-free option available',
+        dishName: 'Chicken Soup (meat-free option available)',
+      },
+    ];
+    for (const tc of nonVegNegatives) {
+      expect(
+        detectVegetarianContext({
+          dishName: tc.dishName,
+          description: tc.description,
+          restaurantName: 'Bay Bistro',
+        }).isVegetarian,
+        `R4-3/D negative: ${tc.label}`,
+      ).toBe(false);
+    }
+
+    expect(queryRequestsVegetarianOrVegan('Non-chay crab soup')).toBe(false);
+    expect(queryRequestsVegetarianOrVegan('Súp cua không chay')).toBe(false);
+    expect(extractModifiersFromQuery('crab soup non chay')).toMatchObject({
+      baseQuery: 'crab soup non chay',
+      modifiers: [],
+    });
+  });
+
+  it('R4-1 & R4-2 Tier 0 LocalMenuIndex E2E: confirms meat+veggie queries & Chicken Veggie Soup while rejecting Beef Veggie Pho on vegetarian pho', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-r5-tier0-'));
+    const dbPath = path.join(dir, 'index.sqlite');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL
+        );
+      `);
+
+      const addDish = (
+        rest: string,
+        raw: string,
+        canon: string,
+        desc: string,
+        vec: number[],
+      ) => {
+        let r = db
+          .prepare('SELECT id FROM restaurants WHERE name = ?')
+          .get(rest) as { id: number } | undefined;
+        if (!r) {
+          r = db
+            .prepare(
+              `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+               VALUES (?, '100 Story Rd', 'SAN JOSE', '95122', 37.3382, -121.8863, 'official_site') RETURNING id`,
+            )
+            .get(rest) as { id: number };
+        }
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, is_addon, source_url)
+             VALUES (?, ?, ?, ?, 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id, raw, canon, desc) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+           VALUES (?, ?, ?, '', ?, '', '')`,
+        ).run(d.id, raw, canon, desc);
+        const v = new Int8Array(vec);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+           VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+        ).run(
+          d.id,
+          `h-${d.id}`,
+          new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+          computeL2NormInt8(v),
+        );
+      };
+
+      addDish(
+        'Golden Wok',
+        'Chicken Veggie Stir Fry',
+        'Chicken Veggie Stir Fry',
+        'Wok-seared chicken breast with broccoli and carrots',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Golden Wok',
+        'Beef Veggie Bowl',
+        'Beef Veggie Bowl',
+        'Sliced beef and steamed vegetables over rice',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Golden Wok',
+        'Veggie w/ Teriyaki Chicken',
+        'Veggie w/ Teriyaki Chicken',
+        'Grilled teriyaki chicken with mixed vegetables',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Saigon Grill',
+        'Beef Veggie Pho',
+        'Beef Veggie Pho',
+        'Sliced rare beef and mixed vegetables in beef broth',
+        [0, 100, 0, 0],
+      );
+      addDish(
+        'Saigon Grill',
+        'Chicken Veggie Soup',
+        'Chicken Veggie Soup',
+        'Shredded chicken breast and seasonal vegetables in clear chicken broth',
+        [0, 0, 100, 0],
+      );
+    } finally {
+      db.close();
+    }
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const idx = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      embedQueryFn: async (text) => {
+        const lower = text.toLowerCase();
+        const vec = new Int8Array(
+          lower.includes('pho')
+            ? [0, 100, 0, 0]
+            : lower.includes('soup')
+              ? [0, 0, 100, 0]
+              : [100, 0, 0, 0],
+        );
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ rawQuery, candidates }) => {
+        const normQ = rawQuery.toLowerCase();
+        return {
+          verdicts: new Map(
+            candidates.map((c) => {
+              const normC = c.rawName.toLowerCase();
+              if (normQ === normC) return [c.dishId, 'exact' as const];
+              if (normQ.includes('pho') && normC.includes('pho')) {
+                return [c.dishId, 'exact' as const];
+              }
+              if (
+                normQ.includes('chicken soup') &&
+                normC.includes('chicken veggie soup')
+              ) {
+                return [c.dishId, 'exact' as const];
+              }
+              return [c.dishId, 'irrelevant' as const];
+            }),
+          ),
+          modelId: 'mock',
+          inputTokens: 0,
+          outputTokens: 0,
+          costUsd: 0,
+        };
+      },
+    });
+
+    try {
+      // R4-1: Meat+veggie queries return Golden Wok as confirmed_menu
+      for (const q of [
+        'chicken veggie stir fry',
+        'beef veggie bowl',
+        'veggie w/ teriyaki chicken',
+      ]) {
+        const res = await idx.searchLocalIndex({
+          query: q,
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 10,
+          refresh: true,
+          cache,
+        });
+        expect(
+          res.restaurants.map((r) => r.name),
+          `Tier 0 R4-1 query: ${q}`,
+        ).toEqual(['Golden Wok']);
+        expect(res.restaurants[0].matchTier).toBe('confirmed_menu');
+      }
+
+      // R4-2: "vegetarian pho" MUST reject "Beef Veggie Pho"
+      const vegPhoRes = await idx.searchLocalIndex({
+        query: 'vegetarian pho',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(vegPhoRes.restaurants).toEqual([]);
+
+      // R4-2: "chicken soup" MUST keep "Chicken Veggie Soup" as confirmed_menu (not demoted to similar_dish)
+      const chickenSoupRes = await idx.searchLocalIndex({
+        query: 'chicken soup',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(chickenSoupRes.restaurants.map((r) => r.name)).toEqual([
+        'Saigon Grill',
+      ]);
+      expect(chickenSoupRes.restaurants[0].matchTier).toBe('confirmed_menu');
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('R4-1, R4-2 & Attack E Live HTML + placesHydrator E2E: confirms meat+veggie HTML, rejects Beef Veggie Pho HTML, and preserves mixed veggie modifierMatch', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const originalFetch = globalThis.fetch;
+    const htmlByUrl = new Map<string, string>([
+      [
+        'https://93.184.216.34/golden-wok',
+        '<html><body><h1>Menu</h1><p>Chicken Veggie Stir Fry - $14.00</p><p>Beef Veggie Bowl - $15.00</p><p>Beef with Mixed Veggie - $15.50</p></body></html>',
+      ],
+      [
+        'https://93.184.216.34/saigon-grill',
+        '<html><body><h1>Menu</h1><p>Beef Veggie Pho - $15.00 Rare beef and mixed vegetables in beef broth</p></body></html>',
+      ],
+    ]);
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const html = htmlByUrl.get(url);
+        if (!html) return new Response('Not Found', { status: 404 });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const emptyGroundingBatchFn = async ({
+      candidates: cands,
+    }: {
+      candidates: Array<{ placeId: string }>;
+    }) => ({
+      matches: new Map(),
+      respondedPlaceIds: new Set(cands.map((c) => c.placeId)),
+      succeeded: true,
+    });
+
+    const baseCandidate = {
+      address: '100 Story Rd, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles: 1.0,
+      rating: 4.5,
+      ratingCount: 120,
+      priceLevel: '$$' as const,
+      isOpenNow: true,
+      todayHours: '10:00 AM – 9:00 PM',
+      googleMapsUri: 'https://maps.google.com/?q=test',
+      cuisineLabel: 'Asian',
+      reviews: [],
+    };
+
+    try {
+      const counters = { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 };
+
+      // R4-1 Live HTML: meat+veggie queries confirm
+      for (const q of ['chicken veggie stir fry', 'beef veggie bowl']) {
+        const exp = await expandDishQuery(q, cache, { skipLlm: true });
+        const res = await verifyCandidateWave({
+          candidates: [
+            {
+              ...baseCandidate,
+              placeId: `p-r5-${q.replace(/\W+/g, '-')}`,
+              name: 'Golden Wok',
+              websiteUri: 'https://93.184.216.34/golden-wok',
+            },
+          ],
+          expansion: exp.expansion,
+          cache,
+          refresh: true,
+          counters,
+          onResult: () => {},
+          onProgress: () => {},
+          verifyGroundingBatchFn: emptyGroundingBatchFn,
+        });
+        expect(res[0].evidence.tier, `live HTML R4-1: ${q}`).toBe(
+          'confirmed_menu',
+        );
+      }
+
+      // R4-2 Live HTML: "vegetarian pho" rejects "Beef Veggie Pho"
+      const vegPhoExp = await expandDishQuery('vegetarian pho', cache, {
+        skipLlm: true,
+      });
+      const vegPhoRes = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r5-saigon-grill',
+            name: 'Saigon Grill',
+            websiteUri: 'https://93.184.216.34/saigon-grill',
+          },
+        ],
+        expansion: vegPhoExp.expansion,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+      });
+      expect(vegPhoRes[0].evidence.tier).toBe('cuisine_only');
+
+      // Attack E: "Beef with Mixed Veggie" gets modifierMatch: true in both live verifier and placesHydrator
+      const mixedVeggieExp = await expandDishQuery('beef with mixed veggie', cache, {
+        skipLlm: true,
+      });
+      expect(mixedVeggieExp.expansion.modifiers).toContain('mixed veggie');
+      const mixedVeggieLive = await verifyCandidateWave({
+        candidates: [
+          {
+            ...baseCandidate,
+            placeId: 'p-r5-golden-wok-mixed-veggie',
+            name: 'Golden Wok',
+            websiteUri: 'https://93.184.216.34/golden-wok',
+          },
+        ],
+        expansion: mixedVeggieExp.expansion,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+      });
+      expect(mixedVeggieLive[0].evidence.tier).toBe('confirmed_menu');
+      expect(mixedVeggieLive[0].evidence.modifierMatch).toBe(true);
+
+      const hydrated = await hydrateLocalRestaurants(
+        [
+          {
+            shardId: 's1',
+            restaurantId: 2,
+            externalId: null,
+            name: 'Golden Wok',
+            address: '100 Story Rd',
+            city: 'SAN JOSE',
+            postalCode: '95122',
+            lat: 37.3382,
+            lng: -121.8863,
+            distanceMiles: 1.0,
+            phone: null,
+            websiteUrl: null,
+            sourceType: 'official_site',
+            matchTier: 'confirmed_menu',
+            relevanceScore: 10,
+            matchedDishes: [
+              {
+                dishId: 2,
+                name: 'Beef with Mixed Veggie',
+                canonicalName: 'Beef with Mixed Veggie',
+                nativeName: null,
+                category: 'Entrees',
+                description: 'Sliced tender beef stir-fried with mixed veggie',
+                dietaryTags: [],
+                price: '$15.50',
+                sourceUrl: null,
+                verdict: 'exact',
+              },
+            ],
+          },
+        ],
+        cache,
+        { skipNetwork: true, modifiers: ['mixed veggie'] },
+      );
+      expect(hydrated.restaurants[0].evidence.modifierMatch).toBe(true);
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      cache.close();
+    }
+  });
+
+  it('ReDoS timing sanity: Round 5 regexes stay linear on pathological repeated inputs', () => {
+    const pathological = [
+      'Veggie Wrap (' + 'add grilled chicken +$4, '.repeat(60) + 'tofu)',
+      'Optional: ' + 'chicken, beef, '.repeat(60) + 'or veggie stir fry',
+      'Choice of ' + 'chicken, '.repeat(60) + 'vegetarian, or beef',
+      'not ' + 'vegan or '.repeat(60) + 'vegetarian friendly',
+      'Veggie Pad Thai (' + 'w/o fish sauce, '.repeat(60) + 'shrimp paste)',
+    ];
+    const start = performance.now();
+    for (const text of pathological) {
+      detectVegetarianContext({ dishName: text, description: text });
+      queryRequestsVegetarianOrVegan(text);
+    }
+    const elapsedMs = performance.now() - start;
+    expect(elapsedMs).toBeLessThan(200);
+  });
+});
+
+
 

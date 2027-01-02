@@ -63,7 +63,7 @@ function hasModifierInText(
     }
     if (queryRequestsVegetarianOrVegan(m)) {
       if (vegContext.isVegetarian) return true;
-      if (nm !== 'veggie') return false;
+      if (!/\bveggies?\b/i.test(nm)) return false;
     }
     return norm.includes(nm);
   });

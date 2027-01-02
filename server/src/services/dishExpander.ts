@@ -388,7 +388,12 @@ export function extractModifiersFromQuery(rawQuery: string): {
     ) {
       const prefix = nfcWorking.slice(0, trailingChayMatch.index).trim();
       const normPrefix = normalizeText(prefix);
-      if (prefix && normPrefix && !CHAY_PROTECTED_PREFIXES.has(normPrefix)) {
+      if (
+        prefix &&
+        normPrefix &&
+        !CHAY_PROTECTED_PREFIXES.has(normPrefix) &&
+        !/\b(?:non|not|khong)$/i.test(normPrefix)
+      ) {
         modifiers.push('chay');
         working = prefix;
         continue;
