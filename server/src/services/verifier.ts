@@ -61,8 +61,9 @@ function hasModifierInText(
     ) {
       return false;
     }
-    if (vegContext.isVegetarian && queryRequestsVegetarianOrVegan(m)) {
-      return true;
+    if (queryRequestsVegetarianOrVegan(m)) {
+      if (vegContext.isVegetarian) return true;
+      if (nm !== 'veggie') return false;
     }
     return norm.includes(nm);
   });
@@ -803,11 +804,9 @@ export async function verifyCandidateWave(params: {
       // 3. Always scan free Places API review snippets if no exact menu confirmation yet
       // (even if 2B/2C found a similar_dish!)
       if (!exactEvidence && candidate.reviews.length > 0) {
-        const allReviews = candidate.reviews.map((r) => r.text).join('\n');
-        const reviewHits = findVariantMatchesInText(
-          allReviews,
-          expansion.variants,
-        );
+        const reviewHits = candidate.reviews
+          .flatMap((r) => findVariantMatchesInText(r.text, expansion.variants, 4))
+          .slice(0, 8);
         const isMultiDish = Boolean(
           expansion.selectedDishes && expansion.selectedDishes.length > 1,
         );

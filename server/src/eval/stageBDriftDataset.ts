@@ -19,7 +19,7 @@ export interface StageBDriftPair {
 }
 
 /**
- * 34 canonical (query, mode, dish) pairs used to detect silent Bedrock model drift
+ * 36 canonical (query, mode, dish) pairs used to detect silent Bedrock model drift
  * in the Stage B listwise classifier (including vegetarian/mock-meat context pairs).
  * Hard gate: agreement >= 90% AND zero `reject` -> `exact` flips.
  */
@@ -433,5 +433,36 @@ export const STAGE_B_DRIFT_PAIRS: StageBDriftPair[] = [
     isVegetarianContext: false,
     expectedVerdict: 'reject',
     rationale: 'Non-vegetarian real crab and chicken soup must be rejected for explicit chay query',
+  },
+  {
+    id: 'drift-veg-05',
+    query: 'vegan pho',
+    baseQuery: 'pho',
+    modifiers: ['vegan'],
+    mode: 'dish',
+    rawName: 'House Pho',
+    canonicalName: 'Pho',
+    category: 'Noodle Soups',
+    description: 'Traditional rice noodle soup with herbs',
+    restaurantName: 'Pho Saigon',
+    isVegetarianContext: false,
+    expectedVerdict: 'reject',
+    rationale: 'Unmarked pho at a non-vegetarian restaurant must be rejected for explicit vegan query',
+  },
+  {
+    id: 'drift-veg-06',
+    query: 'vegan pho',
+    baseQuery: 'pho',
+    modifiers: ['vegan'],
+    mode: 'dish',
+    rawName: 'Tofu & Veggie Pho',
+    canonicalName: 'Vegetarian Pho',
+    category: 'Noodle Soups',
+    description: 'Aromatic vegetable broth rice noodle soup with tofu and mushrooms',
+    restaurantName: 'Pho House',
+    dietaryTags: ['vegan'],
+    isVegetarianContext: true,
+    expectedVerdict: 'exact',
+    rationale: 'Explicit vegan/veggie pho matches vegan pho query as exact',
   },
 ];

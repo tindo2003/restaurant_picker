@@ -482,8 +482,9 @@ function buildLocalEvidence(
     ) {
       return false;
     }
-    if (queryRequestsVegetarianOrVegan(m) && isVegMatched) {
-      return true;
+    if (queryRequestsVegetarianOrVegan(m)) {
+      if (isVegMatched) return true;
+      if (nm !== 'veggie') return false;
     }
     return normCombined.includes(nm);
   });

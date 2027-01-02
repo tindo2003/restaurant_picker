@@ -2476,3 +2476,967 @@ describe('Round 3 regressions — mixed meat+veggie pipeline, verifier self-cont
   });
 });
 
+describe('Round 4 Bug R3-1: standalone veggie detection across descriptions, cache-hit shapes & live HTML/review pipeline', () => {
+  it('detects meatless veggie dishes across snippet-only, structured, and cache-hit shapes while rejecting meat combos, optional veg, plural veggies, and garnishes', () => {
+    // Snippet-only (dishName: null) AND structured (dishName set) positives
+    const positiveSnippets = [
+      'Veggie Wrap - $12.00 Fresh avocado, lettuce, cucumber, hummus',
+      'Veggie Stir Fry - $13.00 Broccoli, snap peas, tofu, garlic sauce',
+      'Veggie Sandwich - $11.50 Roasted peppers, hummus, greens',
+      'Veggie Bowl - $13.50 Brown rice, roasted seasonal vegetables, tahini',
+      'Veggie Vermicelli - $14.00 Rice vermicelli with crispy tofu and herbs',
+      'Veggie Bao - $8.00 Steamed bun with shiitake mushrooms and greens',
+      'Veggie Quesadilla - $12.00 Melted cheese, peppers, black beans',
+      'Veggie & Tofu Pho - $14.00 Aromatic herbal broth with rice noodles',
+      'Tofu & Veggie Pho - $14.00',
+      'Veggie Ramen - $15.00',
+      'Veggie Wrap - $12.00 Avocado, hummus (add chicken +$4)',
+      'Veggie Bowl (add tofu or grilled chicken +$4)',
+      'Veggie Pad Thai (no fish sauce, no shrimp)',
+    ];
+    for (const text of positiveSnippets) {
+      expect(
+        detectVegetarianContext({
+          dishName: null,
+          description: text,
+          restaurantName: 'Bay Cafe',
+        }).isVegetarian,
+        `snippet-only positive: ${text}`,
+      ).toBe(true);
+      expect(
+        detectVegetarianContext({
+          dishName: text,
+          restaurantName: 'Bay Cafe',
+        }).isVegetarian,
+        `title positive: ${text}`,
+      ).toBe(true);
+    }
+
+    // House veggie broth remains vegetarian
+    expect(
+      detectVegetarianContext({
+        dishName: 'House Pho',
+        description: 'Rice noodles in house veggie broth with tofu',
+        restaurantName: 'Pho House',
+      }).isVegetarian,
+    ).toBe(true);
+
+    // Cache-hit shapes (non-veg matchedItemName + 'Veggie ...' snippet)
+    for (const cachedShape of [
+      { dishName: 'wrap', description: 'Veggie Wrap - $12.00' },
+      { dishName: 'Phở', description: 'Veggie & Tofu Pho - $14.00' },
+      { dishName: 'Phở', description: 'Their Veggie & Tofu Pho is amazing!' },
+    ]) {
+      expect(
+        detectVegetarianContext({
+          ...cachedShape,
+          restaurantName: 'Bay Cafe',
+        }).isVegetarian,
+        `cache-hit shape: ${cachedShape.dishName} / ${cachedShape.description}`,
+      ).toBe(true);
+    }
+
+    // Meat-with-veggie negatives (both dishName: null and dishName set)
+    const meatWithVeggie = [
+      'Grilled Chicken with Veggie Slaw',
+      'Beef with Mixed Veggies',
+      'Crab & Veggie Soup',
+      'Veggie & Crab Soup',
+      'Veggie w/ Crab Soup',
+      'Chicken and Veggie Stir Fry',
+      'Chicken Veggie Stir Fry',
+      'Beef Veggie Bowl',
+    ];
+    for (const text of meatWithVeggie) {
+      expect(
+        detectVegetarianContext({
+          dishName: null,
+          description: text,
+          restaurantName: 'Harbor Grill',
+        }).isVegetarian,
+        `snippet-only meat+veggie negative: ${text}`,
+      ).toBe(false);
+      expect(
+        detectVegetarianContext({
+          dishName: text,
+          restaurantName: 'Harbor Grill',
+        }).isVegetarian,
+        `title meat+veggie negative: ${text}`,
+      ).toBe(false);
+    }
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'Grilled Chicken Sandwich',
+        description: 'Topped with house veggie slaw and garlic aioli',
+        restaurantName: 'Bay Cafe',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Chicken Teriyaki Bento',
+        description: 'Grilled chicken, rice, salad, and 2 veggie gyoza',
+        restaurantName: 'Tokyo Grill',
+      }).isVegetarian,
+    ).toBe(false);
+
+    // Optional-veg negatives (including leading-veggie Choice of ...)
+    for (const optText of [
+      'House Pho (veggie option available)',
+      'Choice of chicken or veggie',
+      'Choice of veggie, chicken, or beef',
+      'Choice of vegetarian, chicken, or beef',
+      'Súp Cua - vegetarian upon request',
+    ]) {
+      expect(
+        detectVegetarianContext({
+          dishName: null,
+          description: optText,
+          restaurantName: 'Saigon Grill',
+        }).isVegetarian,
+        `optional-veg negative: ${optText}`,
+      ).toBe(false);
+    }
+
+    // Unmarked, tonal, plural veggies, and side-accompaniment / garnish negatives
+    for (const negText of [
+      'House Pho - Traditional rice noodle soup with herbs',
+      'Cơm Cháy Kho Quẹt - Crispy scorched rice with pork cracklings',
+      'Fresh seasonal veggies, tofu, and rice noodles',
+      'Beef broth with fresh veggies',
+      'Served with steamed veggies',
+      'Sauteed veggies and tofu',
+    ]) {
+      expect(
+        detectVegetarianContext({
+          dishName: null,
+          description: negText,
+          restaurantName: 'Saigon Grill',
+        }).isVegetarian,
+        `unmarked/plural negative: ${negText}`,
+      ).toBe(false);
+    }
+
+    expect(
+      detectVegetarianContext({
+        dishName: 'House Pho',
+        description: 'Traditional rice noodle soup served with a veggie platter',
+        restaurantName: 'Pho Saigon',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'House Ramen',
+        description: 'Rich broth, scallions, veggie garnish',
+        restaurantName: 'Ramen House',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Combo #1',
+        description: 'House fried rice, includes a veggie spring roll',
+        restaurantName: 'Golden Wok',
+      }).isVegetarian,
+    ).toBe(false);
+  });
+
+  it('confirms genuine live HTML and review Veggie items on both cache miss and cache hit without cross-review bleed', async () => {
+    const cache = new DishCacheDb(':memory:', 60_000);
+    const makeCandidate = (
+      overrides: Partial<CandidatePlace> & { placeId: string; name: string },
+    ): CandidatePlace => ({
+      address: '100 Story Rd, San Jose, CA',
+      city: 'San Jose',
+      lat: 37.3382,
+      lng: -121.8863,
+      distanceMiles: 1.2,
+      rating: 4.5,
+      ratingCount: 200,
+      priceLevel: '$$',
+      isOpenNow: true,
+      todayHours: '10:00 AM – 9:00 PM',
+      websiteUri: null,
+      googleMapsUri: 'https://maps.google.com/?q=test',
+      cuisineLabel: 'Cafe',
+      reviews: [],
+      ...overrides,
+    });
+
+    const originalFetch = globalThis.fetch;
+    const htmlByUrl = new Map<string, string>([
+      [
+        'https://93.184.216.34/bay-cafe-veggie',
+        [
+          '<html><body><h1>Menu</h1>',
+          '<p>Veggie Wrap - $12.00 Fresh avocado, lettuce, cucumber, hummus</p>',
+          '<p>Veggie Stir Fry - $13.00 Seasonal vegetables and tofu</p>',
+          '<p>Veggie Sandwich - $11.50 Roasted peppers and hummus</p>',
+          '<p>Veggie Bowl - $13.50 Brown rice and roasted vegetables</p>',
+          '<p>Veggie Vermicelli - $14.00 Rice vermicelli with crispy tofu</p>',
+          '<p>Veggie Bao - $8.00 Steamed bun with shiitake mushrooms</p>',
+          '<p>Veggie Quesadilla - $12.00 Melted cheese and black beans</p>',
+          '<p>Veggie &amp; Tofu Pho - $14.00 Rice noodles in herbal broth</p>',
+          '</body></html>',
+        ].join(''),
+      ],
+      [
+        'https://93.184.216.34/meat-and-opt',
+        [
+          '<html><body><h1>Menu</h1>',
+          '<p>Grilled Chicken with Veggie Slaw Wrap - $15.00</p>',
+          '<p>House Pho (veggie option available) - $14.00</p>',
+          '<p>House Pho - $14.00 Traditional rice noodle soup with herbs</p>',
+          '</body></html>',
+        ].join(''),
+      ],
+    ]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: string | URL | Request) => {
+        const url =
+          typeof input === 'string'
+            ? input
+            : input instanceof URL
+              ? input.toString()
+              : input.url;
+        const html = htmlByUrl.get(url);
+        if (!html) return new Response('Not Found', { status: 404 });
+        return new Response(html, {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }),
+    );
+
+    const emptyGroundingBatchFn = async ({
+      candidates: cands,
+    }: {
+      candidates: Array<{ placeId: string }>;
+    }) => ({
+      matches: new Map(),
+      respondedPlaceIds: new Set(cands.map((c) => c.placeId)),
+      succeeded: true,
+    });
+
+    try {
+      const counters = { cacheHits: 0, bedrockCalls: 0, geminiGroundingCalls: 0 };
+
+      // Verify all 10 live HTML Veggie cases on BOTH cache miss AND subsequent cache hit!
+      const liveVeggieCases = [
+        { query: 'veggie wrap', expectModMatch: true },
+        { query: 'vegetarian wrap', expectModMatch: true },
+        { query: 'veggie stir fry', expectModMatch: true },
+        { query: 'vegetarian stir fry', expectModMatch: true },
+        { query: 'veggie sandwich', expectModMatch: true },
+        { query: 'veggie bowl', expectModMatch: true },
+        { query: 'veggie vermicelli', expectModMatch: true },
+        { query: 'veggie bao', expectModMatch: true },
+        { query: 'veggie quesadilla', expectModMatch: true },
+        { query: 'veggie & tofu pho', expectModMatch: false },
+      ];
+
+      for (const tc of liveVeggieCases) {
+        const exp = await expandDishQuery(tc.query, cache, { skipLlm: true });
+        const cand = makeCandidate({
+          placeId: `p-html-${tc.query.replace(/\W+/g, '-')}`,
+          name: 'Bay Cafe',
+          websiteUri: 'https://93.184.216.34/bay-cafe-veggie',
+        });
+
+        // Cache miss
+        const missRes = await verifyCandidateWave({
+          candidates: [cand],
+          expansion: exp.expansion,
+          cache,
+          refresh: false,
+          counters,
+          onResult: () => {},
+          onProgress: () => {},
+          verifyGroundingBatchFn: emptyGroundingBatchFn,
+        });
+        expect(missRes[0].evidence.tier, `cache miss: ${tc.query}`).toBe(
+          'confirmed_menu',
+        );
+        if (tc.expectModMatch) {
+          expect(
+            missRes[0].evidence.modifierMatch,
+            `modifierMatch miss: ${tc.query}`,
+          ).toBe(true);
+        }
+
+        // Subsequent cache hit (must NOT regress when matchedItemName is non-veg like 'wrap'/'pho')
+        const hitsBefore = counters.cacheHits;
+        const hitRes = await verifyCandidateWave({
+          candidates: [cand],
+          expansion: exp.expansion,
+          cache,
+          refresh: false,
+          counters,
+          onResult: () => {},
+          onProgress: () => {},
+          verifyGroundingBatchFn: emptyGroundingBatchFn,
+        });
+        expect(counters.cacheHits, `cache hit counter: ${tc.query}`).toBe(
+          hitsBefore + 1,
+        );
+        expect(hitRes[0].evidence.fromCache, `fromCache: ${tc.query}`).toBe(
+          true,
+        );
+        expect(hitRes[0].evidence.tier, `cache hit: ${tc.query}`).toBe(
+          'confirmed_menu',
+        );
+      }
+
+      // Reject meat-with-veggie slaw, optional veg, and unmarked pho
+      for (const rejectQuery of ['veggie wrap', 'vegan pho']) {
+        const exp = await expandDishQuery(rejectQuery, cache, { skipLlm: true });
+        const res = await verifyCandidateWave({
+          candidates: [
+            makeCandidate({
+              placeId: `p-reject-${rejectQuery.replace(/\W+/g, '-')}`,
+              name: 'Saigon Grill',
+              websiteUri: 'https://93.184.216.34/meat-and-opt',
+            }),
+          ],
+          expansion: exp.expansion,
+          cache,
+          refresh: true,
+          counters,
+          onResult: () => {},
+          onProgress: () => {},
+          verifyGroundingBatchFn: emptyGroundingBatchFn,
+        });
+        expect(res[0].evidence.tier, `reject live HTML: ${rejectQuery}`).toBe(
+          'cuisine_only',
+        );
+      }
+
+      // Review Step 3: cache miss AND cache hit for "Their Veggie & Tofu Pho is amazing!"
+      const vegPhoExp = await expandDishQuery('veggie & tofu pho', cache, {
+        skipLlm: true,
+      });
+      const reviewPhoCand = makeCandidate({
+        placeId: 'p-rev-veggie-tofu-pho',
+        name: 'Pho House',
+        reviews: [{ text: 'Their Veggie & Tofu Pho is amazing!' }],
+      });
+      const revPhoMiss = await verifyCandidateWave({
+        candidates: [reviewPhoCand],
+        expansion: vegPhoExp.expansion,
+        cache,
+        refresh: false,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+      });
+      expect(revPhoMiss[0].evidence.tier).toBe('mentioned');
+
+      const revHitsBefore = counters.cacheHits;
+      const revPhoHit = await verifyCandidateWave({
+        candidates: [reviewPhoCand],
+        expansion: vegPhoExp.expansion,
+        cache,
+        refresh: false,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+      });
+      expect(counters.cacheHits).toBe(revHitsBefore + 1);
+      expect(revPhoHit[0].evidence.tier).toBe('mentioned');
+
+      // Review Step 3: zero cross-review contamination when Reviewer 1 has a short veg review
+      // and Reviewer 2 mentions meat
+      const vegWrapExp = await expandDishQuery('veggie wrap', cache, {
+        skipLlm: true,
+      });
+      const crossReviewRes = await verifyCandidateWave({
+        candidates: [
+          makeCandidate({
+            placeId: 'p-rev-cross-bleed',
+            name: 'Corner Bistro',
+            reviews: [
+              { text: 'I loved their Veggie Wrap!' },
+              { text: 'Best beef pho in town!' },
+            ],
+          }),
+        ],
+        expansion: vegWrapExp.expansion,
+        cache,
+        refresh: true,
+        counters,
+        onResult: () => {},
+        onProgress: () => {},
+        verifyGroundingBatchFn: emptyGroundingBatchFn,
+      });
+      expect(crossReviewRes[0].evidence.tier).toBe('mentioned');
+      expect(crossReviewRes[0].evidence.snippet).not.toContain('beef');
+    } finally {
+      vi.stubGlobal('fetch', originalFetch);
+      cache.close();
+    }
+  });
+});
+
+describe('Round 4 Bug R3-2: Tier 0 applyDietaryGuard fail-closed, cache safety, order-independent selectedDishes & Stage B prompt', () => {
+  it('fails closed on unmarked non-veg dishes for explicit veg/vegan queries, guards stale warm cache, handles heterogeneous selectedDishes order-independently, and guards veg vibes', async () => {
+    expect(STAGE_B_RUBRIC_VERSION).toBe('rubricv3');
+
+    const { userPrompt } = buildStageBPrompt({
+      rawQuery: 'vegan pho',
+      baseQuery: 'pho',
+      modifiers: ['vegan'],
+      mode: 'dish',
+      candidates: [
+        {
+          id: '1',
+          signatureHash: 'sig-1',
+          rawName: 'House Pho',
+          canonicalName: 'Pho',
+          restaurantName: 'Pho Saigon',
+          isVegetarianContext: false,
+        },
+      ],
+    });
+    expect(userPrompt).toContain('unmarked dishes at non-vegetarian restaurants');
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dishmap-r4-guard-'));
+    const dbPath = path.join(dir, 'menus.db');
+    const db = new DatabaseSync(dbPath);
+    try {
+      db.exec(`
+        CREATE TABLE restaurants (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT NOT NULL, address TEXT NOT NULL DEFAULT '', city TEXT NOT NULL DEFAULT 'SAN JOSE',
+          postal_code TEXT NOT NULL DEFAULT '', lat REAL, lng REAL, phone TEXT, website_url TEXT, source_type TEXT
+        );
+        CREATE TABLE dishes (
+          id INTEGER PRIMARY KEY AUTOINCREMENT, restaurant_id INTEGER NOT NULL,
+          raw_name TEXT NOT NULL, canonical_name TEXT NOT NULL, native_name TEXT,
+          category TEXT, description TEXT, price_raw TEXT, price_min_cents INTEGER,
+          is_addon INTEGER NOT NULL DEFAULT 0, flavor_tags TEXT NOT NULL DEFAULT '[]',
+          dietary_tags TEXT NOT NULL DEFAULT '[]', source_url TEXT NOT NULL
+        );
+        CREATE VIRTUAL TABLE dishes_fts USING fts5(
+          raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags,
+          content='dishes', content_rowid='id', tokenize='unicode61 remove_diacritics 2'
+        );
+        CREATE TABLE dish_embeddings (
+          dish_id INTEGER PRIMARY KEY, model_id TEXT NOT NULL, dims INTEGER NOT NULL,
+          text_hash TEXT NOT NULL, vector_i8 BLOB NOT NULL, l2_norm REAL NOT NULL
+        );
+      `);
+      const addDish = (
+        rest: string,
+        raw: string,
+        canon: string,
+        desc: string,
+        vec: number[],
+      ) => {
+        let r = db
+          .prepare('SELECT id FROM restaurants WHERE name = ?')
+          .get(rest) as { id: number } | undefined;
+        if (!r) {
+          r = db
+            .prepare(
+              `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
+               VALUES (?, '100 Story Rd', 'SAN JOSE', '95122', 37.3382, -121.8863, 'official_site') RETURNING id`,
+            )
+            .get(rest) as { id: number };
+        }
+        const d = db
+          .prepare(
+            `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, description, is_addon, source_url)
+             VALUES (?, ?, ?, ?, 0, 'https://example.com') RETURNING id`,
+          )
+          .get(r.id, raw, canon, desc) as { id: number };
+        db.prepare(
+          `INSERT INTO dishes_fts (rowid, raw_name, canonical_name, native_name, description, flavor_tags, dietary_tags)
+           VALUES (?, ?, ?, '', ?, '', '')`,
+        ).run(d.id, raw, canon, desc);
+        const v = new Int8Array(vec);
+        db.prepare(
+          `INSERT INTO dish_embeddings (dish_id, model_id, dims, text_hash, vector_i8, l2_norm)
+           VALUES (?, 'cohere.embed-multilingual-v3', 4, ?, ?, ?)`,
+        ).run(
+          d.id,
+          `h-${d.id}`,
+          new Uint8Array(v.buffer, v.byteOffset, v.byteLength),
+          computeL2NormInt8(v),
+        );
+      };
+
+      addDish(
+        'Pho Saigon',
+        'House Pho',
+        'Pho',
+        'Traditional rice noodle soup with herbs',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Pho House',
+        'Tofu & Veggie Pho',
+        'Vegetarian Pho',
+        'Vegetable broth rice noodle soup with tofu',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'DiLac Vegetarian Cuisine',
+        'House Pho',
+        'Pho',
+        'Traditional rice noodle soup with herbs',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Ramen Nagi',
+        'Original Butao Ramen',
+        'Ramen',
+        'Signature house ramen with noodles and green onion',
+        [0, 100, 0, 0],
+      );
+      addDish(
+        'Pho & Hue Kitchen',
+        'House Pho',
+        'Pho',
+        'Traditional rice noodle soup with herbs',
+        [100, 0, 0, 0],
+      );
+      addDish(
+        'Pho & Hue Kitchen',
+        'Bánh Bèo Chén',
+        'Bánh Bèo',
+        'Steamed rice cakes with crispy shallots',
+        [0, 0, 100, 0],
+      );
+    } finally {
+      db.close();
+    }
+
+    const phoSaigonSig = computeDishSignatureHash({
+      rawName: 'House Pho',
+      canonicalName: 'Pho',
+      description: 'Traditional rice noodle soup with herbs',
+      isVegetarianRestaurant: false,
+    });
+    const phoHouseSig = computeDishSignatureHash({
+      rawName: 'Tofu & Veggie Pho',
+      canonicalName: 'Vegetarian Pho',
+      description: 'Vegetable broth rice noodle soup with tofu',
+      isVegetarianRestaurant: false,
+    });
+
+    const cache = new DishCacheDb(':memory:', 60_000);
+    let stageBReturnVerdict: 'exact' | 'similar' = 'exact';
+    let stageBCallCount = 0;
+
+    const idx = new LocalMenuIndex({
+      dbPath,
+      minCoverageRestaurants: 1,
+      hydeFn: async () => ({
+        hydeText: 'warm comforting vegan herbal noodle broth',
+        canonicalTitle: 'vegan noodle soup',
+      }),
+      embedQueryFn: async (text) => {
+        const lower = text.toLowerCase();
+        const vec = new Int8Array(
+          lower.includes('ramen')
+            ? [0, 100, 0, 0]
+            : lower.includes('bèo') || lower.includes('beo')
+              ? [0, 0, 100, 0]
+              : [100, 0, 0, 0],
+        );
+        return { vector: vec, l2Norm: computeL2NormInt8(vec) };
+      },
+      stageBClassifyFn: async ({ rawQuery, candidates }) => {
+        stageBCallCount += 1;
+        const lowerQ = rawQuery.toLowerCase();
+        return {
+          verdicts: new Map(
+            candidates.map((c) => {
+              if (
+                lowerQ.includes('ramen') &&
+                !c.rawName.toLowerCase().includes('ramen')
+              ) {
+                return [c.signatureHash, 'reject' as const];
+              }
+              return [c.signatureHash, stageBReturnVerdict];
+            }),
+          ),
+          modelId: 'test-permissive-stage-b',
+        };
+      },
+    });
+
+    try {
+      // 1a. Single-dish "vegan pho" when permissive Stage B returns 'exact'
+      const veganPhoExact = await idx.searchLocalIndex({
+        query: 'vegan pho',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        cache,
+      });
+      const exactNames = veganPhoExact.restaurants.map((r) => r.name);
+      expect(exactNames).not.toContain('Pho Saigon');
+      expect(exactNames).not.toContain('Pho & Hue Kitchen');
+      expect(exactNames).toContain('Pho House');
+      expect(exactNames).toContain('DiLac Vegetarian Cuisine');
+      expect(
+        veganPhoExact.restaurants.every((r) => r.matchTier === 'confirmed_menu'),
+      ).toBe(true);
+
+      // Persisted SQLite verdict for Pho Saigon MUST be 'reject' (not 'exact')
+      const persisted = await cache.getStageBVerdicts(
+        `${STAGE_B_RUBRIC_VERSION} veg vegan pho`,
+        'dish',
+        [phoSaigonSig],
+        60_000,
+      );
+      expect(persisted.get(phoSaigonSig)?.verdict).toBe('reject');
+
+      // 1b. Single-dish "vegan pho" when permissive Stage B returns 'similar'
+      stageBReturnVerdict = 'similar';
+      const veganPhoSimilar = await idx.searchLocalIndex({
+        query: 'vegan pho',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(veganPhoSimilar.restaurants.map((r) => r.name)).not.toContain(
+        'Pho Saigon',
+      );
+      stageBReturnVerdict = 'exact';
+
+      // 1c. Single-dish "vegetarian ramen" excludes unmarked Ramen Nagi
+      const vegRamen = await idx.searchLocalIndex({
+        query: 'vegetarian ramen',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        cache,
+      });
+      expect(vegRamen.restaurants).toHaveLength(0);
+
+      // 2. Pre-seeded stale warm SQLite cache ('exact' for Pho Saigon) MUST still be guarded on read
+      const staleCache = new DishCacheDb(':memory:', 60_000);
+      const dilacSig = computeDishSignatureHash({
+        rawName: 'House Pho',
+        canonicalName: 'Pho',
+        description: 'Traditional rice noodle soup with herbs',
+        isVegetarianRestaurant: true,
+      });
+      await staleCache.setStageBVerdicts(
+        `${STAGE_B_RUBRIC_VERSION} veg vegan pho`,
+        'dish',
+        [
+          { dishSignatureHash: phoSaigonSig, verdict: 'exact', modelId: 'stale' },
+          { dishSignatureHash: phoHouseSig, verdict: 'exact', modelId: 'stale' },
+          { dishSignatureHash: dilacSig, verdict: 'exact', modelId: 'stale' },
+        ],
+      );
+      let staleSpyCalls = 0;
+      const staleIdx = new LocalMenuIndex({
+        dbPath,
+        minCoverageRestaurants: 1,
+        hydeFn: async () => null,
+        embedQueryFn: async () => null,
+        stageBClassifyFn: async ({ candidates }) => {
+          staleSpyCalls += 1;
+          return {
+            verdicts: new Map(
+              candidates.map((c) => [c.signatureHash, 'exact' as const]),
+            ),
+            modelId: 'should-not-be-called',
+          };
+        },
+      });
+      try {
+        const warmRes = await staleIdx.searchLocalIndex({
+          query: 'vegan pho',
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 10,
+          refresh: false,
+          cache: staleCache,
+        });
+        expect(staleSpyCalls).toBe(0);
+        expect(warmRes.stageBCacheHits).toBeGreaterThanOrEqual(2);
+        expect(warmRes.restaurants.map((r) => r.name)).not.toContain('Pho Saigon');
+        expect(warmRes.restaurants.map((r) => r.name)).toContain('Pho House');
+      } finally {
+        staleIdx.close();
+        staleCache.close();
+      }
+
+      // 3a. Heterogeneous selectedDishes in BOTH orders
+      for (const dishOrder of [
+        ['vegan pho', 'bánh bèo'],
+        ['bánh bèo', 'vegan pho'],
+      ]) {
+        const multiRes = await idx.searchLocalIndex({
+          query: 'vietnamese meal',
+          dishes: dishOrder,
+          lat: 37.3382,
+          lng: -121.8863,
+          radiusMiles: 10,
+          refresh: true,
+          cache,
+        });
+        expect(
+          multiRes.restaurants.map((r) => r.name),
+          `order ${dishOrder.join(',')}`,
+        ).not.toContain('Pho Saigon');
+        const phoHue = multiRes.restaurants.find(
+          (r) => r.name === 'Pho & Hue Kitchen',
+        );
+        expect(phoHue?.matchTier).toBe('confirmed_menu');
+        expect(phoHue?.matchedDishes.map((d) => d.name)).toContain('Bánh Bèo Chén');
+        expect(phoHue?.matchedDishes.map((d) => d.name)).not.toContain('House Pho');
+        const phoHouse = multiRes.restaurants.find((r) => r.name === 'Pho House');
+        expect(phoHouse?.matchTier).toBe('confirmed_menu');
+      }
+
+      // 3b. Order-independent tie-breaking for ['vegan pho', 'pho'] vs ['pho', 'vegan pho']
+      const orderA = await idx.searchLocalIndex({
+        query: 'pho options',
+        dishes: ['vegan pho', 'pho'],
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      const orderB = await idx.searchLocalIndex({
+        query: 'pho options',
+        dishes: ['pho', 'vegan pho'],
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(orderA.restaurants.map((r) => r.name)).toContain('Pho Saigon');
+      expect(orderB.restaurants.map((r) => r.name)).toContain('Pho Saigon');
+
+      // 4. Vegetarian vibe query fails closed on unmarked House Pho while confirming Tofu & Veggie Pho
+      const vegVibeRes = await idx.searchLocalIndex({
+        query: 'something warm and vegan for a rainy day',
+        lat: 37.3382,
+        lng: -121.8863,
+        radiusMiles: 10,
+        refresh: true,
+        cache,
+      });
+      expect(vegVibeRes.isVibeQuery).toBe(true);
+      expect(vegVibeRes.restaurants.map((r) => r.name)).not.toContain(
+        'Pho Saigon',
+      );
+      expect(vegVibeRes.restaurants.map((r) => r.name)).toContain('Pho House');
+      expect(stageBCallCount).toBeGreaterThan(0);
+    } finally {
+      idx.close();
+      cache.close();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Round 4 Bug R3-3: w/ boundary precision, dishExpander withMatch, negated/excluded veg & modifierMatch safety', () => {
+  it('handles Veggie w/ <protein>, comma lists, BBQ/Roast adjectives, negated/excluded veg, optional style, and diacritic-safe tags', async () => {
+    // Mixed meat + veggie matrix MUST return false for both detectVegetarianContext and queryRequestsVegetarianOrVegan
+    for (const nonVeg of [
+      'Veggie w/ Crab Soup',
+      'Veggie w/ Shrimp',
+      'Veggie w/ Beef',
+      'Veggie w/Crab Soup',
+      'Veggie with Crab Soup',
+      'Veggie & Crab Soup',
+      'Veggie / Crab Soup',
+      'Veggie + Crab Soup',
+      'Crab w/ Veggie Soup',
+      'Crab w/Veggie Soup',
+      'Veggie w/ BBQ Pork',
+      'Veggie w/ Roast Duck',
+      'Veggie, Crab & Corn Soup',
+    ]) {
+      expect(
+        detectVegetarianContext({
+          dishName: nonVeg,
+          restaurantName: 'Harbor Seafood',
+        }).isVegetarian,
+        `detectVegetarianContext(${nonVeg})`,
+      ).toBe(false);
+      expect(
+        queryRequestsVegetarianOrVegan(nonVeg),
+        `queryRequestsVegetarianOrVegan(${nonVeg})`,
+      ).toBe(false);
+    }
+
+    // Genuine meatless & mock-meat compounds remain true
+    for (const veg of [
+      'Veggie, Tofu & Mushroom Soup',
+      'Veggie & Tofu Pho',
+      'Veggie w/ Tofu',
+      'Veggie Crab Soup',
+      'Crab Soup / Veggie Crab Soup',
+      'Noodles with Veggie-Crab',
+    ]) {
+      expect(
+        detectVegetarianContext({
+          dishName: veg,
+          restaurantName: 'Saigon Grill',
+        }).isVegetarian,
+        `veg positive: ${veg}`,
+      ).toBe(true);
+    }
+
+    // extractModifiersFromQuery keeps veggie-prefix meat queries intact
+    expect(extractModifiersFromQuery('veggie w/ crab soup')).toMatchObject({
+      baseQuery: 'veggie w/ crab soup',
+      modifiers: [],
+    });
+    expect(extractModifiersFromQuery('veggie w/ shrimp')).toMatchObject({
+      baseQuery: 'veggie w/ shrimp',
+      modifiers: [],
+    });
+    expect(extractModifiersFromQuery('veggie with crab soup')).toMatchObject({
+      baseQuery: 'veggie with crab soup',
+      modifiers: [],
+    });
+    expect(extractModifiersFromQuery('spicy veggie w/ crab soup')).toMatchObject({
+      baseQuery: 'veggie w/ crab soup',
+      modifiers: ['spicy'],
+    });
+    expect(extractModifiersFromQuery('veggie pho')).toMatchObject({
+      baseQuery: 'pho',
+      modifiers: ['veggie'],
+    });
+    expect(extractModifiersFromQuery('veggie wrap')).toMatchObject({
+      baseQuery: 'wrap',
+      modifiers: ['veggie'],
+    });
+    expect(extractModifiersFromQuery('veggie & tofu pho')).toMatchObject({
+      baseQuery: 'veggie & tofu pho',
+      modifiers: [],
+    });
+    expect(extractModifiersFromQuery('crab soup with veggie')).toMatchObject({
+      baseQuery: 'crab soup',
+      modifiers: ['veggie'],
+    });
+    expect(extractModifiersFromQuery('veggie pho with tofu')).toMatchObject({
+      baseQuery: 'pho',
+      modifiers: ['tofu', 'veggie'],
+    });
+    expect(extractModifiersFromQuery('non vegetarian crab soup')).toMatchObject({
+      baseQuery: 'non vegetarian crab soup',
+      modifiers: [],
+    });
+    expect(queryRequestsVegetarianOrVegan('non vegetarian crab soup')).toBe(false);
+
+    // Negated / excluded vegetarian & optional style traps
+    expect(
+      detectVegetarianContext({
+        dishName: 'Non-Vegetarian Thali',
+        restaurantName: 'Curry House',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Butter Chicken',
+        category: 'Non-Vegetarian Entrees',
+        dietaryTags: ['non-vegetarian'],
+        restaurantName: 'Curry House',
+      }).isVegetarian,
+    ).toBe(false);
+
+    for (const excludedVeg of [
+      'Chicken Pho (no veggie)',
+      'Beef Pho without Veggie',
+      'Beef w/o Veggie',
+      'pho no veggie',
+      'House Pho (no veggie broth)',
+      'pho without veggie broth',
+    ]) {
+      expect(
+        detectVegetarianContext({
+          dishName: excludedVeg,
+          restaurantName: 'Pho Saigon',
+        }).isVegetarian,
+        `excluded veg context: ${excludedVeg}`,
+      ).toBe(false);
+      expect(
+        queryRequestsVegetarianOrVegan(excludedVeg),
+        `excluded veg query: ${excludedVeg}`,
+      ).toBe(false);
+    }
+
+    // "no meat" / "without meat" remain vegetarian queries
+    expect(queryRequestsVegetarianOrVegan('pho no meat')).toBe(true);
+    expect(queryRequestsVegetarianOrVegan('pho without meat')).toBe(true);
+
+    // Optional "Veggie style available" and diacritic-safe tag check
+    expect(
+      detectVegetarianContext({
+        dishName: 'Crab Soup (Veggie style available)',
+        restaurantName: 'Harbor Seafood',
+      }).isVegetarian,
+    ).toBe(false);
+    expect(
+      detectVegetarianContext({
+        dishName: 'Crispy Rice',
+        dietaryTags: ['cơm cháy'],
+        restaurantName: 'Saigon Street Eats',
+      }).isVegetarian,
+    ).toBe(false);
+
+    // placesHydrator short-circuits unambiguous dietary modifiers on tonal / optional non-veg dishes
+    const cache = new DishCacheDb(':memory:', 60_000);
+    try {
+      const hydrated = await hydrateLocalRestaurants(
+        [
+          {
+            shardId: 's1',
+            restaurantId: 1,
+            externalId: null,
+            name: 'Saigon Street Eats',
+            address: '100 Story Rd',
+            city: 'SAN JOSE',
+            postalCode: '95122',
+            lat: 37.3382,
+            lng: -121.8863,
+            distanceMiles: 1.0,
+            phone: null,
+            websiteUrl: null,
+            sourceType: 'official_site',
+            matchTier: 'confirmed_menu',
+            relevanceScore: 10,
+            matchedDishes: [
+              {
+                dishId: 1,
+                name: 'Cơm Cháy Chà Bông',
+                canonicalName: 'Crispy Rice',
+                nativeName: 'Cơm Cháy Chà Bông',
+                category: 'Appetizers',
+                description: 'Crispy scorched rice (vegetarian option available)',
+                dietaryTags: [],
+                price: '$14.00',
+                sourceUrl: null,
+                verdict: 'exact',
+              },
+            ],
+          },
+        ],
+        cache,
+        { skipNetwork: true, modifiers: ['chay', 'vegetarian'] },
+      );
+      expect(hydrated.restaurants[0].evidence.modifierMatch).toBe(false);
+    } finally {
+      cache.close();
+    }
+  });
+});
+
+

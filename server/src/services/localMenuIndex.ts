@@ -401,7 +401,7 @@ const MAX_LRU_ENTRIES = 256;
 const MAX_STAGE_B_LRU_ENTRIES = 2048;
 const STAGE_B_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const STAGE_B_MAX_SIGNATURES = 40;
-export const STAGE_B_RUBRIC_VERSION = 'rubricv2';
+export const STAGE_B_RUBRIC_VERSION = 'rubricv3';
 const NON_FOOD_HYDE_SENTINEL = '__NON_FOOD__';
 
 interface RawJoinedDishRow {
@@ -2025,8 +2025,10 @@ export class LocalMenuIndex {
             .join(' | '),
         )
       : normalizeText(hoursStrippedQuery);
-    const stageBQueryWantsVeg =
-      !isVibe && queryRequestsVegetarianOrVegan(stageBRawQuery, stageBModifiers);
+    const stageBQueryWantsVeg = queryRequestsVegetarianOrVegan(
+      stageBRawQuery,
+      stageBModifiers,
+    );
     const stageBQueryKey = baseStageBQueryKey
       ? hasSelectedDishes
         ? `${STAGE_B_RUBRIC_VERSION} multi ${baseStageBQueryKey}`
@@ -2044,6 +2046,22 @@ export class LocalMenuIndex {
         case 'non_veg_for_veg_query':
           return 3;
       }
+    };
+
+    const isUnconfirmedVegMismatch = (
+      evaluation: DietaryMismatchEvaluation,
+    ): boolean =>
+      evaluation.alignment === 'non_veg_for_veg_query' ||
+      (evaluation.queryWantsVegetarian &&
+        !evaluation.candidateContext.isVegetarian);
+
+    const evaluationPriority = (
+      evaluation: DietaryMismatchEvaluation,
+    ): number => {
+      if (evaluation.alignment === 'veg_match_for_veg_query') return 0;
+      if (isUnconfirmedVegMismatch(evaluation)) return 3;
+      if (evaluation.alignment === 'veg_substitute_for_meat_query') return 2;
+      return 1;
     };
 
     const selectedDishProfiles =
@@ -2160,7 +2178,7 @@ export class LocalMenuIndex {
         });
         if (
           !bestEval ||
-          alignmentPriority(ev.alignment) < alignmentPriority(bestEval.alignment)
+          evaluationPriority(ev) < evaluationPriority(bestEval)
         ) {
           bestEval = ev;
         }
@@ -2170,13 +2188,16 @@ export class LocalMenuIndex {
 
     const applyDietaryGuard = (
       verdict: StageBVerdict,
-      alignment: DietaryAlignment,
+      evaluation: DietaryMismatchEvaluation,
     ): StageBVerdict => {
-      if (alignment === 'veg_substitute_for_meat_query' && verdict === 'exact') {
+      if (
+        evaluation.alignment === 'veg_substitute_for_meat_query' &&
+        verdict === 'exact'
+      ) {
         return 'similar';
       }
       if (
-        alignment === 'non_veg_for_veg_query' &&
+        isUnconfirmedVegMismatch(evaluation) &&
         (verdict === 'exact' || verdict === 'similar')
       ) {
         return 'reject';
@@ -2184,7 +2205,7 @@ export class LocalMenuIndex {
       return verdict;
     };
 
-    const sigAlignmentMap = new Map<string, DietaryAlignment>();
+    const sigEvalMap = new Map<string, DietaryMismatchEvaluation>();
     for (const [sigHash, cand] of signatureCandidates.entries()) {
       const evaluation = evaluateCandidateDietary({
         dishName: cand.rawName,
@@ -2195,7 +2216,7 @@ export class LocalMenuIndex {
         dietaryTags: cand.dietaryTags,
         restaurantName: cand.restaurantName,
       });
-      sigAlignmentMap.set(sigHash, evaluation.alignment);
+      sigEvalMap.set(sigHash, evaluation);
     }
 
     const verdictBySig = new Map<string, StageBVerdict>();
@@ -2215,7 +2236,11 @@ export class LocalMenuIndex {
           const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
           const hit = this.getStageBFromLru(lruKey);
           if (hit) {
-            verdictBySig.set(sigHash, hit);
+            const sigEval = sigEvalMap.get(sigHash);
+            verdictBySig.set(
+              sigHash,
+              sigEval ? applyDietaryGuard(hit, sigEval) : hit,
+            );
             stageBCacheHits += 1;
             recordCacheLookup('stage_b_verdicts', true);
           } else {
@@ -2231,11 +2256,15 @@ export class LocalMenuIndex {
             STAGE_B_CACHE_TTL_MS,
           );
           for (const [sigHash, cached] of dbHits.entries()) {
-            verdictBySig.set(sigHash, cached.verdict);
+            const sigEval = sigEvalMap.get(sigHash);
+            const guardedVerdict = sigEval
+              ? applyDietaryGuard(cached.verdict, sigEval)
+              : cached.verdict;
+            verdictBySig.set(sigHash, guardedVerdict);
             stageBCacheHits += 1;
             const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
             this.setStageBInLru(lruKey, {
-              verdict: cached.verdict,
+              verdict: guardedVerdict,
               createdAt: cached.createdAt,
             });
           }
@@ -2294,10 +2323,10 @@ export class LocalMenuIndex {
           }> = [];
           for (const [sigHash, rawVerdict] of stageBRes.verdicts.entries()) {
             if (!signatureCandidates.has(sigHash)) continue;
-            const verdict = applyDietaryGuard(
-              rawVerdict,
-              sigAlignmentMap.get(sigHash) ?? 'neutral',
-            );
+            const sigEval = sigEvalMap.get(sigHash);
+            const verdict = sigEval
+              ? applyDietaryGuard(rawVerdict, sigEval)
+              : rawVerdict;
             verdictBySig.set(sigHash, verdict);
             appliedCount += 1;
             const lruKey = `${stageBMode}::${stageBQueryKey}::${sigHash}`;
@@ -2409,7 +2438,7 @@ export class LocalMenuIndex {
         : canRescueStrictAnd
           ? 'exact'
           : 'reject';
-      const verdict = applyDietaryGuard(rawVerdict, dietaryEval.alignment);
+      const verdict = applyDietaryGuard(rawVerdict, dietaryEval);
       if (verdict === 'exact' || verdict === 'similar') {
         classifiedDishes.push({
           ...item,

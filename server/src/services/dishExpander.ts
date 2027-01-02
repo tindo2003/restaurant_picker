@@ -323,9 +323,17 @@ export function extractModifiersFromQuery(rawQuery: string): {
 
     const withMatch = working.match(/\b(?:with|w\/)\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
     if (withMatch && withMatch[1] && (withMatch.index ?? 0) > 0) {
-      modifiers.push(withMatch[1].trim());
-      working = working.slice(0, withMatch.index).trim();
-      continue;
+      const prefix = working.slice(0, withMatch.index).trim();
+      if (
+        prefix &&
+        !/^(?:(?:spicy|crispy|fresh|mixed|steamed|sauteed|sautéed|stir[\s-]?fried|seasonal|grilled|roasted|assorted|garden)\s+)*veggies?$/i.test(
+          prefix,
+        )
+      ) {
+        modifiers.push(withMatch[1].trim());
+        working = prefix;
+        continue;
+      }
     }
 
     const noMatch = working.match(/\bno\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
@@ -343,7 +351,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   }
 
   const leadingModRegex =
-    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|\b(?:and|with|w\/?)\b))|plant[\s-]based|meatless|gluten[\s-]free|halal|authentic)\s+/i;
+    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|,|\b(?:and|with|w)\b|\bw\/))|plant[\s-]based|meatless|gluten[\s-]free|halal|authentic)\s+/i;
   for (let pass = 0; pass < 2; pass++) {
     const leadingMatch = working.match(leadingModRegex);
     if (leadingMatch && leadingMatch[1]) {
@@ -363,7 +371,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
     );
     if (trailingEngMatch && trailingEngMatch[1] && (trailingEngMatch.index ?? 0) > 0) {
       const prefix = working.slice(0, trailingEngMatch.index).trim();
-      if (prefix) {
+      if (prefix && !/\b(?:non|not)$/i.test(prefix)) {
         modifiers.push(trailingEngMatch[1].toLowerCase().replace(/\s+/g, '-'));
         working = prefix;
         continue;
@@ -391,12 +399,16 @@ export function extractModifiersFromQuery(rawQuery: string): {
   }
 
   // Detect mid-query dietary modifiers (e.g. "vietnamese vegetarian crab soup")
+  // while ignoring negated phrases like "non vegetarian crab soup" or "not vegan ramen".
   const midDietaryRegex =
     /\s+(vegetarian|vegan|plant[\s-]based|meatless)\s+/i;
   const midMatch = working.match(midDietaryRegex);
-  if (midMatch && midMatch[1]) {
-    modifiers.push(midMatch[1].toLowerCase().replace(/\s+/g, '-'));
-    working = working.replace(midDietaryRegex, ' ').replace(/\s+/g, ' ').trim();
+  if (midMatch && midMatch[1] && midMatch.index !== undefined) {
+    const midPrefix = working.slice(0, midMatch.index).trim();
+    if (!/\b(?:non|not)$/i.test(midPrefix)) {
+      modifiers.push(midMatch[1].toLowerCase().replace(/\s+/g, '-'));
+      working = working.replace(midDietaryRegex, ' ').replace(/\s+/g, ' ').trim();
+    }
   }
 
   const uniqueModifiers = Array.from(new Set(modifiers));

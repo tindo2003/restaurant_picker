@@ -103,13 +103,27 @@ const MOCK_MEAT_ASCII_REGEX = new RegExp(
 const DISH_EXPLICIT_VEG_ASCII_REGEX =
   /\b(?:vegetarian|vegetarians|vegan|vegans|meatless|plant[\s-]?based|100%?\s+plant)\b/i;
 
+const NON_VEG_NEGATION_REGEX =
+  /\b(?:non|not)[\s-]+(?:vegetarian|vegetarians|vegan|vegans|veggie|veg|meatless|plant[\s-]?based)\b/gi;
+
 const VEGGIE_ADJECTIVE_CHAIN =
-  '(?:(?:fresh|mixed|steamed|sauteed|sautéed|stir[\\s-]?fried|seasonal|grilled|roasted|extra|more|assorted|garden|crispy|chopped|diced)\\s+)*';
+  '(?:(?:fresh|mixed|steamed|sauteed|sautéed|stir[\\s-]?fried|seasonal|grilled|roasted|extra|more|assorted|garden|crispy|crunchy|pickled|chopped|diced|shredded|sliced)\\s+)*';
+
+const VEGGIE_PREP_DET_CHAIN =
+  '(?:(?:a|an|the|our|your|house|side|some|one|two|\\d+)\\s+)*';
+
+// Strips negated "veggie(s)" ("without veggie", "no veggie", "w/o veggie", "no veggie broth")
+// unconditionally without broth/stock or mock-meat protection.
+const VEGGIE_NEGATED_PREP_REGEX = new RegExp(
+  `(?:^|[\\s,(（])(?:without|no|w\\/o)\\s+${VEGGIE_PREP_DET_CHAIN}${VEGGIE_ADJECTIVE_CHAIN}veggies?\\b`,
+  'gi',
+);
 
 // Strips accompaniment "veggie(s)" after explicit prepositions ("with veggies", "w/ veggie",
-// "w/veggie", "over mixed veggies") unconditionally while preserving mock-meat compounds.
+// "w/veggie", "over mixed veggies", "served with a veggie platter", "includes a veggie roll")
+// unconditionally while preserving mock-meat compounds and veggie broth/stock.
 const VEGGIE_ACCOMPANIMENT_PREP_REGEX = new RegExp(
-  `(?:(?:^|[\\s,(（])(?:(?:with|over|on|in|side\\s+of|extra|more|loaded\\s+with|w)\\s+|w\\/\\s*))${VEGGIE_ADJECTIVE_CHAIN}veggies?\\b(?!\\s+(?:${MOCK_MEAT_PROTEIN_TERMS})\\b)`,
+  `(?:(?:^|[\\s,(（])(?:(?:with|over|on|in|side\\s+of|extra|more|loaded\\s+with|includes|including|accompanied\\s+by|w)\\s+|w\\/\\s*))${VEGGIE_PREP_DET_CHAIN}${VEGGIE_ADJECTIVE_CHAIN}veggies?\\b(?![\\s-]+(?:${MOCK_MEAT_PROTEIN_TERMS}|broth|stock)\\b)`,
   'gi',
 );
 
@@ -117,17 +131,14 @@ const VEGGIE_ACCOMPANIMENT_PREP_REGEX = new RegExp(
 // "Chicken and Veggie Soup") ONLY when text implies animal protein so meatless dishes
 // like "Tofu & Veggie Pho" and "Mushroom & Veggie Soup" stay vegetarian.
 const VEGGIE_ACCOMPANIMENT_CONJ_REGEX = new RegExp(
-  `(?:(?:^|[\\s,(（])and\\s+|(?:^|[\\s,(（]|\\b)(?:&|\\+|\\/)\\s*)${VEGGIE_ADJECTIVE_CHAIN}veggies?\\b(?!\\s+(?:${MOCK_MEAT_PROTEIN_TERMS})\\b)`,
+  `(?:(?:^|[\\s,(（])and\\s+|(?:^|[\\s,(（]|\\b)(?:&|\\+|\\/)\\s*)${VEGGIE_ADJECTIVE_CHAIN}veggies?\\b(?![\\s-]+(?:${MOCK_MEAT_PROTEIN_TERMS})\\b)`,
   'gi',
 );
 
-const VEGGIE_STANDALONE_REGEX = /\bveggie\b/i;
+const VEGGIE_STANDALONE_REGEX = /\bveggie\b(?!\s+(?:garnish|toppings?)\b)/i;
 
 const VEGGIE_SUBSTITUTE_DISH_REGEX =
   /\bveggie[\s-]+(?:crab|beef|pork|chicken|duck|shrimp|prawn|fish|seafood|meat|ham|bacon|sausage|bbq|lamb|mutton|steak|ribs|pho|bun|sup|soup)\b/i;
-
-const VEGGIE_DISH_HEAD_REGEX =
-  /\bveggie[\s-]+(?:ramen|udon|soba|noodles?|pad\s+thai|curry|burger|dumplings?|gyoza|banh\s+mi|tacos?|burrito|pizza|fried\s+rice|chow\s+mein|lo\s+mein|bibimbap|spring\s+rolls?|egg\s+rolls?|potstickers?)\b/i;
 
 const VEG_LABEL_TERM =
   '(?:vegetarian|vegan|veggie|meatless|plant[\\s-]?based)';
@@ -135,7 +146,7 @@ const CHAINED_VEG_TERMS = `${VEG_LABEL_TERM}(?:\\s*(?:\\/|\\bor\\b|\\band\\b|&)\
 
 const OPTIONAL_VEG_PHRASES: RegExp[] = [
   new RegExp(
-    `\\b${CHAINED_VEG_TERMS}\\s+(?:option|options|version|versions|choice|choices|alternative|alternatives|upon\\s+request|on\\s+request|by\\s+request|available|modifiable|adaptable)\\b`,
+    `\\b${CHAINED_VEG_TERMS}\\s+(?:option|options|version|versions|choice|choices|alternative|alternatives|(?:style\\s+)?(?:upon\\s+request|on\\s+request|by\\s+request|available|modifiable|adaptable))\\b`,
     'gi',
   ),
   new RegExp(
@@ -146,13 +157,17 @@ const OPTIONAL_VEG_PHRASES: RegExp[] = [
     `(?:\\bor\\b|\\/)\\s*${CHAINED_VEG_TERMS}(?:\\s+(?:option|options|style))?(?=$|[,.)）\\]\\/;!]|(?:\\s+(?:for|with|only|extra|\\$|\\+)))`,
     'gi',
   ),
+  new RegExp(
+    `\\bchoice\\s+of\\s+${CHAINED_VEG_TERMS}(?=\\s*(?:,|\\/|\\bor\\b))`,
+    'gi',
+  ),
 ];
 
 const RESTAURANT_VEG_ASCII_REGEX =
   /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|plant[\s-]?based|meatless|herbivore|herbivorous|loving\s+hut|bodhi|tofoo)\b/i;
 
 const DIETARY_TAG_VEG_REGEX =
-  /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|chay|veggie)\b/i;
+  /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|veggie)\b/i;
 
 const DIETARY_TAG_OPTIONAL_REGEX =
   /\b(?:option|options|available|request|optional|adaptable|modifiable)\b/i;
@@ -166,9 +181,32 @@ const ANIMAL_PROTEIN_ASCII_REGEX = new RegExp(
   'i',
 );
 
-// Strips leading "veggie(s) & / + / / / and / with / w/ <animal-protein>" (e.g. "Veggie & Crab Soup", "Veggie/Crab Soup", "Veggie and Shrimp Stir Fry")
+const OPTIONAL_ADDON_ITEM_TERMS = `${ANIMAL_PROTEIN_TERMS}|tofu|egg|eggs|cheese|avocado|mushrooms?|tempeh|seitan`;
+
+const OPTIONAL_PROTEIN_ADDON_REGEX = new RegExp(
+  `\\b(?:(?:optional[:\\s]+)?add|optional|upgrade\\s+to)[:\\s]+(?:(?:grilled|crispy|shredded|sliced|braised|roasted|steamed|fried|extra|real|organic|soft[\\s-]?boiled)\\s+)*(?:${OPTIONAL_ADDON_ITEM_TERMS})\\b(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|&)\\s*(?:(?:grilled|crispy|shredded|sliced|braised|roasted|steamed|fried|extra|real|organic|soft[\\s-]?boiled)\\s+)*(?:${OPTIONAL_ADDON_ITEM_TERMS})\\b)*`,
+  'gi',
+);
+
+const NEGATED_PROTEIN_REGEX = new RegExp(
+  `\\b(?:no|without|zero|free\\s+of)\\s+(?:(?:real|added|animal)\\s+)?(?:${ANIMAL_PROTEIN_TERMS})(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?(?:\\s*(?:,|\\/|\\bor\\b|\\band\\b|&)\\s*(?:no\\s+|without\\s+)?(?:${ANIMAL_PROTEIN_TERMS})(?:\\s+(?:broth|stock|sauce|paste|fat|oil|base|extract))?)*`,
+  'gi',
+);
+
+function stripOptionalProteinAddonsAndNegations(text: string): string {
+  if (!text) return '';
+  OPTIONAL_PROTEIN_ADDON_REGEX.lastIndex = 0;
+  NEGATED_PROTEIN_REGEX.lastIndex = 0;
+  return text
+    .normalize('NFC')
+    .replace(OPTIONAL_PROTEIN_ADDON_REGEX, ' ')
+    .replace(NEGATED_PROTEIN_REGEX, ' ');
+}
+
+// Strips leading "veggie(s) & / + / / / , / and / with / w/ <animal-protein>"
+// (e.g. "Veggie & Crab Soup", "Veggie w/ Crab Soup", "Veggie, Crab & Corn Soup", "Veggie w/ BBQ Pork")
 const VEGGIE_BEFORE_PROTEIN_REGEX = new RegExp(
-  `\\b${VEGGIE_ADJECTIVE_CHAIN}veggies?\\s*(?:&|\\+|\\/|\\b(?:and|with|w\\/?)\\b)\\s*(?=(?:(?:fresh|grilled|roasted|shredded|sliced|braised|crispy|spicy|marinated|steamed|fried|real)\\s+)*(?:${ANIMAL_PROTEIN_TERMS}|bò|gà|tôm|cá|vịt|ốc|lươn|mực|sườn|thịt)(?:$|[^\\p{L}\\p{N}]))`,
+  `\\b${VEGGIE_ADJECTIVE_CHAIN}veggies?\\s*(?:&|\\+|\\/|,(?=\\s)|\\b(?:and|with|w)\\b|\\bw\\/)\\s*(?=(?:(?:fresh|grilled|roasted|roast|bbq|barbecue|shredded|sliced|braised|crispy|spicy|marinated|steamed|fried|sauteed|sautéed|stir[\\s-]?fried|smoked|poached|baked|ground|minced|jumbo|mixed|garlic|ginger|honey|sesame|real)\\s+)*(?:${ANIMAL_PROTEIN_TERMS}|bò|gà|tôm|cá|vịt|ốc|lươn|mực|sườn|thịt)(?:$|[^\\p{L}\\p{N}]))`,
   'giu',
 );
 
@@ -191,9 +229,13 @@ function hasVietnameseChay(text: string): boolean {
 function stripVeggieAccompaniment(text: string): string {
   if (!text) return '';
   const nfc = text.normalize('NFC');
+  NON_VEG_NEGATION_REGEX.lastIndex = 0;
+  VEGGIE_NEGATED_PREP_REGEX.lastIndex = 0;
   VEGGIE_ACCOMPANIMENT_PREP_REGEX.lastIndex = 0;
   VEGGIE_BEFORE_PROTEIN_REGEX.lastIndex = 0;
   let cleaned = nfc
+    .replace(NON_VEG_NEGATION_REGEX, ' ')
+    .replace(VEGGIE_NEGATED_PREP_REGEX, ' ')
     .replace(VEGGIE_ACCOMPANIMENT_PREP_REGEX, ' ')
     .replace(VEGGIE_BEFORE_PROTEIN_REGEX, ' ');
   if (textImpliesAnimalProtein(nfc)) {
@@ -314,6 +356,20 @@ export function detectVegetarianContext(
     input.category,
   ].filter((v): v is string => Boolean(v && v.trim()));
 
+  let cachedHasCoreAnimalProtein: boolean | null = null;
+  const candidateHasCoreAnimalProtein = (): boolean => {
+    if (cachedHasCoreAnimalProtein !== null) {
+      return cachedHasCoreAnimalProtein;
+    }
+    const fieldsToCheck = [...titleFields, input.description].filter(
+      (v): v is string => Boolean(v && v.trim()),
+    );
+    cachedHasCoreAnimalProtein = fieldsToCheck.some((f) =>
+      textImpliesAnimalProtein(stripOptionalProteinAddonsAndNegations(f)),
+    );
+    return cachedHasCoreAnimalProtein;
+  };
+
   for (const field of titleFields) {
     const cleanedField = stripVeggieAccompaniment(
       stripOptionalVegPhrases(field),
@@ -343,22 +399,27 @@ export function detectVegetarianContext(
       isVegetarianDish = true;
       reasons.push('dish_explicit_veg');
     }
-    if (norm && VEGGIE_STANDALONE_REGEX.test(norm)) {
+    if (
+      norm &&
+      VEGGIE_STANDALONE_REGEX.test(norm) &&
+      !candidateHasCoreAnimalProtein()
+    ) {
       isVegetarianDish = true;
       reasons.push('dish_veggie');
     }
   }
 
-  // 2. Check structured dietary_tags (ignoring optional/customizable tags)
+  // 2. Check structured dietary_tags (ignoring optional/customizable or negated tags)
   const tags = parseDietaryTags(input.dietaryTags);
   for (const tag of tags) {
-    const nfcTag = tag.normalize('NFC');
-    const normTag = normalizeText(tag);
+    NON_VEG_NEGATION_REGEX.lastIndex = 0;
+    const cleanedTag = tag.normalize('NFC').replace(NON_VEG_NEGATION_REGEX, ' ');
+    const normTag = normalizeText(cleanedTag);
     if (!normTag) continue;
     if (DIETARY_TAG_OPTIONAL_REGEX.test(normTag)) continue;
     if (
-      hasVietnameseChay(nfcTag) ||
-      CJK_VEG_REGEX.test(nfcTag) ||
+      hasVietnameseChay(cleanedTag) ||
+      CJK_VEG_REGEX.test(cleanedTag) ||
       DIETARY_TAG_VEG_REGEX.test(normTag)
     ) {
       isVegetarianDish = true;
@@ -392,25 +453,32 @@ export function detectVegetarianContext(
       isMockMeat = true;
       reasons.push('desc_veggie_substitute');
     }
-    if (normDesc && VEGGIE_DISH_HEAD_REGEX.test(normDesc)) {
-      isVegetarianDish = true;
-      reasons.push('desc_veggie_dish');
-    }
     if (normDesc && DISH_EXPLICIT_VEG_ASCII_REGEX.test(normDesc)) {
       isVegetarianDish = true;
       reasons.push('desc_explicit_veg');
+    }
+    if (
+      normDesc &&
+      VEGGIE_STANDALONE_REGEX.test(normDesc) &&
+      !candidateHasCoreAnimalProtein()
+    ) {
+      isVegetarianDish = true;
+      reasons.push('desc_veggie');
     }
   }
 
   // 4. Check restaurantName for vegetarian / vegan / chay venues
   if (input.restaurantName && input.restaurantName.trim()) {
-    const nfcRest = input.restaurantName.normalize('NFC');
-    const normRest = normalizeText(input.restaurantName);
+    NON_VEG_NEGATION_REGEX.lastIndex = 0;
+    const cleanedRest = input.restaurantName
+      .normalize('NFC')
+      .replace(NON_VEG_NEGATION_REGEX, ' ');
+    const normRest = normalizeText(cleanedRest);
 
     if (
-      hasVietnameseChay(nfcRest) ||
-      VIETNAMESE_RESTAURANT_VEG_NFC_REGEX.test(nfcRest) ||
-      CJK_RESTAURANT_VEG_REGEX.test(nfcRest) ||
+      hasVietnameseChay(cleanedRest) ||
+      VIETNAMESE_RESTAURANT_VEG_NFC_REGEX.test(cleanedRest) ||
+      CJK_RESTAURANT_VEG_REGEX.test(cleanedRest) ||
       (normRest && RESTAURANT_VEG_ASCII_REGEX.test(normRest))
     ) {
       isVegetarianRestaurant = true;

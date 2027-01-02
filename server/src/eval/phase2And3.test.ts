@@ -98,7 +98,7 @@ describe('Continuous Eval Phase 2 & 3 Suites', () => {
   });
 
   it('Stage B drift suite passes on exact agreement and hard-fails if any reject flips to exact', async () => {
-    expect(STAGE_B_DRIFT_PAIRS).toHaveLength(34);
+    expect(STAGE_B_DRIFT_PAIRS).toHaveLength(36);
 
     const passRun = await runStageBDriftEval({ mock: true });
     expect(passRun.record.passed).toBe(true);

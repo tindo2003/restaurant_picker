@@ -1138,7 +1138,10 @@ export function createFixtureStageBClassifier(): (
       });
       if (dietary.alignment === 'veg_substitute_for_meat_query') {
         verdicts.set(cand.signatureHash, 'similar');
-      } else if (dietary.alignment === 'non_veg_for_veg_query') {
+      } else if (
+        dietary.alignment === 'non_veg_for_veg_query' ||
+        (dietary.queryWantsVegetarian && !dietary.candidateContext.isVegetarian)
+      ) {
         verdicts.set(cand.signatureHash, 'reject');
       } else {
         verdicts.set(cand.signatureHash, 'exact');
