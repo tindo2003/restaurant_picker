@@ -1025,7 +1025,7 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
     });
 
     // 1. Broad cuisine search: no fallback to googleMapsUri
-    const cuisineOut = await verifyCandidateWave({
+    const { results: cuisineOut } = await verifyCandidateWave({
       candidates: [
         makeCandidate('c-no-site', null),
         makeCandidate('c-homepage', 'https://pho-home.example.com/'),
@@ -1057,7 +1057,7 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
     expect(cuisineOut[2].evidence.sourceLabel).toBe('Instagram');
 
     // 2. Free Places Google Review hit: sourceUrl must be null (not googleMapsUri)
-    const reviewOut = await verifyCandidateWave({
+    const { results: reviewOut } = await verifyCandidateWave({
       candidates: [
         makeCandidate('c-review', null, [
           {
@@ -1092,7 +1092,7 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
 
     // 3. Live grounding: null URL on mentioned does not fall back to googleMapsUri;
     //    Reddit URL gets honest 'Reddit' label; confirmed_menu with Maps URL is rejected.
-    const groundedOut = await verifyCandidateWave({
+    const { results: groundedOut } = await verifyCandidateWave({
       candidates: [
         makeCandidate('c-mention-null', null),
         makeCandidate('c-mention-reddit', null),
@@ -1178,7 +1178,7 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
     expect(gById.get('c-confirmed-maps')!.evidence.sourceUrl).toBeNull();
 
     // 4. Extensionless scanned PDF OCR keeps sourceType: 'pdf_menu' and agrees with resolveCardSourceLink
-    const ocrOut = await verifyCandidateWave({
+    const { results: ocrOut } = await verifyCandidateWave({
       candidates: [
         makeCandidate('c-ocr-drive-pdf', 'https://drive-spot.example.com/'),
       ],
@@ -1283,7 +1283,7 @@ describe('Backend producer link honesty (placesHydrator, verifier, mockData)', (
       [],
     );
 
-    const legacyCacheOut = await verifyCandidateWave({
+    const { results: legacyCacheOut } = await verifyCandidateWave({
       candidates: [
         makeCandidate(
           'c-legacy-maps-review',

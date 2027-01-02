@@ -1,3 +1,4 @@
+import { evaluateOpeningHours } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -18,7 +19,6 @@ interface MockEntry {
   rating: number;
   ratingCount: number;
   priceLevel: PriceLevel;
-  isOpenNow: boolean;
   todayHours: string;
   websiteUri: string | null;
   googleMapsUri: string;
@@ -39,7 +39,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 1842,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '9:00 AM – 9:30 PM',
     websiteUri: 'https://phohanoisj.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Ha+Noi+Story+Rd+San+Jose',
@@ -80,7 +79,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 912,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 8:30 PM',
     websiteUri: 'https://huerestaurantsj.example.com/menu.pdf',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Hue+Restaurant+Silver+Creek+San+Jose',
@@ -120,7 +118,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.6,
     ratingCount: 438,
     priceLevel: '$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 10:30 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=1715+Lundy+Ave+San+Jose',
@@ -160,7 +157,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 1120,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '9:30 AM – 9:00 PM',
     websiteUri: 'https://bbhannam.example.com/order',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Bun+Bo+Hue+An+Nam+Milpitas',
@@ -200,7 +196,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.2,
     ratingCount: 1650,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '10:30 AM – 9:30 PM',
     websiteUri: 'https://saigonseafood.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Saigon+Seafood+Harbor+Milpitas',
@@ -230,7 +225,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 790,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 9:00 PM',
     websiteUri: 'https://comtamth.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=2855+El+Camino+Real+Santa+Clara',
@@ -260,7 +254,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 1540,
     priceLevel: '$',
-    isOpenNow: false,
     todayHours: '9:00 AM – 8:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Kim+Long+San+Jose',
@@ -278,7 +271,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.2,
     ratingCount: 685,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:30 AM – 9:00 PM',
     websiteUri: 'https://phonam.example.com',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Nam+Sunnyvale',
@@ -296,7 +288,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.6,
     ratingCount: 5420,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:30 PM',
     websiteUri: 'https://dintaifungusa.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Din+Tai+Fung+Santa+Clara',
@@ -325,7 +316,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 1120,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:30 PM',
     websiteUri: 'https://amarinthai.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=174+Castro+St+Mountain+View',
@@ -356,7 +346,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 530,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:00 PM',
     websiteUri: 'https://saigoncitysm.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=San+Mateo+CA+Vietnamese',
@@ -385,7 +374,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 2450,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '4:30 PM – 9:30 PM',
     websiteUri: 'https://ppqdungeness.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=PPQ+Dungeness+Island+San+Francisco',
@@ -414,7 +402,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 3180,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '5:00 PM – 9:30 PM',
     websiteUri: 'https://thanhlongsf.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Thanh+Long+San+Francisco',
@@ -443,7 +430,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 640,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 11:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Little+Saigon+San+Francisco',
@@ -483,7 +469,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 1190,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 8:30 PM',
     websiteUri: 'https://tayhooakland.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Tay+Ho+Oakland',
@@ -523,7 +508,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 2100,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 9:00 PM',
     websiteUri: 'https://phoaosen.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Ao+Sen+Oakland',
@@ -562,7 +546,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.7,
     ratingCount: 870,
     priceLevel: '$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 10:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=S+King+Rd+San+Jose+Birria',
@@ -593,8 +576,10 @@ export function getMockRestaurantsForQuery(params: {
   lat: number;
   lng: number;
   radiusMiles: number;
+  nowMs?: number;
 }): VerifiedRestaurant[] {
   const { expansion, lat, lng, radiusMiles } = params;
+  const evalNowMs = params.nowMs ?? Date.now();
   if (expansion.queryType === 'non_food') {
     return [];
   }
@@ -606,6 +591,13 @@ export function getMockRestaurantsForQuery(params: {
   for (const place of MOCK_PLACES) {
     const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
     if (distanceMiles > radiusMiles) continue;
+
+    const evaluatedHours = evaluateOpeningHours({
+      fallbackTodayHours: place.todayHours,
+      lat: place.lat,
+      lng: place.lng,
+      nowMs: evalNowMs,
+    });
 
     if (expansion.queryType === 'cuisine') {
       if (!place.cuisines.includes(inferredCuisine) && inferredCuisine !== 'restaurant') {
@@ -625,11 +617,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           tier: 'confirmed_menu',
           matchedItemName: `${expansion.canonicalName} Cuisine`,
@@ -694,11 +687,12 @@ export function getMockRestaurantsForQuery(params: {
           rating: place.rating,
           ratingCount: place.ratingCount,
           priceLevel: place.priceLevel,
-          isOpenNow: place.isOpenNow,
-          todayHours: place.todayHours,
+          isOpenNow: evaluatedHours.isOpenNow,
+          todayHours: evaluatedHours.todayHours,
           websiteUri: place.websiteUri,
           googleMapsUri: place.googleMapsUri,
           cuisineLabel: place.cuisineLabel,
+          placesHydrated: true,
           evidence: {
             ...matchedEntry,
             verifiedAt: Date.now(),
@@ -723,11 +717,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           ...dishMatch,
           verifiedAt: Date.now(),
@@ -746,11 +741,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           tier: 'cuisine_only',
           matchedItemName: null,

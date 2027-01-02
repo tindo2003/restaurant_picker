@@ -1,5 +1,9 @@
 import L from 'leaflet';
 import { useEffect, useRef } from 'react';
+import {
+  cleanCardText,
+  cleanDishTitleAndPrice,
+} from '../../../shared/cardFormat';
 import type { EvidenceTier, VerifiedRestaurant } from '../../../shared/types';
 
 interface MapViewProps {
@@ -141,14 +145,22 @@ export function MapView({
         zIndexOffset: isSelected ? 400 : r.evidence.tier === 'confirmed_menu' ? 200 : 100,
       }).addTo(map);
 
-      const dishLine = r.evidence.matchedItemName
-        ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(r.evidence.matchedItemName)}${r.evidence.price ? ` (${escapeHtml(r.evidence.price)})` : ''}</div>`
+      const primaryDish = r.matchedDishes?.[0];
+      const rawDishName = primaryDish?.name || r.evidence.matchedItemName;
+      const rawDishPrice = primaryDish?.price ?? r.evidence.price;
+      const cleanedDish = rawDishName
+        ? cleanDishTitleAndPrice(rawDishName, rawDishPrice)
+        : { title: '', price: null };
+      const cleanedRestaurantName = cleanCardText(r.name) || r.name;
+
+      const dishLine = cleanedDish.title
+        ? `<div style="margin-bottom:4px;padding:3px 6px;background:#FFD23F;border:1.5px solid #000;font-weight:800;font-size:12px;color:#000;">${escapeHtml(cleanedDish.title)}${cleanedDish.price ? ` (${escapeHtml(cleanedDish.price)})` : ''}</div>`
         : '';
 
       marker.bindPopup(
         `<div style="min-width:175px;font-family:'Helvetica Neue',Arial,sans-serif;">
           ${dishLine}
-          <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(r.name)}</div>
+          <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(cleanedRestaurantName)}</div>
           <div style="font-size:12px;color:#4A4A4A;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi ${r.rating ? `(${r.rating.toFixed(1)} stars)` : ''}</div>
         </div>`,
         { closeButton: false, offset: [0, -6] },
@@ -159,6 +171,13 @@ export function MapView({
       });
 
       markersRef.current.set(r.placeId, marker);
+    }
+
+    if (selectedPlaceId) {
+      const selectedMarker = markersRef.current.get(selectedPlaceId);
+      if (selectedMarker) {
+        selectedMarker.openPopup();
+      }
     }
   }, [restaurants, selectedPlaceId, onSelectPlace]);
 
