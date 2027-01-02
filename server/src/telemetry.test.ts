@@ -148,6 +148,9 @@ describe('Telemetry Pricing', () => {
     // Google Places SKUs & Gemini grounding
     expect(estimatePlacesCostUsd('places_search_atmosphere', 2, rates)).toBe(0.08);
     expect(estimatePlacesCostUsd('places_search_enterprise', 1, rates)).toBe(0.035);
+    expect(estimatePlacesCostUsd('places_search_ids_only', 1, rates)).toBe(0);
+    expect(estimatePlacesCostUsd('places_search_ids_only', 5, rates)).toBe(0);
+    expect(estimatePlacesCostUsd('places_search_ids_only', 0, rates)).toBe(0);
     expect(estimatePlacesCostUsd('places_details_enterprise', 3, rates)).toBe(0.06);
     expect(estimateGeminiCostUsd(true, 1, rates)).toBe(0.035);
     expect(estimateGeminiCostUsd(false, 1, rates)).toBe(0);
@@ -252,6 +255,63 @@ describe('Telemetry AsyncLocalStorage Context', () => {
     expect(ctx.geminiCalls).toBe(2);
     expect(ctx.groundingCalls).toBe(1);
     expect(ctx.estCostUsd).toBe(0.035);
+  });
+
+  it('records places_search_ids_only in apiUsage at $0 without incrementing paid Places call counters', async () => {
+    const ctx = createTelemetryContext({
+      searchId: 'req-places-ids-only',
+      sessionId: 's-ids',
+    });
+
+    await runWithTelemetryContext(ctx, async () => {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'reconcile_ids_only',
+        modelOrSku: 'places_search_ids_only',
+        requestUnits: 3,
+        estCostUsd: estimatePlacesCostUsd('places_search_ids_only', 3),
+        latencyMs: 85,
+        status: 'ok',
+      });
+      // Defense-in-depth: even if caller passes a stray cost, places_search_ids_only stays $0
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'reconcile_ids_only',
+        modelOrSku: 'places_search_ids_only',
+        requestUnits: 1,
+        estCostUsd: 0.035,
+        latencyMs: 42,
+        status: 'ok',
+      });
+    });
+
+    expect(ctx.apiUsage).toHaveLength(2);
+    expect(ctx.apiUsage[0].modelOrSku).toBe('places_search_ids_only');
+    expect(ctx.apiUsage[0].requestUnits).toBe(3);
+    expect(ctx.apiUsage[0].estCostUsd).toBe(0);
+    expect(ctx.apiUsage[1].estCostUsd).toBe(0);
+    expect(ctx.estCostUsd).toBe(0);
+    expect(ctx.placesTextSearchCalls).toBe(0);
+    expect(ctx.placesReconcileCalls).toBe(0);
+    expect(ctx.placesDetailsCalls).toBe(0);
+
+    await runWithTelemetryContext(ctx, async () => {
+      recordApiUsage({
+        provider: 'google_places',
+        operation: 'place_details',
+        modelOrSku: 'places_details_enterprise',
+        requestUnits: 1,
+        estCostUsd: 0.02,
+        latencyMs: 110,
+        status: 'ok',
+      });
+    });
+
+    expect(ctx.placesDetailsCalls).toBe(1);
+    expect(ctx.placesReconcileCalls).toBe(0);
+    expect(ctx.placesTextSearchCalls).toBe(0);
+    expect(ctx.estCostUsd).toBe(0.02);
+    expect(ctx.apiUsage).toHaveLength(3);
   });
 });
 
@@ -1119,6 +1179,14 @@ describe('Telemetry Review Fix Regressions (H1, H3, H4, M1, M3)', () => {
         eventType: 'mobile_tab_switch',
         payload: { tab: 'list' },
       })).not.toThrow();
+      expect(() =>
+        returned.recordSearchRunHydrateDelta({
+          searchId: 's',
+          estCostUsdDelta: 0.02,
+          placesReconcileCallsDelta: 0,
+          placesDetailsCallsDelta: 1,
+        }),
+      ).not.toThrow();
     } finally {
       shutdownTelemetry();
       config.telemetryEnabled = prevEnabled;
@@ -2111,6 +2179,290 @@ describe('Issue #25 — L1 LRU Cache Telemetry, Raw Embed hyde_used Guard, and R
       expect(html).toContain('l.stageErrorCount');
       expect(html).toContain('l.apiErrorCount');
       expect(html).toContain('pct(l.errorRate)');
+    } finally {
+      sink.close();
+    }
+  });
+});
+
+describe('Issue #32 — places_search_ids_only SKU & search_run_hydrate_delta', () => {
+  it('applies search_run_hydrate_delta before flush in same transaction and reports places_search_ids_only at $0 in getCosts()', () => {
+    const nowMs = Date.parse('2026-06-14T18:00:00.000Z');
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      flushBatchSize: 100,
+      enableTimers: false,
+      now: () => nowMs,
+    });
+
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'hydrate-before-flush-1',
+          createdAt: nowMs - 1_000,
+          estCostUsd: 0.02,
+          placesTextSearchCalls: 0,
+          placesReconcileCalls: 0,
+          placesDetailsCalls: 1,
+        }),
+      );
+      sink.recordApiUsage({
+        searchId: 'hydrate-before-flush-1',
+        sourceApp: 'web_server',
+        createdAt: nowMs - 800,
+        provider: 'google_places',
+        operation: 'reconcile_ids_only',
+        modelOrSku: 'places_search_ids_only',
+        inputTokens: 0,
+        outputTokens: 0,
+        requestUnits: 2,
+        estCostUsd: 0,
+        latencyMs: 65,
+        status: 'ok',
+        httpStatus: 200,
+        retries: 0,
+        errorMessage: null,
+      });
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-before-flush-1',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 2,
+      });
+
+      expect(sink.getBufferedCount()).toBe(3);
+      sink.flush();
+      expect(sink.getBufferedCount()).toBe(0);
+
+      const detail = sink.getSearchDetail('hydrate-before-flush-1');
+      expect(detail).not.toBeNull();
+      const run = detail!.run as Record<string, unknown>;
+      expect(run.est_cost_usd).toBe(0.06);
+      expect(run.places_reconcile_calls).toBe(0);
+      expect(run.places_details_calls).toBe(3);
+
+      const overview = sink.getOverview(7);
+      expect(overview.cost.totalCostUsd).toBe(0.06);
+
+      const costs = sink.getCosts(7);
+      const idsOnlyModel = costs.byModel.find(
+        (m) => m.model_or_sku === 'places_search_ids_only',
+      );
+      expect(idsOnlyModel).toBeDefined();
+      expect(idsOnlyModel?.call_count).toBe(1);
+      expect(idsOnlyModel?.total_cost_usd).toBe(0);
+
+      expect(costs.dailySpend).toHaveLength(1);
+      expect(costs.dailySpend[0].total_cost_usd).toBe(0.06);
+      expect(costs.dailySpend[0].places_calls).toBe(3);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('applies search_run_hydrate_delta even when queued BEFORE search_run in the same flush batch', () => {
+    const nowMs = Date.parse('2026-06-14T18:05:00.000Z');
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      flushBatchSize: 100,
+      enableTimers: false,
+      now: () => nowMs,
+    });
+
+    try {
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-reversed-order-1',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 1,
+        placesDetailsCallsDelta: 2,
+      });
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'hydrate-reversed-order-1',
+          createdAt: nowMs - 500,
+          estCostUsd: 0.02,
+          placesReconcileCalls: 0,
+          placesDetailsCalls: 1,
+        }),
+      );
+
+      sink.flush();
+
+      const detail = sink.getSearchDetail('hydrate-reversed-order-1');
+      expect(detail).not.toBeNull();
+      const run = detail!.run as Record<string, unknown>;
+      expect(run.est_cost_usd).toBe(0.06);
+      expect(run.places_reconcile_calls).toBe(1);
+      expect(run.places_details_calls).toBe(3);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('accumulates multiple post-flush deltas without floating-point drift', () => {
+    const nowMs = Date.parse('2026-06-14T18:10:00.000Z');
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      flushBatchSize: 100,
+      enableTimers: false,
+      now: () => nowMs,
+    });
+
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'hydrate-post-flush-1',
+          createdAt: nowMs - 1_000,
+          estCostUsd: 0.02,
+          placesReconcileCalls: 0,
+          placesDetailsCalls: 1,
+        }),
+      );
+      sink.flush();
+
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-post-flush-1',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 2,
+      });
+      sink.flush();
+
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-post-flush-1',
+        estCostUsdDelta: 0.035,
+        placesReconcileCallsDelta: 1,
+        placesDetailsCallsDelta: 1,
+      });
+      sink.flush();
+
+      const detail = sink.getSearchDetail('hydrate-post-flush-1');
+      const run = detail!.run as Record<string, unknown>;
+      expect(run.est_cost_usd).toBe(0.095);
+      expect(run.places_reconcile_calls).toBe(1);
+      expect(run.places_details_calls).toBe(4);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('safely handles unknown searchId, empty searchId, and zero/negative/NaN/Infinity deltas', () => {
+    const nowMs = Date.parse('2026-06-14T18:15:00.000Z');
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      flushBatchSize: 100,
+      enableTimers: false,
+      now: () => nowMs,
+    });
+
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'hydrate-safe-1',
+          createdAt: nowMs - 1_000,
+          estCostUsd: 0.02,
+          placesReconcileCalls: 1,
+          placesDetailsCalls: 1,
+        }),
+      );
+      sink.flush();
+
+      // Unknown searchId -> 0-row safe no-op
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'does-not-exist',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 2,
+      });
+
+      // Empty/whitespace searchId & all-zero / negative / NaN deltas -> ignored pre-enqueue
+      sink.recordSearchRunHydrateDelta({
+        searchId: '   ',
+        estCostUsdDelta: 0.02,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 1,
+      });
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-safe-1',
+        estCostUsdDelta: 0,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 0,
+      });
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-safe-1',
+        estCostUsdDelta: -0.05,
+        placesReconcileCallsDelta: -2,
+        placesDetailsCallsDelta: Number.NaN,
+      });
+
+      // Mixed invalid + valid delta -> clamps non-finite to 0 while applying valid count
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'hydrate-safe-1',
+        estCostUsdDelta: Number.POSITIVE_INFINITY,
+        placesReconcileCallsDelta: Number.NEGATIVE_INFINITY,
+        placesDetailsCallsDelta: 1,
+      });
+
+      expect(() => sink.flush()).not.toThrow();
+      expect(sink.getDroppedEventsTotal()).toBe(0);
+      expect(sink.getSearchDetail('does-not-exist')).toBeNull();
+
+      const detail = sink.getSearchDetail('hydrate-safe-1');
+      const run = detail!.run as Record<string, unknown>;
+      expect(run.est_cost_usd).toBe(0.02);
+      expect(run.places_reconcile_calls).toBe(1);
+      expect(run.places_details_calls).toBe(2);
+    } finally {
+      sink.close();
+    }
+  });
+
+  it('recomputes daily_rollups via pruneAndRollup() without UTC-midnight skew and preserves cost after retention pruning', () => {
+    let fakeNow = Date.parse('2026-06-14T23:59:00.000Z');
+    const sink = new SqliteTelemetrySink({
+      dbPath: ':memory:',
+      flushBatchSize: 100,
+      searchRetentionDays: 90,
+      enableTimers: false,
+      now: () => fakeNow,
+    });
+
+    try {
+      sink.recordSearchRun(
+        makeSearchRun({
+          searchId: 'midnight-search-1',
+          createdAt: fakeNow,
+          estCostUsd: 0.02,
+          placesReconcileCalls: 0,
+          placesDetailsCalls: 1,
+        }),
+      );
+      sink.pruneAndRollup();
+
+      expect(sink.getOverview(7).cost.totalCostUsd).toBe(0.02);
+
+      // Advance past UTC midnight into Day 2 and apply lazy hydration delta for Day 1's search
+      fakeNow = Date.parse('2026-06-15T00:05:00.000Z');
+      sink.recordSearchRunHydrateDelta({
+        searchId: 'midnight-search-1',
+        estCostUsdDelta: 0.04,
+        placesReconcileCallsDelta: 0,
+        placesDetailsCallsDelta: 2,
+      });
+      sink.pruneAndRollup();
+
+      // Advance 100 days past 90-day searchRetentionDays so raw search_runs row is pruned
+      fakeNow = Date.parse('2026-09-23T12:00:00.000Z');
+      sink.pruneAndRollup();
+
+      expect(sink.getSearchDetail('midnight-search-1')).toBeNull();
+      const overview = sink.getOverview(365);
+      expect(overview.cost.totalCostUsd).toBe(0.06);
+
+      const day1 = overview.dailySeries.find((d) => d.day === '2026-06-14');
+      const day2 = overview.dailySeries.find((d) => d.day === '2026-06-15');
+      expect(day1?.costUsd).toBe(0.06);
+      expect(day2).toBeUndefined();
     } finally {
       sink.close();
     }

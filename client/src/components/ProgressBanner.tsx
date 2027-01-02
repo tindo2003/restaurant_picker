@@ -1,6 +1,7 @@
 import { Check, Compass, Moon, RefreshCw, Search } from 'lucide-react';
 import type { DishExpansion } from '../../../shared/types';
 import type { VibePickerState, WidenNotice } from '../hooks/useDishSearch';
+import { formatWidenNoticeText } from '../utils/radiusSync';
 
 interface ProgressBannerProps {
   expansion: DishExpansion | null;
@@ -139,11 +140,7 @@ export function ProgressBanner({
       {widenNotice && (
         <div className="widen-strip" role="status">
           <Compass size={17} style={{ flexShrink: 0, marginTop: 2 }} />
-          <span>
-            Widened straight-line radius from {widenNotice.fromMiles} mi to{' '}
-            {widenNotice.toMiles} mi to find at least 3 verified matches (15 mi
-            cap).
-          </span>
+          <span>{formatWidenNoticeText(widenNotice)}</span>
         </div>
       )}
 
