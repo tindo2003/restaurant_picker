@@ -229,7 +229,11 @@ export function recordApiUsage(params: RecordApiUsageParams): void {
   const inputTokens = Math.max(0, Math.round(params.inputTokens ?? 0));
   const outputTokens = Math.max(0, Math.round(params.outputTokens ?? 0));
   const requestUnits = Math.max(0, params.requestUnits ?? 1);
-  const estCostUsd = roundUsd(params.estCostUsd ?? 0);
+  const estCostUsd =
+    params.provider === 'google_places' &&
+    params.modelOrSku === 'places_search_ids_only'
+      ? 0
+      : roundUsd(params.estCostUsd ?? 0);
 
   ctx.apiUsage.push({
     searchId: ctx.searchId,
@@ -271,6 +275,9 @@ export function recordApiUsage(params: RecordApiUsageParams): void {
       ctx.placesReconcileCalls += requestUnits;
     } else if (params.modelOrSku === 'places_details_enterprise') {
       ctx.placesDetailsCalls += requestUnits;
+    } else if (params.modelOrSku === 'places_search_ids_only') {
+      // $0 unlimited IDs-Only SKU: recorded in api_usage_events above;
+      // intentionally does NOT increment paid Places counters on search_runs.
     }
   } else if (params.provider === 'gemini') {
     ctx.geminiCalls += 1;

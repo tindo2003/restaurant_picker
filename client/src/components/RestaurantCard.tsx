@@ -12,6 +12,8 @@ interface RestaurantCardProps {
   modifiers: string[];
   activeDishChipId?: string | null;
   nowMs?: number;
+  isHydrating?: boolean;
+  cardRef?: (el: HTMLElement | null) => void;
   onSelect: (placeId: string) => void;
 }
 
@@ -124,6 +126,8 @@ export function RestaurantCard({
   modifiers,
   activeDishChipId = null,
   nowMs,
+  isHydrating = false,
+  cardRef,
   onSelect,
 }: RestaurantCardProps) {
   const [showExtraDishes, setShowExtraDishes] = useState(false);
@@ -211,7 +215,13 @@ export function RestaurantCard({
 
   return (
     <article
+      ref={cardRef}
       id={`card-${restaurant.placeId}`}
+      data-hydrate-key={
+        restaurant.placesHydrated === false
+          ? restaurant.indexerRestaurantKey
+          : undefined
+      }
       className={`clipping ${selected ? 'selected' : ''}`}
       onClick={() => onSelect(restaurant.placeId)}
     >
@@ -249,6 +259,12 @@ export function RestaurantCard({
           )}
           {openState.hoursText && (
             <span className="place-hours">{openState.hoursText}</span>
+          )}
+          {isHydrating && restaurant.placesHydrated === false && (
+            <span
+              className="meta-shimmer"
+              aria-label="Loading rating and hours"
+            />
           )}
         </div>
 

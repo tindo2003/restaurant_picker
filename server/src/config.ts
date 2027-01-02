@@ -416,9 +416,31 @@ export const config = {
   ),
   groundingBatchSize: parseIntClamped(
     process.env.GROUNDING_BATCH_SIZE,
-    2,
+    3,
     1,
     3,
+  ),
+  groundingConcurrency: parseIntClamped(
+    process.env.GROUNDING_CONCURRENCY,
+    4,
+    1,
+    6,
+  ),
+  liveFallbackSkipIndexed: parseBool(
+    process.env.LIVE_FALLBACK_SKIP_INDEXED,
+    true,
+  ),
+  liveFallbackSkipIndexedMinDishes: parseIntClamped(
+    process.env.LIVE_FALLBACK_SKIP_INDEXED_MIN_DISHES,
+    5,
+    1,
+    100,
+  ),
+  liveEarlyStopMinVerified: parseIntClamped(
+    process.env.LIVE_EARLY_STOP_MIN_VERIFIED,
+    3,
+    0,
+    18,
   ),
   autoWidenMaxMiles: parseIntClamped(
     process.env.AUTO_WIDEN_MAX_MILES,
@@ -464,6 +486,18 @@ export const config = {
     18,
     5,
     30,
+  ),
+  localIndexInitialHydrateK: parseIntClamped(
+    process.env.LOCAL_INDEX_INITIAL_HYDRATE_K,
+    6,
+    0,
+    30,
+  ),
+  localIndexFtsShortCircuitMin: parseIntClamped(
+    process.env.LOCAL_INDEX_FTS_SHORT_CIRCUIT_MIN,
+    12,
+    0,
+    50,
   ),
   hydeCacheTtlMs: 7 * 24 * 60 * 60 * 1000, // 7-day TTL for normalized-query HyDE + query vector
   placesHydrationTtlMs: 6 * 60 * 60 * 1000, // 6h TTL for live ratings/hours hydration

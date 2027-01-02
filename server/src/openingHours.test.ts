@@ -147,30 +147,35 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
     let fetchCalls = 0;
     const mockFetch: HydratorFetchFn = async (url, init) => {
       fetchCalls++;
-      // Verify utcOffsetMinutes is requested in FieldMask
       const headers = init?.headers as Record<string, string> | undefined;
-      expect(headers?.['X-Goog-FieldMask']).toContain('utcOffsetMinutes');
       if (url.includes('places:searchText')) {
+        expect(headers?.['X-Goog-FieldMask']).toBe('places.id');
         return new Response(
           JSON.stringify({
-            places: [
-              {
-                id: 'ChIJ-pho-ha-noi',
-                displayName: { text: 'Pho Ha Noi' },
-                formattedAddress: '969 Story Rd, San Jose, CA 95122',
-                location: { latitude: 37.3316, longitude: -121.8568 },
-                rating: 4.5,
-                userRatingCount: 1500,
-                priceLevel: 'PRICE_LEVEL_MODERATE',
-                nationalPhoneNumber: '(408) 555-1234',
-                utcOffsetMinutes: -420,
-                currentOpeningHours: {
-                  openNow: false,
-                  weekdayDescriptions,
-                  periods,
-                },
-              },
-            ],
+            places: [{ id: 'ChIJ-pho-ha-noi' }],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (url.includes('/v1/places/ChIJ-pho-ha-noi')) {
+        // Verify utcOffsetMinutes is requested in Place Details FieldMask
+        expect(headers?.['X-Goog-FieldMask']).toContain('utcOffsetMinutes');
+        return new Response(
+          JSON.stringify({
+            id: 'ChIJ-pho-ha-noi',
+            displayName: { text: 'Pho Ha Noi' },
+            formattedAddress: '969 Story Rd, San Jose, CA 95122',
+            location: { latitude: 37.3316, longitude: -121.8568 },
+            rating: 4.5,
+            userRatingCount: 1500,
+            priceLevel: 'PRICE_LEVEL_MODERATE',
+            nationalPhoneNumber: '(408) 555-1234',
+            utcOffsetMinutes: -420,
+            currentOpeningHours: {
+              openNow: false,
+              weekdayDescriptions,
+              periods,
+            },
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
@@ -208,7 +213,7 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
     expect(lateNight.placesApiCalls).toBe(0);
     expect(lateNight.cacheHits).toBe(1);
     expect(lateNight.restaurants[0].isOpenNow).toBe(false);
-    expect(fetchCalls).toBe(1);
+    expect(fetchCalls).toBe(2);
 
     // 4. Legacy places_cache row without openingPeriods/weekdayDescriptions/utcOffsetMinutes
     const legacyPlace: CachedPlace = {
@@ -1102,7 +1107,7 @@ describe('Issue 1 — Opening hours evaluation, caching, and zero-contradiction 
       searchQueries: ['noodle'],
     };
 
-    const verified = await verifyCandidateWave({
+    const { results: verified } = await verifyCandidateWave({
       candidates: [londonCandidate],
       expansion: cuisineExpansion,
       cache,

@@ -71,6 +71,7 @@ function toVerifiedRestaurant(
     websiteUri: candidate.websiteUri,
     googleMapsUri: candidate.googleMapsUri,
     cuisineLabel: candidate.cuisineLabel,
+    placesHydrated: true,
     evidence,
   };
 }
@@ -140,21 +141,12 @@ async function refineMenuSnippetWithLlm(params: {
 }
 
 interface GroundingQueueItem {
+  index: number;
   candidate: CandidatePlace;
   fallbackEvidence: DishEvidence | null;
 }
 
-/**
- * Verifies a wave of candidate restaurants against the expanded dish query with
- * NO global waterfall barrier between Stage 3 and Stage 4:
- * 1. SQLite cache (unless refresh=true)
- * 2. Smart website check (skips JS-SPAs/social; parallel HTML/PDF scrape + Nova 2 Lite OCR)
- * 3. Free Places API review snippets (always checked even if website found similar_dish)
- * 4. Streaming live Web Grounding queue (batch size = config.groundingBatchSize, concurrency = 4)
- *    that fires immediately as candidates finish Stage 3, preserves verified similar_dish fallbacks,
- *    and never caches grounding failures/omissions as cuisine_only.
- */
-export async function verifyCandidateWave(params: {
+export interface VerifyWaveOptions {
   candidates: CandidatePlace[];
   expansion: DishExpansion;
   cache: DishCacheStore;
@@ -164,7 +156,30 @@ export async function verifyCandidateWave(params: {
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
   verifyGroundingBatchFn?: typeof verifyBatchWithBedrockGrounding;
-}): Promise<VerifiedRestaurant[]> {
+  earlyStopMinVerified?: number;
+}
+
+export interface VerifyCandidateWaveResult {
+  results: VerifiedRestaurant[];
+  verifiedPlaceIds: string[];
+  nextOffset: number;
+  earlyStopped: boolean;
+}
+
+/**
+ * Verifies a wave of candidate restaurants against the expanded dish query with
+ * NO global waterfall barrier between Stage 3 and Stage 4:
+ * 1. SQLite cache (unless refresh=true)
+ * 2. Smart website check (skips JS-SPAs/social; parallel HTML/PDF scrape + Nova 2 Lite OCR)
+ * 3. Free Places API review snippets (always checked even if website found similar_dish)
+ * 4. Streaming live Web Grounding queue (batch size = config.groundingBatchSize, concurrency = config.groundingConcurrency)
+ *    that fires immediately as candidates finish Stage 3, preserves verified similar_dish fallbacks,
+ *    supports early-stop once enough confirmed/mentioned results are found,
+ *    and never caches grounding failures/omissions as cuisine_only.
+ */
+export async function verifyCandidateWave(
+  params: VerifyWaveOptions,
+): Promise<VerifyCandidateWaveResult> {
   const {
     candidates,
     expansion,
@@ -177,13 +192,22 @@ export async function verifyCandidateWave(params: {
     verifyGroundingBatchFn,
   } = params;
 
+  const earlyStopThreshold =
+    params.earlyStopMinVerified ?? config.liveEarlyStopMinVerified;
+
   if (expansion.queryType === 'non_food') {
-    return [];
+    return {
+      results: [],
+      verifiedPlaceIds: [],
+      nextOffset: 0,
+      earlyStopped: false,
+    };
   }
 
   // Broad cuisine search skips dish-level verification completely
   if (expansion.queryType === 'cuisine') {
     const results: VerifiedRestaurant[] = [];
+    const verifiedPlaceIds: string[] = [];
     for (const c of candidates) {
       if (signal?.aborted) break;
       const restaurant = toVerifiedRestaurant(c, {
@@ -199,13 +223,24 @@ export async function verifyCandidateWave(params: {
         fromCache: false,
       });
       results.push(restaurant);
+      verifiedPlaceIds.push(c.placeId);
       onResult(restaurant);
       onProgress(1, `Found ${c.name}`);
     }
-    return results;
+    return {
+      results,
+      verifiedPlaceIds,
+      nextOffset: results.length,
+      earlyStopped: false,
+    };
   }
 
   const emitted: VerifiedRestaurant[] = [];
+  const verifiedIndices = new Set<number>();
+  const verifiedPlaceIds: string[] = [];
+  let verifiedPositiveCount = 0;
+  let earlyStopTriggered = false;
+
   const hasGroundingProvider =
     Boolean(verifyGroundingBatchFn) ||
     isBedrockConfigured() ||
@@ -213,7 +248,7 @@ export async function verifyCandidateWave(params: {
 
   // Streaming Stage 4 grounding queue (dispatches immediately without waiting for slow websites)
   const BATCH_SIZE = config.groundingBatchSize;
-  const GROUNDING_CONCURRENCY = BATCH_SIZE === 1 ? 2 : 3;
+  const GROUNDING_CONCURRENCY = config.groundingConcurrency;
   const pendingItems: GroundingQueueItem[] = [];
   const readyBatches: GroundingQueueItem[][] = [];
   let activeGroundingWorkers = 0;
@@ -232,6 +267,48 @@ export async function verifyCandidateWave(params: {
       activeGroundingWorkers === 0
     ) {
       resolveAllGrounding?.();
+    }
+  }
+
+  function recordEmittedCandidate(
+    idx: number,
+    restaurant: VerifiedRestaurant,
+    progressMsg: string,
+  ) {
+    if (verifiedIndices.has(idx)) return;
+    verifiedIndices.add(idx);
+    verifiedPlaceIds.push(restaurant.placeId);
+    emitted.push(restaurant);
+    onResult(restaurant);
+    onProgress(1, progressMsg);
+
+    if (
+      restaurant.evidence.tier === 'confirmed_menu' ||
+      restaurant.evidence.tier === 'mentioned'
+    ) {
+      verifiedPositiveCount += 1;
+      if (
+        earlyStopThreshold > 0 &&
+        verifiedPositiveCount >= earlyStopThreshold &&
+        !earlyStopTriggered
+      ) {
+        earlyStopTriggered = true;
+        // Stop queuing new grounding batches, but retain candidate index 0 if still unverified
+        // so nextOffset is strictly >= 1 and never stalls or re-runs offset 0 on Load More.
+        const keepPending = verifiedIndices.has(0)
+          ? []
+          : pendingItems.filter((item) => item.index === 0);
+        pendingItems.length = 0;
+        pendingItems.push(...keepPending);
+        const zeroInReady = verifiedIndices.has(0)
+          ? undefined
+          : readyBatches.flat().find((item) => item.index === 0);
+        readyBatches.length = 0;
+        if (zeroInReady) {
+          readyBatches.push([zeroInReady]);
+        }
+        maybeFinishGrounding();
+      }
     }
   }
 
@@ -294,7 +371,7 @@ export async function verifyCandidateWave(params: {
 
     if (signal?.aborted) return;
 
-    for (const { candidate, fallbackEvidence } of slice) {
+    for (const { index, candidate, fallbackEvidence } of slice) {
       if (signal?.aborted) break;
 
       const hit = batchResult.matches.get(candidate.placeId);
@@ -341,9 +418,11 @@ export async function verifyCandidateWave(params: {
       }
 
       const verified = toVerifiedRestaurant(candidate, finalEvidence);
-      emitted.push(verified);
-      onResult(verified);
-      onProgress(1, `Checked web menus & reviews for ${candidate.name}`);
+      recordEmittedCandidate(
+        index,
+        verified,
+        `Checked web menus & reviews for ${candidate.name}`,
+      );
     }
   }
 
@@ -365,6 +444,13 @@ export async function verifyCandidateWave(params: {
 
   function enqueueForGrounding(item: GroundingQueueItem) {
     if (signal?.aborted) return;
+    if (earlyStopTriggered) {
+      if (item.index === 0 && !verifiedIndices.has(0)) {
+        readyBatches.push([item]);
+        pumpGroundingWorkers();
+      }
+      return;
+    }
     pendingItems.push(item);
     while (pendingItems.length >= BATCH_SIZE) {
       readyBatches.push(pendingItems.splice(0, BATCH_SIZE));
@@ -377,7 +463,7 @@ export async function verifyCandidateWave(params: {
   let cursor = 0;
 
   async function stage3Worker(): Promise<void> {
-    while (cursor < candidates.length && !signal?.aborted) {
+    while (cursor < candidates.length && !signal?.aborted && !earlyStopTriggered) {
       const idx = cursor++;
       const candidate = candidates[idx];
 
@@ -388,21 +474,30 @@ export async function verifyCandidateWave(params: {
           expansion.canonicalName,
           expansion.modifiers,
         );
+        if (signal?.aborted || (earlyStopTriggered && idx > 0)) break;
         if (cachedEvidence) {
           counters.cacheHits += 1;
           const verified = toVerifiedRestaurant(candidate, cachedEvidence);
-          emitted.push(verified);
-          onResult(verified);
-          onProgress(1, `Loaded cached verification for ${candidate.name}`);
+          recordEmittedCandidate(
+            idx,
+            verified,
+            `Loaded cached verification for ${candidate.name}`,
+          );
           continue;
         }
       }
+
+      if (signal?.aborted || (earlyStopTriggered && idx > 0)) break;
 
       let exactEvidence: DishEvidence | null = null;
       let similarFallback: DishEvidence | null = null;
 
       // 2. Check direct restaurant website (skips JS-SPAs/social; parallel sub-links; OCR for scanned PDFs/images)
-      if (candidate.websiteUri && !signal?.aborted) {
+      if (
+        candidate.websiteUri &&
+        !signal?.aborted &&
+        !(earlyStopTriggered && idx > 0)
+      ) {
         const menuStart = performance.now();
         const menuWallStart = Date.now();
         const menuBundle = await fetchRestaurantMenu(candidate.websiteUri, signal);
@@ -600,6 +695,8 @@ export async function verifyCandidateWave(params: {
         }
       }
 
+      if (signal?.aborted) break;
+
       if (exactEvidence) {
         await cache.setVerification(
           candidate.placeId,
@@ -608,12 +705,16 @@ export async function verifyCandidateWave(params: {
           expansion.modifiers,
         );
         const verified = toVerifiedRestaurant(candidate, exactEvidence);
-        emitted.push(verified);
-        onResult(verified);
-        onProgress(1, `Verified ${candidate.name}`);
+        recordEmittedCandidate(idx, verified, `Verified ${candidate.name}`);
+      } else if (earlyStopTriggered && idx > 0) {
+        break;
       } else if (hasGroundingProvider) {
         // Push immediately into streaming Stage 4 grounding queue (carrying any similarFallback)
-        enqueueForGrounding({ candidate, fallbackEvidence: similarFallback });
+        enqueueForGrounding({
+          index: idx,
+          candidate,
+          fallbackEvidence: similarFallback,
+        });
       } else {
         const finalEvidence = similarFallback ?? makeCuisineOnlyEvidence(false);
         await cache.setVerification(
@@ -623,9 +724,7 @@ export async function verifyCandidateWave(params: {
           expansion.modifiers,
         );
         const verified = toVerifiedRestaurant(candidate, finalEvidence);
-        emitted.push(verified);
-        onResult(verified);
-        onProgress(1, `Checked ${candidate.name}`);
+        recordEmittedCandidate(idx, verified, `Checked ${candidate.name}`);
       }
     }
   }
@@ -639,8 +738,14 @@ export async function verifyCandidateWave(params: {
   // Flush any remaining partial grounding batch and wait for active grounding workers
   stage3Done = true;
   if (!signal?.aborted && pendingItems.length > 0) {
-    readyBatches.push(pendingItems.splice(0, pendingItems.length));
-    pumpGroundingWorkers();
+    const flushItems = earlyStopTriggered
+      ? pendingItems.filter((item) => item.index === 0 && !verifiedIndices.has(0))
+      : pendingItems.slice();
+    pendingItems.length = 0;
+    if (flushItems.length > 0) {
+      readyBatches.push(flushItems);
+      pumpGroundingWorkers();
+    }
   }
   maybeFinishGrounding();
 
@@ -648,5 +753,18 @@ export async function verifyCandidateWave(params: {
     await allGroundingDone;
   }
 
-  return emitted;
+  let nextOffset = candidates.length;
+  for (let i = 0; i < candidates.length; i++) {
+    if (!verifiedIndices.has(i)) {
+      nextOffset = i;
+      break;
+    }
+  }
+
+  return {
+    results: emitted,
+    verifiedPlaceIds,
+    nextOffset,
+    earlyStopped: earlyStopTriggered,
+  };
 }

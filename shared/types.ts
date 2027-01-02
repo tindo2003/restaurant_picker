@@ -144,6 +144,39 @@ export interface VerifiedRestaurant {
   indexerRestaurantId?: number;
   indexerShardId?: string;
   indexerRestaurantKey?: string;
+  placesHydrated?: boolean;
+}
+
+export interface PlacesHydrationPatch {
+  indexerRestaurantKey: string;
+  placeId: string;
+  placesHydrated: boolean;
+  name?: string;
+  address?: string;
+  city?: string;
+  lat?: number;
+  lng?: number;
+  rating: number | null;
+  ratingCount: number | null;
+  priceLevel: PriceLevel | null;
+  isOpenNow: boolean | null;
+  todayHours: string | null;
+  utcOffsetMinutes?: number | null;
+  weekdayDescriptions?: string[] | null;
+  openingPeriods?: OpeningPeriod[] | null;
+  googleMapsUri?: string;
+  websiteUri?: string | null;
+  cuisineLabel?: string;
+}
+
+export interface PlacesHydrateRequest {
+  searchId: string;
+  keys: string[];
+}
+
+export interface PlacesHydrateResponse {
+  patches: Record<string, PlacesHydrationPatch>;
+  closedKeys: string[];
 }
 
 export interface SearchStats {
