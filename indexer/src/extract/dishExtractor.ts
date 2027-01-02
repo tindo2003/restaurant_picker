@@ -17,7 +17,10 @@ import type {
 
 function parsePriceCentsList(priceRaw: string | null | undefined): number[] {
   if (!priceRaw) return [];
-  const matches = priceRaw.match(/\d{1,3}(?:\.\d{1,2})?/g);
+  // Drop +$ add-on / modifier deltas so "Pho $14.95 +$2 extra noodles" does not
+  // collapse price_min_cents to the add-on.
+  const withoutAddons = priceRaw.replace(/\+\s*\$?\s*\d{1,3}(?:\.\d{1,2})?/g, ' ');
+  const matches = withoutAddons.match(/\d{1,3}(?:\.\d{1,2})?/g);
   if (!matches) return [];
   const values: number[] = [];
   for (const m of matches) {
@@ -27,6 +30,30 @@ function parsePriceCentsList(priceRaw: string | null | undefined): number[] {
     }
   }
   return values;
+}
+
+const INDEX_SIDE_ADDON_OR_UNIT_PRICE_REGEX =
+  /\b(?:add(?:-|\s)?on|extra|side(?:\s+of)?|topping|modifier|upgrade|sauce|dressing|drink|soda|tea|coffee|juice|egg\s*rolls?|spring\s*rolls?|each|pcs?|pieces?|per\s*(?:lb|pound|piece|roll))\b/i;
+
+const INDEX_MAIN_ENTREE_REGEX =
+  /\b(?:pho|bun|soup|sup|noodle(?:\s+soup)?|ramen|udon|hu\s*tieu|banh\s*canh|curry|rice\s*plate|com(?:\s*(?:tam|dia|suon))?|bowl)\b/i;
+
+function isImplausibleMainDishCents(
+  dishName: string,
+  cents: number,
+): boolean {
+  if (cents >= 600) return false;
+  const folded = dishName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  if (INDEX_SIDE_ADDON_OR_UNIT_PRICE_REGEX.test(folded)) return false;
+  return INDEX_MAIN_ENTREE_REGEX.test(folded);
+}
+
+function plausibleDishCents(dishName: string, cents: number[]): number[] {
+  const plausible = cents.filter((c) => !isImplausibleMainDishCents(dishName, c));
+  return plausible;
 }
 
 export interface ExtractStageSummary {
@@ -265,12 +292,13 @@ export function normalizeRawExtractedItem(
     }
   }
 
-  const allCents = [
+  const dishNameForPrice = `${rawName} ${canonicalName}`;
+  const allCents = plausibleDishCents(dishNameForPrice, [
     ...parsePriceCentsList(priceRaw),
     ...variants
       .map((v) => v.price_cents)
       .filter((c): c is number => c !== null),
-  ];
+  ]);
 
   const priceMin = allCents.length > 0 ? Math.min(...allCents) : null;
   const priceMax = allCents.length > 0 ? Math.max(...allCents) : null;

@@ -3,8 +3,10 @@ import {
   cleanCardText,
   cleanDishTitleAndPrice,
   cleanProofSnippet,
+  collectShownDishPrices,
   inferPriceLevelFromPrices,
   pickPreferredRestaurant,
+  reconcilePriceLevelWithShownPrices,
 } from '../../../shared/cardFormat.js';
 import {
   evaluateOpeningHours,
@@ -1166,8 +1168,13 @@ function toVerifiedFromLocal(
     distanceMiles: r.distanceMiles,
     rating: hydrated?.rating ?? null,
     ratingCount: hydrated?.ratingCount ?? 0,
-    priceLevel:
+    priceLevel: reconcilePriceLevelWithShownPrices(
       hydrated?.priceLevel ?? inferPriceLevelFromDishes(sanitizedDishes),
+      collectShownDishPrices({
+        evidencePrice: evidence.price,
+        matchedDishes: sanitizedDishes,
+      }),
+    ),
     isOpenNow: evaluatedHours.isOpenNow,
     todayHours: evaluatedHours.todayHours,
     utcOffsetMinutes: hydratedUtcOffset,
