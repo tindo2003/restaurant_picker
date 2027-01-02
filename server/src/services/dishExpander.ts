@@ -351,7 +351,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   }
 
   const leadingModRegex =
-    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|,|\b(?:and|with|w)\b|\bw\/))|plant[\s-]based|meatless|gluten[\s-]free|halal|authentic)\s+/i;
+    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|,|\b(?:and|with|w)\b|\bw\/))|plant[\s-]based|meatless|meat[\s-]free|gluten[\s-]free|halal|authentic)\s+/i;
   for (let pass = 0; pass < 2; pass++) {
     const leadingMatch = working.match(leadingModRegex);
     if (leadingMatch && leadingMatch[1]) {
@@ -367,7 +367,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   const CHAY_PROTECTED_PREFIXES = new Set(['com', 'do', 'mon', 'an', 'tiem', 'quan']);
   for (let pass = 0; pass < 2; pass++) {
     const trailingEngMatch = working.match(
-      /\s+(vegetarian|vegan|plant[\s-]based|meatless)$/i,
+      /\s+(vegetarian|vegan|plant[\s-]based|meatless|meat[\s-]free)$/i,
     );
     if (trailingEngMatch && trailingEngMatch[1] && (trailingEngMatch.index ?? 0) > 0) {
       const prefix = working.slice(0, trailingEngMatch.index).trim();
@@ -392,7 +392,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
         prefix &&
         normPrefix &&
         !CHAY_PROTECTED_PREFIXES.has(normPrefix) &&
-        !/\b(?:non|not|khong)$/i.test(normPrefix)
+        !/\b(?:non|not|khong(?:\s+phai)?)$/i.test(normPrefix)
       ) {
         modifiers.push('chay');
         working = prefix;
@@ -406,7 +406,7 @@ export function extractModifiersFromQuery(rawQuery: string): {
   // Detect mid-query dietary modifiers (e.g. "vietnamese vegetarian crab soup")
   // while ignoring negated phrases like "non vegetarian crab soup" or "not vegan ramen".
   const midDietaryRegex =
-    /\s+(vegetarian|vegan|plant[\s-]based|meatless)\s+/i;
+    /\s+(vegetarian|vegan|plant[\s-]based|meatless|meat[\s-]free)\s+/i;
   const midMatch = working.match(midDietaryRegex);
   if (midMatch && midMatch[1] && midMatch.index !== undefined) {
     const midPrefix = working.slice(0, midMatch.index).trim();
