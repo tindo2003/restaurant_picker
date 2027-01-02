@@ -5,6 +5,17 @@ import {
   cleanDishTitleAndPrice,
 } from '../../../shared/cardFormat';
 import type { EvidenceTier, VerifiedRestaurant } from '../../../shared/types';
+import {
+  bindMapResizeLifecycle,
+  createMapSizingController,
+  getOriginIconMetrics,
+  getPinIconMetrics,
+  isNonZeroSize,
+  isValidBoundsTarget,
+  MAX_MERCATOR_LATITUDE,
+  type MapSizingController,
+  type MobileView,
+} from '../utils/mapSizing';
 
 interface MapViewProps {
   centerLat: number;
@@ -14,6 +25,14 @@ interface MapViewProps {
   restaurants: VerifiedRestaurant[];
   selectedPlaceId: string | null;
   onSelectPlace: (placeId: string) => void;
+  mobileView?: MobileView;
+  isVisible?: boolean;
+}
+
+interface MarkerRecord {
+  marker: L.Marker;
+  tier: EvidenceTier;
+  selected: boolean;
 }
 
 const PIN_COLORS: Record<EvidenceTier, string> = {
@@ -23,24 +42,33 @@ const PIN_COLORS: Record<EvidenceTier, string> = {
   cuisine_only: '#777777',
 };
 
+function getPinZIndexOffset(tier: EvidenceTier, selected: boolean): number {
+  if (selected) return 400;
+  return tier === 'confirmed_menu' ? 200 : 100;
+}
+
 function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
   const color = PIN_COLORS[tier];
-  const size = selected ? 20 : 14;
+  const metrics = getPinIconMetrics(selected);
   const border = selected ? '3px solid #FFD23F' : '2px solid #000000';
   return L.divIcon({
     className: 'dishmap-pin-wrapper',
-    html: `<div style="width:${size}px;height:${size}px;border-radius:50%;background:${color};border:${border};box-shadow:0 2px 0 rgba(0,0,0,0.65);transform:translate(-50%,-50%);"></div>`,
-    iconSize: [size, size],
-    iconAnchor: [0, 0],
+    html: `<div class="dishmap-pin-dot" style="width:${metrics.dotSize}px;height:${metrics.dotSize}px;background:${color};border:${border};"></div>`,
+    iconSize: metrics.iconSize,
+    iconAnchor: metrics.iconAnchor,
+    popupAnchor: metrics.popupAnchor,
   });
 }
 
 function createUserOriginIcon(): L.DivIcon {
+  const metrics = getOriginIconMetrics();
   return L.divIcon({
     className: 'dishmap-origin-wrapper',
-    html: `<div style="width:15px;height:15px;border-radius:50%;background:#000000;border:3px solid #FFD23F;box-shadow:0 0 0 2px #000000;transform:translate(-50%,-50%);"></div>`,
-    iconSize: [15, 15],
-    iconAnchor: [0, 0],
+    html: '<div class="dishmap-origin-dot"></div>',
+    iconSize: metrics.iconSize,
+    iconAnchor: metrics.iconAnchor,
+    popupAnchor: metrics.popupAnchor,
+    tooltipAnchor: metrics.tooltipAnchor,
   });
 }
 
@@ -60,18 +88,38 @@ export function MapView({
   restaurants,
   selectedPlaceId,
   onSelectPlace,
+  mobileView,
+  isVisible,
 }: MapViewProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const circleRef = useRef<L.Circle | null>(null);
   const originMarkerRef = useRef<L.Marker | null>(null);
-  const markersRef = useRef<Map<string, L.Marker>>(new Map());
+  const markersRef = useRef<Map<string, MarkerRecord>>(new Map());
+  const sizingControllerRef = useRef<MapSizingController | null>(null);
+
+  const onSelectPlaceRef = useRef(onSelectPlace);
+  onSelectPlaceRef.current = onSelectPlace;
+  const selectedPlaceIdRef = useRef(selectedPlaceId);
+  selectedPlaceIdRef.current = selectedPlaceId;
+  const isVisibleRef = useRef(isVisible);
+  isVisibleRef.current = isVisible;
 
   useEffect(() => {
-    if (!containerRef.current || mapRef.current) return;
+    const container = containerRef.current;
+    if (!container || mapRef.current) return;
 
-    const map = L.map(containerRef.current, {
-      center: [centerLat, centerLng],
+    const initialCenter: [number, number] =
+      Number.isFinite(centerLat) &&
+      Math.abs(centerLat) <= MAX_MERCATOR_LATITUDE &&
+      Number.isFinite(centerLng) &&
+      centerLng >= -180 &&
+      centerLng <= 180
+        ? [centerLat, centerLng]
+        : [37.3382, -121.8863];
+
+    const map = L.map(container, {
+      center: initialCenter,
       zoom: 12,
       zoomControl: true,
     });
@@ -81,9 +129,52 @@ export function MapView({
       maxZoom: 19,
     }).addTo(map);
 
+    const sizingController = createMapSizingController({
+      getContainerSize: () => {
+        const el = containerRef.current;
+        if (!el || isVisibleRef.current === false) {
+          return { width: 0, height: 0 };
+        }
+        return { width: el.clientWidth, height: el.clientHeight };
+      },
+      onInvalidateSize: () => {
+        map.invalidateSize({ animate: false });
+      },
+      onFitBounds: (target) => {
+        if (!isValidBoundsTarget(target)) return;
+        const radiusMeters = target.radiusMiles * 1609.344;
+        const bounds = L.latLng(target.centerLat, target.centerLng).toBounds(
+          radiusMeters * 2,
+        );
+        if (!bounds.isValid()) return;
+        const sw = bounds.getSouthWest();
+        const ne = bounds.getNorthEast();
+        if (
+          !Number.isFinite(sw.lat) ||
+          !Number.isFinite(sw.lng) ||
+          !Number.isFinite(ne.lat) ||
+          !Number.isFinite(ne.lng)
+        ) {
+          return;
+        }
+        map.fitBounds(bounds, {
+          padding: [24, 24],
+          maxZoom: 14,
+          animate: false,
+        });
+      },
+    });
+
+    const cleanupResizeLifecycle = bindMapResizeLifecycle(sizingController, {
+      container,
+    });
+
     mapRef.current = map;
+    sizingControllerRef.current = sizingController;
 
     return () => {
+      cleanupResizeLifecycle();
+      sizingControllerRef.current = null;
       map.remove();
       mapRef.current = null;
       circleRef.current = null;
@@ -95,6 +186,9 @@ export function MapView({
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
+
+    const target = { centerLat, centerLng, radiusMiles };
+    if (!isValidBoundsTarget(target)) return;
 
     const radiusMeters = radiusMiles * 1609.344;
 
@@ -119,30 +213,40 @@ export function MapView({
         icon: createUserOriginIcon(),
         zIndexOffset: 500,
       })
-        .bindTooltip('Search center', { direction: 'top', offset: [0, -8] })
+        .bindTooltip('Search center', { direction: 'top' })
         .addTo(map);
     }
 
-    const bounds = circleRef.current.getBounds();
-    if (bounds.isValid()) {
-      map.fitBounds(bounds, { padding: [24, 24], maxZoom: 14 });
-    }
+    sizingControllerRef.current?.setBoundsTarget(target);
   }, [centerLat, centerLng, radiusMiles]);
+
+  useEffect(() => {
+    sizingControllerRef.current?.scheduleSync();
+  }, [mobileView, isVisible]);
 
   useEffect(() => {
     const map = mapRef.current;
     if (!map) return;
 
-    for (const marker of markersRef.current.values()) {
-      marker.remove();
+    for (const record of markersRef.current.values()) {
+      record.marker.remove();
     }
     markersRef.current.clear();
 
+    const currentSelected = selectedPlaceIdRef.current;
     for (const r of restaurants) {
-      const isSelected = r.placeId === selectedPlaceId;
+      if (
+        markersRef.current.has(r.placeId) ||
+        !Number.isFinite(r.lat) ||
+        !Number.isFinite(r.lng)
+      ) {
+        continue;
+      }
+
+      const isSelected = r.placeId === currentSelected;
       const marker = L.marker([r.lat, r.lng], {
         icon: createPinIcon(r.evidence.tier, isSelected),
-        zIndexOffset: isSelected ? 400 : r.evidence.tier === 'confirmed_menu' ? 200 : 100,
+        zIndexOffset: getPinZIndexOffset(r.evidence.tier, isSelected),
       }).addTo(map);
 
       const primaryDish = r.matchedDishes?.[0];
@@ -163,30 +267,61 @@ export function MapView({
           <div style="font-weight:800;font-size:13px;color:#000;">${escapeHtml(cleanedRestaurantName)}</div>
           <div style="font-size:12px;color:#4A4A4A;margin-top:2px;">${r.distanceMiles.toFixed(1)} mi ${r.rating ? `(${r.rating.toFixed(1)} stars)` : ''}</div>
         </div>`,
-        { closeButton: false, offset: [0, -6] },
+        { closeButton: false },
       );
 
       marker.on('click', () => {
-        onSelectPlace(r.placeId);
+        onSelectPlaceRef.current(r.placeId);
       });
 
-      markersRef.current.set(r.placeId, marker);
+      markersRef.current.set(r.placeId, {
+        marker,
+        tier: r.evidence.tier,
+        selected: isSelected,
+      });
     }
-
-    if (selectedPlaceId) {
-      const selectedMarker = markersRef.current.get(selectedPlaceId);
-      if (selectedMarker) {
-        selectedMarker.openPopup();
-      }
-    }
-  }, [restaurants, selectedPlaceId, onSelectPlace]);
+  }, [restaurants]);
 
   useEffect(() => {
     const map = mapRef.current;
-    if (!map || !selectedPlaceId) return;
-    const marker = markersRef.current.get(selectedPlaceId);
-    if (marker) {
-      marker.openPopup();
+    if (!map) return;
+
+    for (const [placeId, record] of markersRef.current.entries()) {
+      const isSelected = placeId === selectedPlaceId;
+      if (record.selected !== isSelected) {
+        record.marker.setIcon(createPinIcon(record.tier, isSelected));
+        record.marker.setZIndexOffset(
+          getPinZIndexOffset(record.tier, isSelected),
+        );
+        record.selected = isSelected;
+      }
+    }
+
+    const container = containerRef.current;
+    const containerVisible =
+      isVisibleRef.current !== false &&
+      container !== null &&
+      isNonZeroSize({
+        width: container.clientWidth,
+        height: container.clientHeight,
+      });
+
+    if (!containerVisible) {
+      map.closePopup();
+      return;
+    }
+
+    if (!selectedPlaceId) {
+      map.closePopup();
+      return;
+    }
+
+    const record = markersRef.current.get(selectedPlaceId);
+    if (record) {
+      map.panTo(record.marker.getLatLng(), { animate: true });
+      record.marker.openPopup();
+    } else {
+      map.closePopup();
     }
   }, [selectedPlaceId]);
 
