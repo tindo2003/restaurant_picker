@@ -1663,7 +1663,8 @@ a:focus-visible {
   color: var(--muted);
 }
 
-.modifier-chip {
+.modifier-chip,
+.veg-chip {
   display: inline-block;
   align-self: flex-start;
   font-size: 0.76rem;
@@ -1671,6 +1672,11 @@ a:focus-visible {
   border: 1px solid var(--ink);
   background: var(--chalk);
   padding: 1px 7px;
+}
+
+.veg-chip {
+  background: var(--jade-bg);
+  color: var(--jade);
 }
 
 .proof-line {

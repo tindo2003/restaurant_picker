@@ -182,12 +182,20 @@ describe('dietaryContext pure helpers', () => {
     });
     expect(crispyRice.isVegetarian).toBe(false);
 
+    const tofuDishAtMeatRestaurant = detectVegetarianContext({
+      dishName: 'Bún Đậu Mắm Tôm',
+      description: 'Crispy tofu, pork, and fermented shrimp paste',
+      restaurantName: 'Bun Dau Mam Tom House',
+    });
+    expect(tofuDishAtMeatRestaurant.isVegetarian).toBe(false);
+
     const tofuDeli = detectVegetarianContext({
       dishName: 'Bún Đậu Mắm Tôm',
       description: 'Crispy tofu, pork, and fermented shrimp paste',
       restaurantName: 'Dong Phuong Tofu',
     });
-    expect(tofuDeli.isVegetarian).toBe(false);
+    expect(tofuDeli.isVegetarianRestaurant).toBe(true);
+    expect(tofuDeli.isVegetarian).toBe(true);
   });
 
   it('evaluates dietary alignment consistently across all four outcomes', () => {

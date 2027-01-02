@@ -122,6 +122,42 @@ export interface HeroHeadingInput {
   hasSearched: boolean;
 }
 
+const HEADING_HOURS_MODIFIERS = new Set([
+  'open late',
+  'late night',
+  'after midnight',
+]);
+
+export function formatExpansionHeadingTitle(
+  expansion: Pick<DishExpansion, 'canonicalName' | 'rawQuery' | 'modifiers'>,
+): string {
+  const canonical = (expansion.canonicalName || expansion.rawQuery || '').trim();
+  const raw = (expansion.rawQuery || '').trim();
+  const modifiers = (expansion.modifiers ?? [])
+    .map((m) => m.trim())
+    .filter((m) => m && !HEADING_HOURS_MODIFIERS.has(m.toLowerCase()));
+  if (modifiers.length === 0) return canonical;
+
+  const rawLower = raw.toLowerCase();
+  const canonicalLower = canonical.toLowerCase();
+  const missing = modifiers.filter(
+    (modifier) =>
+      !canonicalLower.includes(modifier.toLowerCase()) &&
+      rawLower.includes(modifier.toLowerCase()),
+  );
+  if (missing.length === 0) return canonical;
+
+  if (raw && missing.every((modifier) => rawLower.includes(modifier.toLowerCase()))) {
+    return raw;
+  }
+
+  const withMatch = raw.match(/\b(?:with|w\/)\s+(.+)$/i);
+  if (withMatch?.[1]) {
+    return `${canonical} with ${withMatch[1].trim()}`;
+  }
+  return `${canonical} with ${missing.join(', ')}`;
+}
+
 export function buildHeroHeading({
   query,
   committedLocation,
@@ -136,7 +172,7 @@ export function buildHeroHeading({
     if (expansion.queryType === 'non_food') {
       return `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`;
     }
-    return `${expansion.canonicalName} near ${cityShort}`;
+    return `${formatExpansionHeadingTitle(expansion)} near ${cityShort}`;
   }
   const dishLabel =
     query.trim() ||

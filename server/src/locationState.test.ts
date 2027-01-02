@@ -670,6 +670,19 @@ describe('locationState (Issue 4)', () => {
         }),
       ).toBe('Ramen near New York');
 
+      expect(
+        buildHeroHeading({
+          query: 'súp cua with quail egg',
+          committedLocation: DEFAULT_COMMITTED_LOCATION,
+          expansion: makeExpansion({
+            rawQuery: 'súp cua with quail egg',
+            canonicalName: 'Súp Cua',
+            modifiers: ['quail egg'],
+          }),
+          hasSearched: true,
+        }),
+      ).toMatch(/quail egg/i);
+
       // Non-Bay-Area fallback must NEVER say "Bay Area"
       const malformedNonBay: CommittedLocation = {
         ...NYC_COMMITTED,

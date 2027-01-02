@@ -22,6 +22,7 @@ import type { DishCacheStore } from '../db/cache.js';
 import {
   detectVegetarianContext,
   evaluateDietaryMismatch,
+  matchesQueryModifier,
   queryRequestsVegetarianOrVegan,
 } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
@@ -79,7 +80,7 @@ function hasModifierInText(
       if (vegContext.isVegetarian) return true;
       if (!/\bveggies?\b/i.test(nm)) return false;
     }
-    return norm.includes(nm);
+    return matchesQueryModifier(text, m) || norm.includes(nm);
   });
 }
 

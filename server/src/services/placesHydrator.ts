@@ -40,6 +40,7 @@ import {
 } from '../db/cache.js';
 import {
   detectVegetarianContext,
+  matchesQueryModifier,
   queryRequestsVegetarianOrVegan,
 } from '../utils/dietaryContext.js';
 import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
@@ -1017,8 +1018,20 @@ function buildLocalEvidence(
       if (isVegMatched) return true;
       if (!/\bveggies?\b/i.test(nm)) return false;
     }
-    return normCombined.includes(nm);
+    return matchesQueryModifier(combinedText, m) || normCombined.includes(nm);
   });
+  const isVegetarian = r.matchedDishes.some(
+    (d) =>
+      detectVegetarianContext({
+        dishName: d.name,
+        canonicalName: d.canonicalName,
+        nativeName: d.nativeName,
+        category: d.category,
+        description: d.description,
+        dietaryTags: d.dietaryTags,
+        restaurantName: r.name,
+      }).isVegetarian,
+  ) || detectVegetarianContext({ restaurantName: r.name }).isVegetarianRestaurant;
 
   const cleanedTop = top
     ? cleanDishTitleAndPrice(top.name || top.canonicalName, top.price)
@@ -1071,6 +1084,7 @@ function buildLocalEvidence(
     sourceLabel: resolvedSource?.label ?? null,
     sourceType,
     modifierMatch,
+    isVegetarian,
     verifiedAt: Date.now(),
     fromCache: true,
   };
