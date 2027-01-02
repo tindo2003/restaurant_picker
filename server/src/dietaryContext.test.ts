@@ -28,7 +28,10 @@ import {
 import { getMockRestaurantsForQuery } from './services/mockData.js';
 import type { CandidatePlace } from './services/places.js';
 import { hydrateLocalRestaurants } from './services/placesHydrator.js';
-import { verifyCandidateWave } from './services/verifier.js';
+import {
+  verifyCandidateWave as verifyCandidateWaveRaw,
+  type VerifyWaveOptions,
+} from './services/verifier.js';
 import {
   detectVegetarianContext,
   evaluateDietaryMismatch,
@@ -36,6 +39,11 @@ import {
   queryImpliesAnimalProtein,
   queryRequestsVegetarianOrVegan,
 } from './utils/dietaryContext.js';
+
+const verifyCandidateWave = async (
+  opts: VerifyWaveOptions,
+): Promise<VerifiedRestaurant[]> =>
+  (await verifyCandidateWaveRaw(opts)).results;
 
 describe('dietaryContext pure helpers', () => {
   it('parses dietary_tags from JSON arrays, delimited strings, and arrays safely', () => {
@@ -7212,6 +7220,7 @@ describe('Round 10 regression fixes (R9-1, R9-2, R9-3)', () => {
         );
       `);
 
+      let restSeq = 0;
       const addDish = (opts: {
         restName: string;
         lat: number;
@@ -7223,12 +7232,15 @@ describe('Round 10 regression fixes (R9-1, R9-2, R9-3)', () => {
         dietaryTags: string;
         vec: number[];
       }) => {
+        restSeq += 1;
         const r = db
           .prepare(
             `INSERT INTO restaurants (name, address, city, postal_code, lat, lng, source_type)
-             VALUES (?, '123 Story Rd', 'SAN JOSE', '95112', ?, -121.8863, 'official_site') RETURNING id`,
+             VALUES (?, ?, 'SAN JOSE', '95112', ?, -121.8863, 'official_site') RETURNING id`,
           )
-          .get(opts.restName, opts.lat) as { id: number };
+          .get(opts.restName, `${100 + restSeq * 10} Story Rd`, opts.lat) as {
+          id: number;
+        };
         const d = db
           .prepare(
             `INSERT INTO dishes (restaurant_id, raw_name, canonical_name, native_name, category, description, price_raw, price_min_cents, is_addon, dietary_tags, source_url)

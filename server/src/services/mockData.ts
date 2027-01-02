@@ -1,9 +1,11 @@
+import { evaluateOpeningHours } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
   PriceLevel,
   VerifiedRestaurant,
 } from '../../../shared/types.js';
+import { classifyCardLink } from '../../../shared/cardLinks.js';
 import {
   detectVegetarianContext,
   evaluateDietaryMismatch,
@@ -22,7 +24,6 @@ interface MockEntry {
   rating: number;
   ratingCount: number;
   priceLevel: PriceLevel;
-  isOpenNow: boolean;
   todayHours: string;
   websiteUri: string | null;
   googleMapsUri: string;
@@ -43,7 +44,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 1842,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '9:00 AM – 9:30 PM',
     websiteUri: 'https://phohanoisj.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Ha+Noi+Story+Rd+San+Jose',
@@ -57,7 +57,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Appetizers #A14 — Súp Cua Măng Tây: rich crab meat & white asparagus soup with quail egg and shiitake mushrooms ($12.95).',
         sourceUrl: 'https://phohanoisj.example.com/menu#appetizers',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: true,
       },
@@ -68,7 +68,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Spicy Hue-style lemongrass beef shank, pork hock & Vietnamese ham noodle soup ($17.50).',
         sourceUrl: 'https://phohanoisj.example.com/menu#noodles',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: true,
       },
@@ -84,7 +84,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 912,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 8:30 PM',
     websiteUri: 'https://huerestaurantsj.example.com/menu.pdf',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Hue+Restaurant+Silver+Creek+San+Jose',
@@ -98,7 +97,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Extracted from scanned menu PDF: "12. Súp Cua Trứng Cút — Crab Meat Soup w/ Quail Eggs & Shredded Chicken $11.50".',
         sourceUrl: 'https://huerestaurantsj.example.com/menu.pdf',
-        sourceLabel: 'Menu Scan (OCR)',
+        sourceLabel: 'Menu (PDF)',
         sourceType: 'ocr_menu',
         modifierMatch: true,
       },
@@ -108,7 +107,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$16.95',
         snippet: 'Signature spicy Hue beef noodle soup topped with house crab cake ($16.95).',
         sourceUrl: 'https://huerestaurantsj.example.com/menu.pdf',
-        sourceLabel: 'Menu Scan (OCR)',
+        sourceLabel: 'Menu (PDF)',
         sourceType: 'ocr_menu',
         modifierMatch: true,
       },
@@ -124,7 +123,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.6,
     ratingCount: 438,
     priceLevel: '$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 10:30 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=1715+Lundy+Ave+San+Jose',
@@ -138,7 +136,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           '"Best Saigon-style súp cua in North San Jose — ask for century egg & quail egg on top, thick broth with real lump crab." (r/SanJose)',
         sourceUrl: 'https://www.reddit.com/r/SanJose/',
-        sourceLabel: 'r/SanJose Mention',
+        sourceLabel: 'Reddit',
         sourceType: 'reddit',
         modifierMatch: true,
       },
@@ -147,9 +145,9 @@ const MOCK_PLACES: MockEntry[] = [
         matchedItemName: 'Bánh Cuốn Thịt Nướng',
         price: '$13.50',
         snippet: 'Fresh steamed rice rolls filled with minced pork & wood ear mushrooms.',
-        sourceUrl: 'https://www.reddit.com/r/SanJose/',
-        sourceLabel: 'Delivery Menu',
-        sourceType: 'delivery_menu',
+        sourceUrl: 'https://saigonstreeteats.example.com/menu',
+        sourceLabel: 'Menu',
+        sourceType: 'official_menu',
         modifierMatch: false,
       },
     },
@@ -164,7 +162,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 1120,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '9:30 AM – 9:00 PM',
     websiteUri: 'https://bbhannam.example.com/order',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Bun+Bo+Hue+An+Nam+Milpitas',
@@ -177,8 +174,8 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$11.95',
         snippet:
           '"They usually have Súp Cua on the weekend specials board near the register — super comforting when it rains." (Google Review)',
-        sourceUrl: 'https://www.google.com/maps/search/?api=1&query=Bun+Bo+Hue+An+Nam+Milpitas',
-        sourceLabel: 'Google Reviews',
+        sourceUrl: null,
+        sourceLabel: null,
         sourceType: 'google_review',
         modifierMatch: false,
       },
@@ -188,7 +185,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$16.50',
         snippet: 'House specialty spicy beef noodle soup with brisket, tendon, and pork blood.',
         sourceUrl: 'https://bbhannam.example.com/order',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: true,
       },
@@ -204,7 +201,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.2,
     ratingCount: 1650,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '10:30 AM – 9:30 PM',
     websiteUri: 'https://saigonseafood.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Saigon+Seafood+Harbor+Milpitas',
@@ -218,7 +214,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Cantonese-style crab meat & sweet corn soup (family bowl). Close cousin to Vietnamese súp cua.',
         sourceUrl: 'https://saigonseafood.example.com/menu#soups',
-        sourceLabel: 'Official Menu (Similar Dish)',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -234,7 +230,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 790,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 9:00 PM',
     websiteUri: 'https://comtamth.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=2855+El+Camino+Real+Santa+Clara',
@@ -248,7 +243,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Listed on online Toast menu under Starters: "Crab & Asparagus Soup (Súp Cua Măng Tây) — $13.25".',
         sourceUrl: 'https://comtamth.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -264,7 +259,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 1540,
     priceLevel: '$',
-    isOpenNow: false,
     todayHours: '9:00 AM – 8:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Kim+Long+San+Jose',
@@ -282,7 +276,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.2,
     ratingCount: 685,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:30 AM – 9:00 PM',
     websiteUri: 'https://phonam.example.com',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Nam+Sunnyvale',
@@ -300,7 +293,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.6,
     ratingCount: 5420,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:30 PM',
     websiteUri: 'https://dintaifungusa.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Din+Tai+Fung+Santa+Clara',
@@ -313,7 +305,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$17.50',
         snippet: 'Signature 18-fold soup dumplings steamed to order with rich pork broth ($17.50).',
         sourceUrl: 'https://dintaifungusa.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -329,7 +321,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 1120,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:30 PM',
     websiteUri: 'https://amarinthai.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=174+Castro+St+Mountain+View',
@@ -343,7 +334,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           'Northern Thai yellow coconut curry egg noodles topped with crispy fried noodles, pickled mustard greens & shallots ($18.95).',
         sourceUrl: 'https://amarinthai.example.com/menu#noodles',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: true,
       },
@@ -360,7 +351,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.3,
     ratingCount: 530,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 9:00 PM',
     websiteUri: 'https://saigoncitysm.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=San+Mateo+CA+Vietnamese',
@@ -373,7 +363,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$14.50',
         snippet: 'Starters: Súp Cua Măng Tây — shredded Dungeness crab & tender asparagus soup ($14.50).',
         sourceUrl: 'https://saigoncitysm.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -389,7 +379,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 2450,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '4:30 PM – 9:30 PM',
     websiteUri: 'https://ppqdungeness.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=PPQ+Dungeness+Island+San+Francisco',
@@ -402,7 +391,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$15.95',
         snippet: 'Soups: Dungeness crab meat and white asparagus soup, individual or family pot ($15.95).',
         sourceUrl: 'https://ppqdungeness.example.com/menu#soups',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -418,7 +407,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 3180,
     priceLevel: '$$$',
-    isOpenNow: true,
     todayHours: '5:00 PM – 9:30 PM',
     websiteUri: 'https://thanhlongsf.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Thanh+Long+San+Francisco',
@@ -431,7 +419,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$16.00',
         snippet: 'Classic Vietnamese crab and asparagus soup starter ($16.00).',
         sourceUrl: 'https://thanhlongsf.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -447,7 +435,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 640,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 11:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Little+Saigon+San+Francisco',
@@ -461,7 +448,7 @@ const MOCK_PLACES: MockEntry[] = [
         snippet:
           '"Surprisingly authentic Súp Cua with quail eggs and cilantro oil — open late in Little Saigon!" (r/FoodSanFrancisco)',
         sourceUrl: 'https://www.reddit.com/r/FoodSanFrancisco/',
-        sourceLabel: 'r/FoodSanFrancisco',
+        sourceLabel: 'Reddit',
         sourceType: 'reddit',
         modifierMatch: true,
       },
@@ -470,9 +457,9 @@ const MOCK_PLACES: MockEntry[] = [
         matchedItemName: 'Bún Bò Huế',
         price: '$17.95',
         snippet: 'Rich spicy lemongrass beef noodle soup served until 11 PM.',
-        sourceUrl: 'https://www.reddit.com/r/FoodSanFrancisco/',
-        sourceLabel: 'Delivery Menu',
-        sourceType: 'delivery_menu',
+        sourceUrl: 'https://bepvietsf.example.com/menu',
+        sourceLabel: 'Menu',
+        sourceType: 'official_menu',
         modifierMatch: true,
       },
     },
@@ -487,7 +474,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.5,
     ratingCount: 1190,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '11:00 AM – 8:30 PM',
     websiteUri: 'https://tayhooakland.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Tay+Ho+Oakland',
@@ -500,8 +486,8 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$13.50',
         snippet:
           '"Came for bánh cuốn and noticed Súp Cua on their specials — delicate crab broth, not overly thick." (Yelp review)',
-        sourceUrl: 'https://tayhooakland.example.com/menu',
-        sourceLabel: 'Yelp Reviews',
+        sourceUrl: 'https://www.yelp.com/biz/tay-ho-oakland-restaurant-oakland',
+        sourceLabel: 'Yelp',
         sourceType: 'web_review',
         modifierMatch: false,
       },
@@ -511,7 +497,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$15.50',
         snippet: 'House specialty handmade steamed rice rolls with pork, mushroom & cha lua.',
         sourceUrl: 'https://tayhooakland.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -527,7 +513,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.4,
     ratingCount: 2100,
     priceLevel: '$$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 9:00 PM',
     websiteUri: 'https://phoaosen.example.com/menu',
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=Pho+Ao+Sen+Oakland',
@@ -540,7 +525,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$13.95',
         snippet: 'Appetizers: Súp Cua Măng Tây — crab meat, egg ribbons, and white asparagus ($13.95).',
         sourceUrl: 'https://phoaosen.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -550,7 +535,7 @@ const MOCK_PLACES: MockEntry[] = [
         price: '$17.25',
         snippet: 'Spicy Hue-style beef and pork noodle soup ($17.25).',
         sourceUrl: 'https://phoaosen.example.com/menu',
-        sourceLabel: 'Official Menu',
+        sourceLabel: 'Menu',
         sourceType: 'official_menu',
         modifierMatch: false,
       },
@@ -566,7 +551,6 @@ const MOCK_PLACES: MockEntry[] = [
     rating: 4.7,
     ratingCount: 870,
     priceLevel: '$',
-    isOpenNow: true,
     todayHours: '10:00 AM – 10:00 PM',
     websiteUri: null,
     googleMapsUri: 'https://www.google.com/maps/search/?api=1&query=S+King+Rd+San+Jose+Birria',
@@ -578,9 +562,9 @@ const MOCK_PLACES: MockEntry[] = [
         matchedItemName: 'Quesabirria Tacos w/ Consomé (3 pcs)',
         price: '$14.00',
         snippet: 'Crispy red-dipped beef birria tacos with melted Oaxaca cheese & rich consomé ($14.00).',
-        sourceUrl: 'https://www.google.com/maps/search/?api=1&query=S+King+Rd+San+Jose+Birria',
-        sourceLabel: 'Delivery Menu',
-        sourceType: 'delivery_menu',
+        sourceUrl: 'https://birrierianeza.example.com/menu',
+        sourceLabel: 'Menu',
+        sourceType: 'official_menu',
         modifierMatch: true,
       },
     },
@@ -597,8 +581,10 @@ export function getMockRestaurantsForQuery(params: {
   lat: number;
   lng: number;
   radiusMiles: number;
+  nowMs?: number;
 }): VerifiedRestaurant[] {
   const { expansion, lat, lng, radiusMiles } = params;
+  const evalNowMs = params.nowMs ?? Date.now();
   if (expansion.queryType === 'non_food') {
     return [];
   }
@@ -666,6 +652,13 @@ export function getMockRestaurantsForQuery(params: {
     const distanceMiles = haversineMiles(lat, lng, place.lat, place.lng);
     if (distanceMiles > radiusMiles) continue;
 
+    const evaluatedHours = evaluateOpeningHours({
+      fallbackTodayHours: place.todayHours,
+      lat: place.lat,
+      lng: place.lng,
+      nowMs: evalNowMs,
+    });
+
     if (expansion.queryType === 'cuisine') {
       if (!place.cuisines.includes(inferredCuisine) && inferredCuisine !== 'restaurant') {
         continue;
@@ -673,6 +666,9 @@ export function getMockRestaurantsForQuery(params: {
       const isVegPlace = detectVegetarianContext({
         restaurantName: place.name,
       }).isVegetarianRestaurant;
+      const resolvedWebsite = classifyCardLink(place.websiteUri, {
+        googleMapsUri: place.googleMapsUri,
+      });
       results.push({
         placeId: place.placeId,
         name: place.name,
@@ -684,11 +680,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence:
           queryWantsVeg && !isVegPlace
             ? makeMockCuisineOnlyEvidence()
@@ -697,8 +694,8 @@ export function getMockRestaurantsForQuery(params: {
                 matchedItemName: `${queryWantsVeg ? 'Vegetarian ' : ''}${expansion.canonicalName} Cuisine`,
                 price: null,
                 snippet: `Nearby ${place.cuisineLabel} within ${distanceMiles} mi.`,
-                sourceUrl: place.websiteUri ?? place.googleMapsUri,
-                sourceLabel: place.websiteUri ? 'Official Website' : 'Google Maps',
+                sourceUrl: resolvedWebsite?.url ?? null,
+                sourceLabel: resolvedWebsite?.label ?? null,
                 sourceType: 'official_menu',
                 modifierMatch: queryWantsVeg && isVegPlace,
                 verifiedAt: Date.now(),
@@ -758,11 +755,12 @@ export function getMockRestaurantsForQuery(params: {
           rating: place.rating,
           ratingCount: place.ratingCount,
           priceLevel: place.priceLevel,
-          isOpenNow: place.isOpenNow,
-          todayHours: place.todayHours,
+          isOpenNow: evaluatedHours.isOpenNow,
+          todayHours: evaluatedHours.todayHours,
           websiteUri: place.websiteUri,
           googleMapsUri: place.googleMapsUri,
           cuisineLabel: place.cuisineLabel,
+          placesHydrated: true,
           evidence: matchedEntry,
         });
       }
@@ -784,11 +782,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: guarded,
       });
     } else if (place.cuisines.includes(inferredCuisine)) {
@@ -803,11 +802,12 @@ export function getMockRestaurantsForQuery(params: {
         rating: place.rating,
         ratingCount: place.ratingCount,
         priceLevel: place.priceLevel,
-        isOpenNow: place.isOpenNow,
-        todayHours: place.todayHours,
+        isOpenNow: evaluatedHours.isOpenNow,
+        todayHours: evaluatedHours.todayHours,
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: makeMockCuisineOnlyEvidence(),
       });
     }

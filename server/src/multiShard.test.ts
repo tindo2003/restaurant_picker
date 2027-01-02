@@ -498,61 +498,61 @@ describe('Shard-safe restaurant_place_links migration & cross-shard isolation', 
       'bun_rieu',
     );
 
-    const mockFetch: HydratorFetchFn = async (_url, init) => {
-      const body = JSON.parse(String(init?.body ?? '{}')) as {
-        textQuery?: string;
-      };
-      const q = (body.textQuery ?? '').toLowerCase();
-      if (q.includes('la closed')) {
-        return new Response(
-          JSON.stringify({
-            places: [
-              {
-                id: 'ChIJ-LA-CLOSED-1',
-                displayName: { text: 'LA Closed Noodle' },
-                formattedAddress: '100 Main St, Los Angeles, CA 90012',
-                location: { latitude: 34.052, longitude: -118.243 },
-                businessStatus: 'CLOSED_PERMANENTLY',
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+    const detailsById: Record<string, Record<string, unknown>> = {
+      'ChIJ-LA-CLOSED-1': {
+        id: 'ChIJ-LA-CLOSED-1',
+        displayName: { text: 'LA Closed Noodle' },
+        formattedAddress: '100 Main St, Los Angeles, CA 90012',
+        location: { latitude: 34.052, longitude: -118.243 },
+        businessStatus: 'CLOSED_PERMANENTLY',
+      },
+      'ChIJ-BAY-OPEN-1': {
+        id: 'ChIJ-BAY-OPEN-1',
+        displayName: { text: 'Bay Pho Spot' },
+        formattedAddress: '100 Main St, San Jose, CA 95112',
+        location: { latitude: 37.332, longitude: -121.856 },
+        businessStatus: 'OPERATIONAL',
+        rating: 4.6,
+        userRatingCount: 300,
+      },
+      'ChIJ-BAY-OPEN-2': {
+        id: 'ChIJ-BAY-OPEN-2',
+        displayName: { text: 'Bay Bun Spot' },
+        formattedAddress: '100 Main St, San Jose, CA 95112',
+        location: { latitude: 37.334, longitude: -121.858 },
+        businessStatus: 'OPERATIONAL',
+        rating: 4.5,
+        userRatingCount: 200,
+      },
+    };
+
+    const mockFetch: HydratorFetchFn = async (url, init) => {
+      if (url.includes(':searchText')) {
+        const body = JSON.parse(String(init?.body ?? '{}')) as {
+          textQuery?: string;
+        };
+        const q = (body.textQuery ?? '').toLowerCase();
+        const id = q.includes('la closed')
+          ? 'ChIJ-LA-CLOSED-1'
+          : q.includes('bay pho')
+            ? 'ChIJ-BAY-OPEN-1'
+            : 'ChIJ-BAY-OPEN-2';
+        return new Response(JSON.stringify({ places: [{ id }] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
       }
-      if (q.includes('bay pho')) {
-        return new Response(
-          JSON.stringify({
-            places: [
-              {
-                id: 'ChIJ-BAY-OPEN-1',
-                displayName: { text: 'Bay Pho Spot' },
-                formattedAddress: '100 Main St, San Jose, CA 95112',
-                location: { latitude: 37.332, longitude: -121.856 },
-                businessStatus: 'OPERATIONAL',
-                rating: 4.6,
-                userRatingCount: 300,
-              },
-            ],
-          }),
-          { status: 200, headers: { 'Content-Type': 'application/json' } },
-        );
+      const match = /\/places\/([^/?]+)$/.exec(url);
+      if (match) {
+        const place = detailsById[decodeURIComponent(match[1])];
+        if (place) {
+          return new Response(JSON.stringify(place), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
       }
-      return new Response(
-        JSON.stringify({
-          places: [
-            {
-              id: 'ChIJ-BAY-OPEN-2',
-              displayName: { text: 'Bay Bun Spot' },
-              formattedAddress: '100 Main St, San Jose, CA 95112',
-              location: { latitude: 37.334, longitude: -121.858 },
-              businessStatus: 'OPERATIONAL',
-              rating: 4.5,
-              userRatingCount: 200,
-            },
-          ],
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      );
+      return new Response('{}', { status: 404 });
     };
 
     try {

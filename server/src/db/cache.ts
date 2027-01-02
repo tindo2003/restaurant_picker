@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { OpeningPeriod } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -95,6 +96,9 @@ export interface CachedPlace {
   priceLevel: PriceLevel;
   isOpenNow: boolean | null;
   todayHours: string | null;
+  weekdayDescriptions?: string[] | null;
+  openingPeriods?: OpeningPeriod[] | null;
+  utcOffsetMinutes?: number | null;
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;
@@ -240,6 +244,10 @@ export interface DishCacheStore {
   getPlaceLink(key: RestaurantLinkKey): Promise<RestaurantPlaceLink | null>;
   setPlaceLink(key: RestaurantLinkKey, googlePlaceId: string): Promise<void>;
   deletePlaceLinksForShard(shardId: string): Promise<number>;
+  getRestaurantKeysByGooglePlaceId(googlePlaceId: string): string[];
+  getRestaurantKeysByGooglePlaceIds(
+    googlePlaceIds: string[],
+  ): Map<string, string[]>;
   getStageBVerdicts(
     normalizedQuery: string,
     mode: StageBMode,
@@ -266,11 +274,28 @@ export interface DishCacheStore {
   close(): void;
 }
 
-const HOURS_ONLY_MODIFIERS = new Set([
+// Must stay aligned with UNMATCHED_PLACE_LINK_SENTINEL & CLOSED_PERMANENTLY_LINK_PREFIX
+// in services/placesHydrator.ts (kept local here to avoid a circular dependency).
+const UNMATCHED_PLACE_LINK_SENTINEL = '__UNMATCHED__';
+const CLOSED_PERMANENTLY_LINK_PREFIX = '__CLOSED_PERMANENTLY__';
+
+function isPlaceLinkSentinel(googlePlaceId: string): boolean {
+  return (
+    googlePlaceId === UNMATCHED_PLACE_LINK_SENTINEL ||
+    googlePlaceId === CLOSED_PERMANENTLY_LINK_PREFIX ||
+    googlePlaceId.startsWith(`${CLOSED_PERMANENTLY_LINK_PREFIX}:`)
+  );
+}
+
+export const HOURS_ONLY_MODIFIERS: ReadonlySet<string> = new Set([
   'open_late',
   'late_night',
   'after_midnight',
 ]);
+
+export function isHoursOnlyModifier(modifier: string): boolean {
+  return HOURS_ONLY_MODIFIERS.has(canonicalKey(modifier));
+}
 
 export function buildDishKey(canonicalDish: string, modifiers: string[]): string {
   const base = canonicalKey(canonicalDish);
@@ -436,6 +461,10 @@ export class DishCacheDb implements DishCacheStore {
     }
 
     this.migrateRestaurantPlaceLinks();
+    this.db.exec(`
+      CREATE INDEX IF NOT EXISTS idx_restaurant_place_links_google_place_id
+        ON restaurant_place_links (google_place_id);
+    `);
   }
 
   /**
@@ -830,6 +859,64 @@ export class DishCacheDb implements DishCacheStore {
       )
       .run(lowerBound, upperBound);
     return Number(info.changes ?? 0);
+  }
+
+  getRestaurantKeysByGooglePlaceId(googlePlaceId: string): string[] {
+    const trimmed = googlePlaceId.trim();
+    if (!trimmed || isPlaceLinkSentinel(trimmed)) {
+      return [];
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT restaurant_key
+         FROM restaurant_place_links
+         WHERE google_place_id = ?
+         ORDER BY restaurant_key ASC`,
+      )
+      .all(trimmed) as Array<{ restaurant_key: string }>;
+    return rows.map((row) => row.restaurant_key);
+  }
+
+  getRestaurantKeysByGooglePlaceIds(
+    googlePlaceIds: string[],
+  ): Map<string, string[]> {
+    const out = new Map<string, string[]>();
+    const uniqueIds = Array.from(
+      new Set(
+        googlePlaceIds
+          .map((id) => id.trim())
+          .filter((id) => Boolean(id) && !isPlaceLinkSentinel(id)),
+      ),
+    );
+    if (uniqueIds.length === 0) {
+      return out;
+    }
+
+    const CHUNK = 100;
+    for (let i = 0; i < uniqueIds.length; i += CHUNK) {
+      const chunk = uniqueIds.slice(i, i + CHUNK);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = this.db
+        .prepare(
+          `SELECT google_place_id, restaurant_key
+           FROM restaurant_place_links
+           WHERE google_place_id IN (${placeholders})
+           ORDER BY google_place_id ASC, restaurant_key ASC`,
+        )
+        .all(...chunk) as Array<{
+        google_place_id: string;
+        restaurant_key: string;
+      }>;
+      for (const row of rows) {
+        const existing = out.get(row.google_place_id);
+        if (existing) {
+          existing.push(row.restaurant_key);
+        } else {
+          out.set(row.google_place_id, [row.restaurant_key]);
+        }
+      }
+    }
+    return out;
   }
 
   async getStageBVerdicts(

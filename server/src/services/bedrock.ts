@@ -1320,7 +1320,7 @@ export async function classifyDishCandidatesListwise(
 
   const maxTokens = Math.max(
     420,
-    Math.min(1800, params.candidates.length * 26 + 140),
+    Math.min(2600, params.candidates.length * 26 + 140),
   );
   const modelOrder = Array.from(
     new Set([config.bedrockExpandModelId, config.bedrockFastModelId]),
