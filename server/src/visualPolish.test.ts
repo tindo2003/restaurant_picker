@@ -303,7 +303,8 @@ describe('Issue 12 visual polish CSS & component contracts', () => {
     expect(restaurantCard).toContain('place-meta-sep');
     expect(restaurantCard).toContain('aria-hidden="true"');
     expect(restaurantCard).toMatch(/idx\s*>\s*0/);
-    expect(restaurantCard).toContain('restaurant.todayHours?.trim()');
+    expect(restaurantCard).toContain('openState.hoursText');
+    expect(restaurantCard).not.toContain('restaurant.todayHours?.trim()');
   });
 
   it('applies zine styling to Leaflet popups, controls, and unverified legend dots with zero inline popup styles in MapView', () => {

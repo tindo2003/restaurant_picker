@@ -282,7 +282,7 @@ export function RestaurantCard({
       ),
     });
   }
-  const todayHours = openState.hoursText ?? restaurant.todayHours?.trim() ?? null;
+  const todayHours = openState.hoursText;
   if (todayHours) {
     metaItems.push({
       key: 'hours',

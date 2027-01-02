@@ -484,3 +484,19 @@ export function getMockModeCoverageNotice({
   }
   return `Sample mode only covers Bay Area cities (${city} is outside sample coverage). Pick a Bay Area city above to explore sample results.`;
 }
+
+export function getCoverageNotice({
+  mockMode,
+  committedLocation,
+  hasSearched,
+}: MockModeCoverageNoticeInput): string | null {
+  const mockNotice = getMockModeCoverageNotice({
+    mockMode,
+    committedLocation,
+    hasSearched,
+  });
+  if (mockNotice) return mockNotice;
+  if (!hasSearched || committedLocation.isBayArea) return null;
+  const city = formatShortCityLabel(committedLocation.label, 'selected area');
+  return `${city} is outside DishMap's Bay Area coverage. Results come from a live check and may be incomplete.`;
+}

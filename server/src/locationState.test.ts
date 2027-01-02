@@ -9,6 +9,7 @@ import {
   committedLocationFromPreset,
   createAsyncRequestGuard,
   formatShortCityLabel,
+  getCoverageNotice,
   getMockModeCoverageNotice,
   isAbortError,
   isCoordsInBayArea,
@@ -556,6 +557,14 @@ describe('locationState (Issue 4)', () => {
           hasSearched: true,
         }),
       ).toBeNull();
+
+      const liveNotice = getCoverageNotice({
+        mockMode: false,
+        committedLocation: NYC_COMMITTED,
+        hasSearched: true,
+      });
+      expect(liveNotice).toContain('New York');
+      expect(liveNotice).toMatch(/outside/i);
 
       // Hidden for Bay Area locations even in mock mode
       expect(

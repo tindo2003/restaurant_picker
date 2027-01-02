@@ -34,7 +34,7 @@ import {
   committedLocationFromPreset,
   createAsyncRequestGuard,
   formatShortCityLabel,
-  getMockModeCoverageNotice,
+  getCoverageNotice,
   isCoordsInBayArea,
   isDraftLocationDirty,
   requestGeocodeLocation,
@@ -1308,7 +1308,7 @@ export function App() {
     serverMockMode,
   );
 
-  const mockModeCoverageNotice = getMockModeCoverageNotice({
+  const mockModeCoverageNotice = getCoverageNotice({
     mockMode: effectiveMockMode,
     committedLocation,
     hasSearched: state.hasSearched,
