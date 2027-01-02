@@ -15,8 +15,8 @@ describe('issue #69 client UI leftovers', () => {
     const mapView = readRepoFile('client/src/components/MapView.tsx');
     expect(mapView).toContain('closeButton: true');
     expect(mapView).toContain("event.key !== 'Escape'");
-    expect(mapView).toContain('basemaps.cartocdn.com/light_all');
-    expect(mapView).toContain('CARTO');
+    expect(mapView).toContain('World_Light_Gray_Base');
+    expect(mapView).toContain('Esri');
     expect(mapView).toContain('createPinIcon(r.evidence.tier, isSelected, index + 1)');
     expect(mapView).not.toContain('tile.openstreetmap.org');
   });
@@ -34,7 +34,8 @@ describe('issue #69 client UI leftovers', () => {
     const filterBar = readRepoFile('client/src/components/FilterBar.tsx');
     expect(app).toContain('role="tablist"');
     expect(app).toContain('role="tab"');
-    expect(css).toMatch(/\.field-clear-btn:focus-visible\s*\{[\s\S]*?outline:\s*none;/);
+    expect(css).toMatch(/\.field-clear-btn:focus-visible\s*\{[\s\S]*?outline:\s*2px solid/);
+    expect(css).toMatch(/\.zine-field:has\(\.field-clear-btn:focus-visible\)/);
     expect(filterBar).toContain("{summaryText}{' '}");
   });
 

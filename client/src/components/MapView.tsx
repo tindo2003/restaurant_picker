@@ -123,12 +123,14 @@ export function MapView({
       zoomControl: true,
     });
 
-    L.tileLayer('https://{s}.basemaps.cartocdn.com/light_all/{z}/{x}/{y}{r}.png', {
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors &copy; <a href="https://carto.com/attributions">CARTO</a>',
-      subdomains: 'abcd',
-      maxZoom: 19,
-    }).addTo(map);
+    L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}',
+      {
+        attribution:
+          'Tiles &copy; Esri &mdash; Esri, DeLorme, NAVTEQ, and the GIS User Community',
+        maxZoom: 16,
+      },
+    ).addTo(map);
 
     const sizingController = createMapSizingController({
       getContainerSize: () => {
@@ -223,7 +225,7 @@ export function MapView({
         icon: createUserOriginIcon(),
         title: 'Search center',
         alt: 'Search center',
-        zIndexOffset: 500,
+        zIndexOffset: 50,
       })
         .bindTooltip('Search center', { direction: 'top' })
         .addTo(map);

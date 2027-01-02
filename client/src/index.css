@@ -292,8 +292,13 @@ a:focus-visible {
   color: var(--ink);
 }
 
+.zine-field:has(.field-clear-btn:focus-visible) {
+  box-shadow: none;
+}
+
 .field-clear-btn:focus-visible {
-  outline: none;
+  outline: 2px solid var(--awning-btn);
+  outline-offset: 2px;
   color: var(--ink);
 }
 
