@@ -39,6 +39,11 @@ import {
   ORIGINAL_HOME_PATH,
   resolveHomeRefreshAction,
 } from '../utils/homeRefresh';
+import {
+  draftQueryDiffersFromActive,
+  resolveDisplayedSearchQuery,
+  shouldAcceptSearchSubmit,
+} from '../utils/searchSession';
 import { isVoicePickerValue, LANGUAGE_PACKS } from '../voice/languagePacks';
 import { formatProgress } from '../voice/modelCache';
 import { useVoiceSearch } from '../voice/useVoiceSearch';
@@ -90,6 +95,7 @@ interface SearchBarProps {
   widenNotice?: WidenNotice | null;
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
+  activeQuery?: string | null;
   mockMode: boolean;
   searchSource?: 'local_index' | 'live_pipeline' | 'mock' | null;
   expansion: DishExpansion | null;
@@ -118,6 +124,7 @@ export function SearchBar({
   widenNotice = null,
   onSubmit,
   loading,
+  activeQuery = null,
   mockMode,
   searchSource,
   expansion,
@@ -168,8 +175,14 @@ export function SearchBar({
     hasSearched,
     mobileFormExpanded,
   );
+  const displayedQuery = resolveDisplayedSearchQuery({
+    draftQuery: query,
+    activeQuery,
+    hasSearched,
+    searchInFlight: loading,
+  });
   const mobileSummary = formatMobileHeaderSummary({
-    query,
+    query: displayedQuery,
     locationLabel: committedLocation.label,
     radiusMiles,
   });
@@ -229,9 +242,10 @@ export function SearchBar({
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
     voice.cancel(false);
-    if (geocoding || loading) return;
-    if (!query.trim()) {
-      dishInputRef.current?.focus();
+    if (!shouldAcceptSearchSubmit({ geocoding, query })) {
+      if (!query.trim()) {
+        dishInputRef.current?.focus();
+      }
       return;
     }
     dispatchMobileForm({ type: 'search_submitted' });
@@ -252,11 +266,13 @@ export function SearchBar({
 
   const regionWord = committedLocation.isBayArea ? 'Bay Area' : 'nearby';
   const heroHeading = buildHeroHeading({
-    query,
+    query: displayedQuery,
     committedLocation,
     expansion,
     hasSearched,
   });
+  const queryDraftDirty = draftQueryDiffersFromActive(query, displayedQuery);
+  const showCheckingButton = loading && !queryDraftDirty;
 
   const heroSubtitle =
     hasSearched && expansion
@@ -270,7 +286,9 @@ export function SearchBar({
             : expansion.queryType === 'cuisine'
               ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
               : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
-      : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
+      : loading && displayedQuery.trim()
+        ? `Checking real ${regionWord} menus for ${displayedQuery.trim()}.`
+        : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
 
   const draftDirty = isDraftLocationDirty(locationInput, committedLocation);
   const committedShort = formatShortCityLabel(
@@ -563,14 +581,14 @@ export function SearchBar({
               id="search-submit-btn"
               type="submit"
               className="zine-go"
-              disabled={loading || geocoding || !query.trim()}
+              disabled={geocoding || !query.trim()}
             >
               {geocoding ? (
                 <>
                   <Loader2 size={16} className="spin" aria-hidden="true" />
                   Locating…
                 </>
-              ) : loading ? (
+              ) : showCheckingButton ? (
                 <>
                   <Loader2 size={16} className="spin" aria-hidden="true" />
                   Checking
@@ -618,6 +636,13 @@ export function SearchBar({
                   {trimmedDraft
                     ? `Showing results for ${committedShort} — press Find dish to search "${trimmedDraft}".`
                     : `Showing results for ${committedShort} — enter a location and press Find dish.`}
+                </p>
+              )}
+              {(hasSearched || loading) && queryDraftDirty && !geocoding && (
+                <p className="location-draft-hint" role="status">
+                  {query.trim()
+                    ? `Showing results for "${displayedQuery.trim()}" — press Find dish to search "${query.trim()}".`
+                    : `Showing results for "${displayedQuery.trim()}" — enter a dish and press Find dish.`}
                 </p>
               )}
             </div>
