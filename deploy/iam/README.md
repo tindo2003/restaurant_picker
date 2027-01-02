@@ -41,7 +41,15 @@ Copy the resulting Role ARN (`arn:aws:iam::236553837104:role/DishMapGitHubEvalRo
 - Name: `AWS_EVAL_ROLE_ARN`
 - Value: `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole`
 
-> Note: Weekly `live-eval.yml` is **Bedrock-only** and does NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets. The OIDC trust policy is scoped strictly to `refs/heads/main`.
+To update the existing role's trust policy so same-repo PRs touching prompt/retrieval files can run `.github/workflows/pr-prompt-eval.yml` (`eval:drift` + `eval --current-only`):
+
+```bash
+aws iam update-assume-role-policy \
+  --role-name DishMapGitHubEvalRole \
+  --policy-document file://deploy/iam/github-actions-eval-oidc-trust.json
+```
+
+> Note: Both `live-eval.yml` and `pr-prompt-eval.yml` are **Bedrock-only** and do NOT require `GOOGLE_PLACES_API_KEY` in GitHub Secrets. `pr-prompt-eval.yml` explicitly blocks untrusted fork PRs (`github.event.pull_request.head.repo.full_name == github.repository`) and optionally supports a separate Bedrock-only role via `AWS_PR_EVAL_ROLE_ARN` (falling back to `AWS_EVAL_ROLE_ARN`).
 
 ## 3. Grant the Existing EC2 Instance Profile `s3:PutObject` on `telemetry/*`
 

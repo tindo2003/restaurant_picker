@@ -9,6 +9,7 @@ This runbook defines the exact triage, root-cause diagnosis, remediation, and ve
 | Signal / Alert | Workflow / Command | Hard Gate or Soft Warn | Immediate Action | Jump To |
 | :--- | :--- | :--- | :--- | :--- |
 | Red PR check: `CI & Offline Eval Gate` | `.github/workflows/ci-eval.yml` | **Hard (blocks merge)** | Do not merge PR; reproduce locally in `< 30s` at `$0`. | [§1 Loop 1](#1-loop-1--pr-offline-gate-failures-ci-evalyml) |
+| Red PR check: `PR Live Prompt & Retrieval Eval` | `.github/workflows/pr-prompt-eval.yml` | **Hard (blocks merge on prompt/retrieval PRs)** | Reproduce `eval:drift` & `eval --current-only` locally with `--max-budget-usd 0.20`. | [§2.2–2.3](#22-stage-b-30-pair-bedrock-drift-failure-evaldrift) |
 | GitHub Issue labeled `eval-regression` | `.github/workflows/live-eval.yml` | **Hard (weekly live)** | Download Step Summary & `dashboard.html` artifact; classify drift vs code vs DB vs IAM. | [§2 Loop 2](#2-loop-2--weekly-live-llm--real-db-eval-failures-live-evalyml) |
 | `[publish] BLOCKED` on S3 index upload | `indexer gate` / `indexer publish` | **Hard (blocks S3 push)** | Do not pass `--force`; fix index artifact or investigate counterfactual retrieval diff. | [§3 Loop 3](#3-loop-3--index-artifact-release-gate-blocked-indexer-gate--publish) |
 | GitHub Issue labeled `canary-outage` | `.github/workflows/canary.yml` | **Hard (prod outage)** | Check live `/api/health` immediately; inspect EC2 via AWS SSM; rollback if bad deploy. | [§4 Loop 4](#4-loop-4--production-canary-outage--online-judge-warnings) |
@@ -27,10 +28,11 @@ npm run test
 (cd indexer && npm test)
 npm run build
 npm run eval:tier0:ci
+npm run eval:search:ci
 ```
 
-### 1.1 Tier 0 Fixture FP Trap (`> 0%`), Tier-Ordering, or Abstention Violation
-- **What failed:** `confirmedFalsePositiveRatePct > 0`, `tierOrderViolations > 0`, or `abstentionViolations > 0` in `server/src/eval/runTier0Eval.ts`.
+### 1.1 Tier 0 Fixture Closed-World FP Leak (`> 0%`), Tier-Ordering, or Abstention Violation
+- **What failed:** `confirmedFalsePositiveRatePct > 0`, `tierOrderViolations > 0`, or `abstentionViolations > 0` in `server/src/eval/runTier0Eval.ts`. In `--fixture` mode, every dish placed in `confirmed_menu` is graded against the exhaustive closed-world `FIXTURE_CLOSED_WORLD_GROUND_TRUTH` set, so **any** unexpected dish (even one unlisted in `falsePositiveTraps`) triggers `closed-world:unexpected-dish`.
 - **Inspect:** Re-run with `--only <case-id>` to see the exact dish and trap hit:
   ```bash
   npm run eval:tier0 -- --fixture --only tier0-sup-cua
@@ -40,18 +42,29 @@ npm run eval:tier0:ci
   2. **Ranking order regression:** `similar_dish` ranked ahead of `confirmed_menu`. Check the sort comparator in `localMenuIndex.ts` and `shared/sortRestaurants.ts`.
   3. **Abstention leak:** Absent query (`zanzibari urojo mix`) matched relaxed OR / vector tail. Confirm Stage B / fail-closed gating rejects unmatched candidates.
 
-### 1.2 Baseline Ratchet Regression (Recall / MRR@5 / NDCG@5 Drop, or Per-Case Regression)
-- **What failed:** `server/src/eval/compare.ts` detected a metric drop beyond threshold (e.g., `expectedSignalRecallPct` drop `> 0%`, `mrrAt5`/`ndcgAt5` drop `> 0.05`, or a previously passing case flipped to `FAIL`).
+### 1.2 Baseline Ratchet Regression (Recall / Confirmed Volume / MRR@5 / NDCG@5 Drop, or Per-Case Regression)
+- **What failed:** `server/src/eval/compare.ts` detected a metric drop beyond threshold (e.g., `expectedSignalRecallPct` drop `> 0%`, `totalConfirmedRestaurants` drop `> 0`, per-case `confirmedCount` drop, `mrrAt5`/`ndcgAt5` drop `> 0.05` with `idealDcg` normalized against known relevant count, or a previously passing case flipped to `FAIL`).
 - **Actions:**
   1. Inspect the GFM delta table in the GitHub Actions Step Summary or local output.
   2. Fix the retrieval/scoring regression in `localMenuIndex.ts` or `dishExpander.ts`.
-  3. **Only if you intentionally added/edited eval cases** in `tier0Dataset.ts` (and manually verified 0% FP traps, 100% recall, and sane top-1 rankings), refresh the committed baseline in the same PR:
+  3. **Only if you intentionally added/edited eval cases** in `tier0Dataset.ts` (and manually verified 0% closed-world FP, 100% recall, and sane top-1 rankings), refresh the committed baseline in the same PR:
      ```bash
      npm run eval:tier0 -- --fixture --update-baseline src/eval/baselines/tier0-fixture.baseline.json
      ```
      Never update the baseline to mask an unexplained metric drop.
 
-### 1.3 Metamorphic Invariance Failure (`server/src/eval/metamorphic.test.ts`)
+### 1.3 SearchEngine End-to-End Replay Failure (`eval:search:ci`)
+- **What failed:** `server/src/eval/runSearchEngineEval.ts` detected a failure across non-food guards, progressive radius auto-widening (`2 → 5 → 10 → 15 mi`), Keep-and-Backfill venue deduplication / `CLOSED_PERMANENTLY` fallback, or web grounding citation & dietary verification.
+- **Inspect:** Re-run the specific scenario locally at `$0`:
+  ```bash
+  npm run eval:search -- --only <scenario-id> --strict
+  ```
+- **Common root causes & fixes:**
+  1. **Non-food leak:** Check `isDeterministicNonFoodQuery` (`dishExpander.ts`) and Stage 1 `queryType === 'non_food'` early-exit in `searchEngine.ts`.
+  2. **Duplicate venue emission:** Check `seenPlaceIds` / `seenVenues` seeding inside `handleStreamedLocalRestaurant` in `searchEngine.ts`.
+  3. **Uncited confirmed claim or FP/dietary leak:** Check `finalizeGroundedEvidence` (`dishMatcher.ts`) and `isUncitedConfirmed` / `failsVegCheck` in `verifier.ts`.
+
+### 1.4 Metamorphic Invariance Failure (`server/src/eval/metamorphic.test.ts`)
 Run the suite directly: `npx --workspace=server vitest run src/eval/metamorphic.test.ts`.
 
 | Failed Property | Likely Root Cause | Where to Fix |
@@ -63,17 +76,17 @@ Run the suite directly: `npx --workspace=server vitest run src/eval/metamorphic.
 | **5. Abstention** (absent dish returns `> 0`) | Relaxed OR / vector tail bypassed Stage B fail-closed guard. | `server/src/services/localMenuIndex.ts` |
 | **6. Cache-mode isolation** (`hyde:` vs `raw:`) | Cache key dropped mode discriminator or overwrote `canonical_title` in `hyde_cache`. | `server/src/services/localMenuIndex.ts`, `server/src/db/cache.ts` |
 
-### 1.4 Warm Stage B Cache Hit `< 100%` or Stage B Omissions `> 0%`
-- **What failed:** The warm pass still invoked Bedrock (`warmUsedBedrock = true`) or Stage B returned fewer verdicts than requested.
+### 1.5 Warm Stage B Cache Hit `< 100%` or Stage B Omissions `> 0%`
+- **What failed:** The warm pass still invoked Bedrock (`warmUsedBedrock = true`), 0 non-abstention queries exercised Stage B (fail-closed `0%`), or Stage B returned fewer verdicts than requested.
 - **Actions:**
   1. Check `stageBQueryKey` normalization and `computeDishSignatureHash` determinism in `localMenuIndex.ts`.
   2. Verify every Stage B candidate ID maps cleanly back to `signatureHash` in `parseStageBVerdictsResponse` (`server/src/services/bedrock.ts`).
 
 ---
 
-## 2. Loop 2 — Weekly Live LLM & Real-DB Eval Failures (`live-eval.yml`)
+## 2. Loop 2 — Weekly Live LLM & Real-DB Eval Failures (`live-eval.yml` & `pr-prompt-eval.yml`)
 
-When `live-eval.yml` fails, it opens or comments on an **`eval-regression`** GitHub Issue and uploads `dashboard.html` + `eval-history.jsonl` as workflow artifacts (and syncs them to `s3://dishmap-menu-index-236553837104/eval/`).
+When `live-eval.yml` fails, it opens or comments on an **`eval-regression`** GitHub Issue and uploads `dashboard.html` + `eval-history.jsonl` as workflow artifacts (and syncs them to `s3://dishmap-menu-index-236553837104/eval/`). Every weekly run passes `--compare-history "$PWD/eval-results/eval-history.jsonl"` to ratchet against the latest passing S3 run in addition to enforcing absolute `hardMin` floors. PRs touching `server/src/services/{bedrock,dishExpander,localMenuIndex}.ts` also trigger `.github/workflows/pr-prompt-eval.yml` (`eval:drift` + `eval --current-only`, capped at `$0.20`/suite) pre-merge.
 
 **First step for every `eval-regression` issue:** Inspect the failed step logs and Step Summary:
 ```bash
@@ -84,8 +97,8 @@ gh run view <RUN_ID> -R tuenghile/restaurant_picker --log-failed | tail -200
 ### 2.1 AWS OIDC or S3 Pull Failure (`pull_s3` / `Configure AWS credentials`)
 - **Symptom:** `Not authorized to perform sts:AssumeRoleWithWebIdentity`, `AccessDenied`, or unexpected S3 error on `eval-history.jsonl`.
 - **Actions:**
-  1. Verify `live-eval.yml` ran on `--ref main` (trust policy rejects feature branches).
-  2. Verify `DishMapGitHubEvalRole` trust policy includes **both** the GitHub immutable subject (`repo:tuenghile@115675350/restaurant_picker@1514488501:ref:refs/heads/main`) and standard subject (`repo:tuenghile/restaurant_picker:ref:refs/heads/main`) per [`deploy/iam/github-actions-eval-oidc-trust.json`](../deploy/iam/github-actions-eval-oidc-trust.json).
+  1. Verify `live-eval.yml` ran on `--ref main` (or for `pr-prompt-eval.yml`, a same-repo PR after updating the trust policy to include `:pull_request`).
+  2. Verify `DishMapGitHubEvalRole` trust policy includes **both** the GitHub immutable subject and standard subject formats per [`deploy/iam/github-actions-eval-oidc-trust.json`](../deploy/iam/github-actions-eval-oidc-trust.json).
   3. Confirm `AWS_EVAL_ROLE_ARN` secret matches `arn:aws:iam::236553837104:role/DishMapGitHubEvalRole` and policy includes `s3:ListBucket` + `s3:GetObject` + `s3:PutObject` (`eval/*`).
   4. Note: `live-eval.yml` guards S3 history re-upload on `steps.pull_s3.outcome == 'success'`, so a failed S3 pull will never clobber `eval-history.jsonl`.
 
@@ -103,7 +116,7 @@ gh run view <RUN_ID> -R tuenghile/restaurant_picker --log-failed | tail -200
   2. Never loosen `reject` labels in `stageBDriftDataset.ts` to make a drifted model pass.
 
 ### 2.3 Layer 1 Query & Vibe Expander Failure (`runEval.ts --current-only`)
-- **Hard gate:** `validJsonPct < 100%`, `vibePromptLeaks > 0`, `queryTypeAccPct` drops `> 5%`, or `judgeAvg < 4.0` (or drops `> 0.30`).
+- **Hard gate:** `validJsonPct < 100%`, `vibePromptLeaks > 0`, `queryTypeAccPct < 85%` (or drops `> 5%` vs baseline), or `judgeAvg < 4.0` (or drops `> 0.30` vs baseline).
 - **Reproduce locally:**
   ```bash
   npm run eval -- --current-only --strict --max-budget-usd 0.25
@@ -115,13 +128,14 @@ gh run view <RUN_ID> -R tuenghile/restaurant_picker --log-failed | tail -200
   4. **Judge unavailable (`judgeAvg = 0`):** Confirm Bedrock access to `deepseek.v3.2` / `us.anthropic.claude-sonnet-4-6`.
 
 ### 2.4 Tier 0 Real-DB Failure (`eval:tier0 --db ... --qrels ...`)
-- **Hard gates:**
+- **Hard gates (enforced both against absolute `hardMin` floors and against the latest passing S3 `eval-history.jsonl` baseline):**
   - `confirmedFalsePositiveRatePct > 0%`
   - `tierOrderViolations > 0` or `abstentionViolations > 0`
-  - `warmStageBCacheHitRatePct < 100%`
+  - `warmStageBCacheHitRatePct < 100%` (fails closed at `0%` if 0 non-abstention queries hit Stage B)
   - `stageBOmissionRatePct > 5%` (warn `> 0%`)
-  - `expectedSignalRecallPct` drops `> 3%` (warn `1–3%`)
-  - `mrrAt5`, `ndcgAt5`, `qrelsNdcgAt10`, or `qrelsPrecisionAt5` drops `> 0.05` (warn `0.02–0.05`)
+  - `expectedSignalRecallPct < 80%` OR drops `> 3%` vs baseline (warn `< 85%` or drop `1–3%`)
+  - `totalConfirmedRestaurants < 50` OR drops below `75%` of baseline (warn `< 88%`), plus per-case `confirmedCount` collapse (`-> 0` or `< 50%` of baseline when baseline `>= 3`)
+  - `mrrAt5 < 0.75`, `ndcgAt5 < 0.70`, `qrelsPrecisionAt5 < 0.75`, or `qrelsNdcgAt10 < 0.65` — OR drops `> 0.05` vs baseline (warn `0.02–0.05`)
   - `warmLatencyP95Ms > 2.0x` baseline (warn `> 1.35x`)
 - **Reproduce locally on the exact production DB:**
   ```bash

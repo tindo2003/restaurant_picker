@@ -6,6 +6,7 @@ import path from 'node:path';
 export type EvalSuiteName =
   | 'tier0-fixture'
   | 'tier0-real-db'
+  | 'search-engine-replay'
   | 'layer1-expander'
   | 'layer2-live'
   | 'stage-b-drift'

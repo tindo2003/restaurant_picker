@@ -83,6 +83,7 @@ jobs:
           npm run eval:drift -- \
             --strict \
             --max-budget-usd "$BUDGET" \
+            --compare-history "$PWD/eval-results/eval-history.jsonl" \
             --append-history "$PWD/eval-results/eval-history.jsonl" \
             --step-summary
 
@@ -96,6 +97,7 @@ jobs:
             --current-only \
             --strict \
             --max-budget-usd "$BUDGET" \
+            --compare-history "$PWD/eval-results/eval-history.jsonl" \
             --append-history "$PWD/eval-results/eval-history.jsonl" \
             --step-summary
 
@@ -116,6 +118,7 @@ jobs:
             $JUDGE_FLAG \
             --strict \
             --max-budget-usd "$BUDGET" \
+            --compare-history "$PWD/eval-results/eval-history.jsonl" \
             --append-history "$PWD/eval-results/eval-history.jsonl" \
             --step-summary
 

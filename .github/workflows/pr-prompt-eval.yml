@@ -1,0 +1,97 @@
+name: PR Live Prompt & Retrieval Eval
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'server/src/services/bedrock.ts'
+      - 'server/src/services/dishExpander.ts'
+      - 'server/src/services/localMenuIndex.ts'
+      - 'server/src/eval/stageBDriftDataset.ts'
+      - 'server/src/eval/dataset.ts'
+  workflow_dispatch:
+    inputs:
+      max_budget_usd:
+        description: 'Per-suite Bedrock USD budget cap'
+        required: false
+        default: '0.20'
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: pr-prompt-eval-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  AWS_REGION: us-west-2
+  INDEX_BUCKET: dishmap-menu-index-236553837104
+  HISTORY_KEY: eval/eval-history.jsonl
+
+jobs:
+  pr-prompt-eval:
+    name: Targeted Bedrock Prompt Gate (Stage B Drift + Layer 1)
+    # Never expose AWS OIDC credentials to untrusted fork PRs
+    if: github.event_name == 'workflow_dispatch' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Configure AWS credentials via OIDC (zero static keys)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_PR_EVAL_ROLE_ARN || secrets.AWS_EVAL_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Pull read-only S3 eval history for baseline comparison (best-effort)
+        run: |
+          mkdir -p "$PWD/eval-results"
+          if aws s3 cp "s3://${INDEX_BUCKET}/${HISTORY_KEY}" "$PWD/eval-results/eval-history.jsonl" 2>/dev/null; then
+            echo "Loaded baseline eval history from S3."
+          else
+            echo "No S3 eval history available; enforcing absolute hard gates only."
+            touch "$PWD/eval-results/eval-history.jsonl"
+          fi
+
+      - name: 1. Stage B Canonical Drift Check
+        id: drift
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.20' }}
+        run: |
+          npm run eval:drift -- \
+            --strict \
+            --max-budget-usd "$BUDGET" \
+            --compare-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: 2. Layer 1 Query & Vibe Expander Eval (--current-only)
+        id: layer1
+        continue-on-error: true
+        env:
+          BUDGET: ${{ inputs.max_budget_usd || '0.20' }}
+        run: |
+          npm run eval -- \
+            --current-only \
+            --strict \
+            --max-budget-usd "$BUDGET" \
+            --compare-history "$PWD/eval-results/eval-history.jsonl" \
+            --step-summary
+
+      - name: Fail PR if Stage B Drift or Layer 1 Expander regressed
+        if: steps.drift.outcome == 'failure' || steps.layer1.outcome == 'failure'
+        run: |
+          echo "PR Live Prompt Eval failed (drift=${{ steps.drift.outcome }}, layer1=${{ steps.layer1.outcome }})." >&2
+          exit 1

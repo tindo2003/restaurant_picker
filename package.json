@@ -15,6 +15,8 @@
     "eval": "npm run eval --workspace=server --",
     "eval:tier0": "npm run eval:tier0 --workspace=server --",
     "eval:tier0:ci": "npm run eval:tier0:ci --workspace=server --",
+    "eval:search": "npm run eval:search --workspace=server --",
+    "eval:search:ci": "npm run eval:search:ci --workspace=server --",
     "eval:drift": "npm run eval:drift --workspace=server --",
     "eval:dashboard": "npm run eval:dashboard --workspace=server --",
     "eval:canary": "npm run eval:canary --workspace=server --",

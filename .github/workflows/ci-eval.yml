@@ -54,6 +54,12 @@ jobs:
             --append-history "$PWD/eval-results/ci-history.jsonl" \
             --step-summary
 
+      - name: Run SearchEngine end-to-end replay eval + baseline ratchet
+        run: |
+          npm run eval:search:ci -- \
+            --append-history "$PWD/eval-results/ci-history.jsonl" \
+            --step-summary
+
       - name: Generate static SVG eval dashboard (1A + 6B)
         if: always()
         run: |

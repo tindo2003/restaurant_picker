@@ -1,0 +1,190 @@
+{
+  "schemaVersion": 1,
+  "suite": "search-engine-replay",
+  "label": "search-engine-replay",
+  "timestamp": "2027-01-02T03:41:35.598Z",
+  "gitSha": "e76195d4281b",
+  "gitBranch": "fix/issue-36-harden-eval-gates",
+  "dbFingerprint": "search-engine-replay-v1",
+  "mode": "fixture",
+  "metrics": {
+    "totalCases": 10,
+    "passedCases": 10,
+    "casePassRatePct": 100,
+    "falsePositiveLeakCount": 0,
+    "uncitedConfirmedCount": 0,
+    "duplicateVenueCount": 0,
+    "nonFoodLeakCount": 0,
+    "nonFoodAccuracyPct": 100,
+    "wideningAccuracyPct": 100,
+    "keepAndBackfillAccuracyPct": 100,
+    "groundingAccuracyPct": 100
+  },
+  "estimatedCostUsd": 0,
+  "passed": true,
+  "failures": [],
+  "warnings": [],
+  "cases": [
+    {
+      "id": "se-nonfood-deterministic",
+      "query": "asdfghjkl",
+      "category": "non_food",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 0,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 5,
+        "latencyMs": 6.1
+      }
+    },
+    {
+      "id": "se-nonfood-llm-detected",
+      "query": "find me a mobile notary",
+      "category": "non_food",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 0,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 5,
+        "latencyMs": 0.88
+      }
+    },
+    {
+      "id": "se-widen-progressive-live",
+      "query": "khao soi",
+      "category": "widening",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 3,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 10,
+        "latencyMs": 63.13
+      }
+    },
+    {
+      "id": "se-widen-cap-at-15mi",
+      "query": "luosifen",
+      "category": "widening",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 3.14
+      }
+    },
+    {
+      "id": "se-keep-and-backfill-dedupe",
+      "query": "súp cua",
+      "category": "keep_and_backfill",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 3,
+        "mentionedCount": 0,
+        "similarCount": 2,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 94.8
+      }
+    },
+    {
+      "id": "se-keep-and-backfill-closed-permanently",
+      "query": "tacos al pastor",
+      "category": "keep_and_backfill",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 3,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 28.8
+      }
+    },
+    {
+      "id": "se-tier0-sufficient-zero-live-calls",
+      "query": "warm rainy day comforting broth",
+      "category": "keep_and_backfill",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 6,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 8,
+        "latencyMs": 24.27
+      }
+    },
+    {
+      "id": "se-grounding-cited-vs-uncited-and-traps",
+      "query": "súp cua",
+      "category": "grounding",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "mentionedCount": 1,
+        "similarCount": 1,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 3.37
+      }
+    },
+    {
+      "id": "se-grounding-vegetarian-guard",
+      "query": "súp cua chay",
+      "category": "grounding",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 1,
+        "mentionedCount": 0,
+        "similarCount": 0,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 1.7
+      }
+    },
+    {
+      "id": "se-grounding-website-fallback-and-omission-no-cache-poison",
+      "query": "xiao long bao",
+      "category": "grounding",
+      "passed": true,
+      "metrics": {
+        "confirmedCount": 0,
+        "mentionedCount": 0,
+        "similarCount": 1,
+        "duplicateVenueCount": 0,
+        "uncitedConfirmedCount": 0,
+        "falsePositiveLeakCount": 0,
+        "effectiveRadiusMiles": 15,
+        "latencyMs": 2.18
+      }
+    }
+  ],
+  "metadata": {}
+}

@@ -27,7 +27,7 @@ import { extractJsonFromText, normalizeText } from '../utils/text.js';
 import {
   compareAgainstBaseline,
   formatComparisonMarkdown,
-  loadBaselineRecord,
+  resolveBaselineRecord,
   saveBaselineRecord,
 } from './compare.js';
 import {
@@ -1019,6 +1019,7 @@ async function main() {
       ? Number(maxBudgetRaw)
       : undefined;
   const compareBaselinePath = readCliFlagValue(args, '--compare-baseline');
+  const compareHistoryPath = readCliFlagValue(args, '--compare-history');
   const updateBaselinePath = readCliFlagValue(args, '--update-baseline');
   const appendHistoryPath = readCliFlagValue(args, '--append-history');
 
@@ -1074,7 +1075,11 @@ async function main() {
       summary: prodSummary,
       estimatedCostUsd: usage.estimatedCostUsd,
     });
-    const baseline = compareBaselinePath ? loadBaselineRecord(compareBaselinePath) : null;
+    const baseline = resolveBaselineRecord({
+      suite: 'layer1-expander',
+      compareBaselinePath,
+      compareHistoryPath,
+    });
     const comparison = compareAgainstBaseline(layer1Record, baseline);
     layer1Record.passed = comparison.passed;
     layer1Record.failures = comparison.failures;
