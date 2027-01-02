@@ -39,8 +39,10 @@ export function circleToBoundingBox(
   const effectiveMin = Number.isFinite(minRadiusMiles)
     ? Math.max(0, minRadiusMiles)
     : 0.5;
-  const safeRadius = Number.isFinite(radiusMiles) ? Math.max(0, radiusMiles) : 0;
-  const safePad = Number.isFinite(padFactor) ? Math.max(0, padFactor) : 1.05;
+  const safeRadius =
+    Number.isFinite(radiusMiles) && radiusMiles > 0 ? radiusMiles : 5;
+  const safePad =
+    Number.isFinite(padFactor) && padFactor > 0 ? padFactor : 1.05;
   const paddedMiles = Math.max(effectiveMin, safeRadius) * safePad;
   const latDelta = paddedMiles / 69.0548;
   const cosLat = Math.max(0.1, Math.cos((safeLat * Math.PI) / 180));

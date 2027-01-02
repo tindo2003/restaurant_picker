@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef } from 'react';
-import { ChevronDown, ChevronUp, Loader2 } from 'lucide-react';
+import { ChevronDown, ChevronUp, Loader2, RotateCcw } from 'lucide-react';
 import type { DishExpansion, VerifiedRestaurant } from '../../../shared/types';
 import {
   createScrollArmedHydrationObserver,
@@ -22,10 +22,19 @@ interface ResultListProps {
   onToggleUnverified: () => void;
   hasMore: boolean;
   remainingUnchecked: number;
+  geocoding?: boolean;
+  expanding?: boolean;
   loading: boolean;
   loadingMore: boolean;
   hasSearched: boolean;
+  nowMs?: number;
   onLoadMore: () => void;
+  effectiveRadiusMiles: number;
+  isFilterEmpty: boolean;
+  activeFilterLabels: string[];
+  unfilteredMatchCount: number;
+  hiddenUnverifiedCount: number;
+  onResetFilters: () => void;
 }
 
 export function ResultList({
@@ -43,13 +52,23 @@ export function ResultList({
   onToggleUnverified,
   hasMore,
   remainingUnchecked,
+  geocoding = false,
+  expanding = false,
   loading,
   loadingMore,
   hasSearched,
+  nowMs,
   onLoadMore,
+  effectiveRadiusMiles,
+  isFilterEmpty,
+  activeFilterLabels,
+  unfilteredMatchCount,
+  hiddenUnverifiedCount,
+  onResetFilters,
 }: ResultListProps) {
   const modifiers = expansion?.modifiers ?? [];
   const showSimilarSection = similar.length > 0;
+  const isInitialLoading = geocoding || expanding || loading;
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const controllerRef = useRef<ScrollArmedHydrationController | null>(null);
@@ -106,6 +125,46 @@ export function ResultList({
     return cb;
   }, []);
 
+  if (isInitialLoading && verified.length === 0 && similar.length === 0) {
+    return (
+      <div
+        className="clippings-grid"
+        role="status"
+        aria-busy="true"
+        aria-label="Loading matching restaurants"
+      >
+        {[0, 1, 2, 3].map((idx) => (
+          <article
+            key={idx}
+            className="clipping clipping-skeleton"
+            aria-hidden="true"
+          >
+            <div className="dish-band skeleton-band">
+              <span className="skeleton-bar skeleton-bar--title" />
+              <span className="skeleton-bar skeleton-bar--price" />
+            </div>
+            <div className="clipping-body">
+              <div className="place-row">
+                <span className="skeleton-bar skeleton-bar--place" />
+                <span className="skeleton-bar skeleton-bar--dist" />
+              </div>
+              <div className="skeleton-meta-row">
+                <span className="skeleton-bar skeleton-bar--meta" />
+                <span className="skeleton-bar skeleton-bar--meta-short" />
+              </div>
+              <span className="skeleton-bar skeleton-bar--line" />
+              <span className="skeleton-bar skeleton-bar--line-short" />
+              <div className="clipping-foot">
+                <span className="skeleton-bar skeleton-bar--stamp" />
+                <span className="skeleton-bar skeleton-bar--links" />
+              </div>
+            </div>
+          </article>
+        ))}
+      </div>
+    );
+  }
+
   if (!hasSearched) {
     return (
       <div className="empty-state">
@@ -120,7 +179,7 @@ export function ResultList({
     );
   }
 
-  if (!loading && expansion?.queryType === 'non_food') {
+  if (!isInitialLoading && expansion?.queryType === 'non_food') {
     return (
       <div className="empty-state">
         <h2>That doesn&apos;t look like a food search</h2>
@@ -132,16 +191,53 @@ export function ResultList({
     );
   }
 
-  if (!loading && verified.length === 0 && similar.length === 0) {
+  if (!isInitialLoading && verified.length === 0 && similar.length === 0) {
     return (
       <div className="status-stack" ref={containerRef}>
-        <div className="empty-state">
-          <h2>No verified matches inside this circle</h2>
-          <p>
-            Turn off &ldquo;On menu only&rdquo; or &ldquo;Open now&rdquo;, widen your
-            radius slider, or inspect the unverified nearby spots below.
-          </p>
-        </div>
+        {isFilterEmpty ? (
+          <div className="empty-state empty-state--filtered" role="status">
+            <h2>No spots match your current filters</h2>
+            <p>
+              {unfilteredMatchCount > 0 ? (
+                <>
+                  All <strong>{unfilteredMatchCount}</strong> matching{' '}
+                  {unfilteredMatchCount === 1 ? 'spot' : 'spots'} within{' '}
+                  {effectiveRadiusMiles} mi{' '}
+                  {unfilteredMatchCount === 1 ? 'is' : 'are'} hidden by:{' '}
+                  <strong>{activeFilterLabels.join(', ')}</strong>.
+                </>
+              ) : (
+                <>
+                  All <strong>{hiddenUnverifiedCount}</strong> unverified nearby{' '}
+                  {hiddenUnverifiedCount === 1 ? 'spot' : 'spots'} within{' '}
+                  {effectiveRadiusMiles} mi{' '}
+                  {hiddenUnverifiedCount === 1 ? 'is' : 'are'} hidden by:{' '}
+                  <strong>{activeFilterLabels.join(', ')}</strong>.
+                </>
+              )}
+            </p>
+            <div className="empty-state-actions">
+              <button
+                id="empty-reset-filters-btn"
+                type="button"
+                className="empty-reset-btn"
+                onClick={onResetFilters}
+              >
+                <RotateCcw size={15} aria-hidden="true" />
+                Reset all filters
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="empty-state" role="status">
+            <h2>No verified matches within {effectiveRadiusMiles} mi</h2>
+            <p>
+              {unverified.length > 0
+                ? `We couldn't confirm this dish inside ${effectiveRadiusMiles} mi. Try widening your radius slider, checking live menus, or inspecting the ${unverified.length} unverified nearby ${unverified.length === 1 ? 'spot' : 'spots'} below.`
+                : `We couldn't find matching spots inside ${effectiveRadiusMiles} mi. Try widening your radius slider, picking a broader dish name, or running a live check.`}
+            </p>
+          </div>
+        )}
 
         {unverified.length > 0 && (
           <>
@@ -149,15 +245,26 @@ export function ResultList({
               id="toggle-unverified-btn"
               type="button"
               className="secondary-btn"
+              aria-expanded={showUnverified}
+              aria-controls="unverified-results-grid"
               onClick={onToggleUnverified}
             >
-              {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+              {showUnverified ? (
+                <ChevronUp size={16} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={16} aria-hidden="true" />
+              )}
               {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-              {expansion?.inferredCuisine || ''} spots
+              {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+              {unverified.length === 1 ? 'spot' : 'spots'}
             </button>
-            {showUnverified && (
-              <div className="clippings-grid">
-                {unverified.map((r, idx) => (
+            <div
+              id="unverified-results-grid"
+              className="clippings-grid"
+              hidden={!showUnverified}
+            >
+              {showUnverified &&
+                unverified.map((r, idx) => (
                   <RestaurantCard
                     key={r.indexerRestaurantKey ?? r.placeId}
                     restaurant={r}
@@ -166,6 +273,7 @@ export function ResultList({
                     selected={selectedPlaceId === r.placeId}
                     modifiers={modifiers}
                     activeDishChipId={activeDishChipId}
+                    nowMs={nowMs}
                     isHydrating={Boolean(
                       r.indexerRestaurantKey &&
                         hydratingKeys?.has(r.indexerRestaurantKey),
@@ -174,8 +282,7 @@ export function ResultList({
                     onSelect={onSelectPlace}
                   />
                 ))}
-              </div>
-            )}
+            </div>
           </>
         )}
       </div>
@@ -195,6 +302,7 @@ export function ResultList({
               selected={selectedPlaceId === r.placeId}
               modifiers={modifiers}
               activeDishChipId={activeDishChipId}
+              nowMs={nowMs}
               isHydrating={Boolean(
                 r.indexerRestaurantKey &&
                   hydratingKeys?.has(r.indexerRestaurantKey),
@@ -222,6 +330,7 @@ export function ResultList({
                 selected={selectedPlaceId === r.placeId}
                 modifiers={modifiers}
                 activeDishChipId={activeDishChipId}
+                nowMs={nowMs}
                 isHydrating={Boolean(
                   r.indexerRestaurantKey &&
                     hydratingKeys?.has(r.indexerRestaurantKey),
@@ -244,7 +353,7 @@ export function ResultList({
         >
           {loadingMore ? (
             <>
-              <Loader2 size={15} className="spin" />
+              <Loader2 size={15} className="spin" aria-hidden="true" />
               Checking more nearby spots
             </>
           ) : (
@@ -259,16 +368,27 @@ export function ResultList({
             id="toggle-unverified-btn"
             type="button"
             className="secondary-btn"
+            aria-expanded={showUnverified}
+            aria-controls="unverified-results-grid"
             onClick={onToggleUnverified}
           >
-            {showUnverified ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+            {showUnverified ? (
+              <ChevronUp size={16} aria-hidden="true" />
+            ) : (
+              <ChevronDown size={16} aria-hidden="true" />
+            )}
             {showUnverified ? 'Hide' : 'Show'} {unverified.length} unverified nearby{' '}
-            {expansion?.inferredCuisine || ''} spots
+            {expansion?.inferredCuisine ? `${expansion.inferredCuisine} ` : ''}
+            {unverified.length === 1 ? 'spot' : 'spots'}
           </button>
 
-          {showUnverified && (
-            <div className="clippings-grid">
-              {unverified.map((r, idx) => (
+          <div
+            id="unverified-results-grid"
+            className="clippings-grid"
+            hidden={!showUnverified}
+          >
+            {showUnverified &&
+              unverified.map((r, idx) => (
                 <RestaurantCard
                   key={r.indexerRestaurantKey ?? r.placeId}
                   restaurant={r}
@@ -277,6 +397,7 @@ export function ResultList({
                   selected={selectedPlaceId === r.placeId}
                   modifiers={modifiers}
                   activeDishChipId={activeDishChipId}
+                  nowMs={nowMs}
                   isHydrating={Boolean(
                     r.indexerRestaurantKey &&
                       hydratingKeys?.has(r.indexerRestaurantKey),
@@ -285,8 +406,7 @@ export function ResultList({
                   onSelect={onSelectPlace}
                 />
               ))}
-            </div>
-          )}
+          </div>
         </>
       )}
     </div>

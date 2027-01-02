@@ -825,6 +825,7 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       const h1 = await hydrateLocalRestaurants(phoOnly, cache, {
         apiKey: 'test-places-key',
         fetchImpl: mockFetch,
+        nowMs: Date.UTC(2026, 4, 1, 20, 0, 0), // Friday 1:00 PM PDT (inside 9:00 AM – 11:00 PM)
       });
       expect(h1.placesApiCalls).toBe(1);
       expect(h1.restaurants[0].placeId).toBe('gplace-1');
@@ -1290,9 +1291,9 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       };
 
       // True súp cua spot + close cousin on same menu + duplicate raw_name with different canonical_name
-      addSpot('DiLac Cuisine', [
-        { raw: 'Súp Măng Cua Chay', canon: 'Crab & Bamboo Shoots Soup', vec: [100, 10, 0, 0] },
-        { raw: 'Súp Măng Cua Chay', canon: 'Vegetarian Crab Soup', vec: [99, 10, 0, 0] },
+      addSpot('Saigon Crab Kitchen', [
+        { raw: 'Súp Măng Cua', canon: 'Crab & Bamboo Shoots Soup', vec: [100, 10, 0, 0] },
+        { raw: 'Súp Măng Cua', canon: 'Crab Meat Soup', vec: [99, 10, 0, 0] },
         { raw: 'Mì Tôm Cua', canon: 'Shrimp & Crab Noodle Soup', vec: [95, 20, 0, 0] },
       ]);
       // Two restaurants sharing the EXACT same dish signature -> must consume ONLY 1 Stage B slot!
@@ -1378,7 +1379,7 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       const similarNames = res.restaurants
         .filter((r) => r.matchTier === 'similar_dish')
         .map((r) => r.name);
-      expect(confirmedNames).toContain('DiLac Cuisine');
+      expect(confirmedNames).toContain('Saigon Crab Kitchen');
       expect(confirmedNames).toContain('Cha Ca Long Phung');
       expect(confirmedNames).toContain('Long Phung Restaurant');
       expect(similarNames).toEqual(['Bun Bo Hue Song Huong']);
@@ -1386,18 +1387,18 @@ describe('Track 3 — Option 4 Grounded Hybrid (LocalMenuIndex + PlacesHydrator 
       // Rejected dish/restaurant excluded completely
       expect(res.restaurants.map((r) => r.name)).not.toContain('La Bodega');
 
-      // DiLac Cuisine has >= 1 exact dish so it ONLY keeps exact dishes (never padded with similar `Mì Tôm Cua`)
-      const dilac = res.restaurants.find((r) => r.name === 'DiLac Cuisine')!;
-      expect(dilac.matchedDishes.map((d) => d.name)).toEqual(['Súp Măng Cua Chay']);
+      // Saigon Crab Kitchen has >= 1 exact dish so it ONLY keeps exact dishes (never padded with similar `Mì Tôm Cua`)
+      const saigonCrab = res.restaurants.find((r) => r.name === 'Saigon Crab Kitchen')!;
+      expect(saigonCrab.matchedDishes.map((d) => d.name)).toEqual(['Súp Măng Cua']);
 
       // Hydrator propagates r.matchTier (`confirmed_menu` vs `similar_dish`) & omits null snippet
       const hydrated = await hydrateLocalRestaurants(res.restaurants, cache, {
         skipNetwork: true,
       });
       expect(hydrated.restaurants[0].evidence.snippet).toBeNull();
-      const hydratedDilac = hydrated.restaurants.find((r) => r.name === 'DiLac Cuisine')!;
+      const hydratedSaigon = hydrated.restaurants.find((r) => r.name === 'Saigon Crab Kitchen')!;
       const hydratedSongHuong = hydrated.restaurants.find((r) => r.name === 'Bun Bo Hue Song Huong')!;
-      expect(hydratedDilac.evidence.tier).toBe('confirmed_menu');
+      expect(hydratedSaigon.evidence.tier).toBe('confirmed_menu');
       expect(hydratedSongHuong.evidence.tier).toBe('similar_dish');
 
       // Second identical query hits Stage B in-memory LRU -> 0 new Stage B calls!

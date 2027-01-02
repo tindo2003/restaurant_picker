@@ -1,3 +1,7 @@
+import {
+  areSamePhysicalVenue,
+  type VenueIdentity,
+} from '../../../shared/cardFormat.js';
 import type {
   DishExpansion,
   SearchSSEEvent,
@@ -49,20 +53,26 @@ export function buildAutoWidenSteps(
   requestedMiles: number,
   maxAutoWidenMiles = 15,
 ): number[] {
-  const clampedStart = Math.max(1, Math.min(25, Math.round(requestedMiles)));
-  if (clampedStart >= maxAutoWidenMiles) {
+  const safeRequested =
+    Number.isFinite(requestedMiles) && requestedMiles > 0 ? requestedMiles : 5;
+  const safeMaxWiden =
+    Number.isFinite(maxAutoWidenMiles) && maxAutoWidenMiles > 0
+      ? maxAutoWidenMiles
+      : 15;
+  const clampedStart = Math.max(1, Math.min(25, Math.round(safeRequested)));
+  if (clampedStart >= safeMaxWiden) {
     return [clampedStart];
   }
 
-  const ladder = [5, 10, maxAutoWidenMiles];
+  const ladder = [5, 10, safeMaxWiden];
   const steps = [clampedStart];
   for (const step of ladder) {
-    if (step > steps[steps.length - 1] && step <= maxAutoWidenMiles) {
+    if (step > steps[steps.length - 1] && step <= safeMaxWiden) {
       steps.push(step);
     }
   }
-  if (steps[steps.length - 1] < maxAutoWidenMiles) {
-    steps.push(maxAutoWidenMiles);
+  if (steps[steps.length - 1] < safeMaxWiden) {
+    steps.push(safeMaxWiden);
   }
   return steps;
 }
@@ -169,7 +179,11 @@ export async function runDishSearchStream(
   deps: SearchEngineDependencies = {},
 ): Promise<void> {
   const aborted = () => isAborted() || Boolean(signal?.aborted);
-  const requestedRadius = Math.max(1, Math.min(25, Math.round(req.radiusMiles)));
+  const safeInputRadius =
+    Number.isFinite(req.radiusMiles) && req.radiusMiles > 0
+      ? req.radiusMiles
+      : 5;
+  const requestedRadius = Math.max(1, Math.min(25, Math.round(safeInputRadius)));
   const waveSize = config.maxCandidatesPerWave;
   const mockMode = req.forceMock ?? config.useMockData;
 
@@ -206,6 +220,25 @@ export async function runDishSearchStream(
   };
 
   const seenPlaceIds = new Set<string>();
+  const seenVenues: VenueIdentity[] = [];
+  const hasSeenVenue = (candidate: VenueIdentity): boolean =>
+    Boolean(candidate.placeId && seenPlaceIds.has(candidate.placeId)) ||
+    seenVenues.some((v) => areSamePhysicalVenue(v, candidate));
+  const markVenueSeen = (candidate: VenueIdentity): void => {
+    if (candidate.placeId) {
+      seenPlaceIds.add(candidate.placeId);
+    }
+    seenVenues.push({
+      placeId: candidate.placeId,
+      externalId: candidate.externalId,
+      name: candidate.name,
+      address: candidate.address,
+      city: candidate.city,
+      phone: candidate.phone,
+      lat: candidate.lat,
+      lng: candidate.lng,
+    });
+  };
   let keptTier0Radius = requestedRadius;
   let emittedWidenedUpTo = requestedRadius;
   let tier0ExhaustedAtMaxRadius = false;
@@ -489,9 +522,9 @@ export async function runDishSearchStream(
             emittedWidenedUpTo = Math.max(emittedWidenedUpTo, bestRadius);
           }
         }
-        // Seed seenPlaceIds inside onHydrated so Keep & Backfill never duplicates
+        // Seed seenPlaceIds & seenVenues inside onHydrated so Keep & Backfill never duplicates
         // already-streamed Tier 0 spots if CLOSED_PERMANENTLY drops confirmed count < minMatches.
-        seenPlaceIds.add(restaurant.placeId);
+        markVenueSeen(restaurant);
         streamedTier0PlaceIds.add(restaurant.placeId);
         tallyAndEmit(restaurant);
       };
@@ -520,6 +553,11 @@ export async function runDishSearchStream(
       const hydratedConfirmedCount = hydrated.restaurants.filter(
         (r) => r.evidence.tier === 'confirmed_menu',
       ).length;
+      const innerAutoWidenConfirmedCount = hydrated.restaurants.filter(
+        (r) =>
+          r.evidence.tier === 'confirmed_menu' &&
+          r.distanceMiles <= config.autoWidenMaxMiles,
+      ).length;
 
       const remappedChips = remapGroundedChipPlaceIds(
         bestLocal.chips,
@@ -527,7 +565,21 @@ export async function runDishSearchStream(
         hydrated.excludedLocalPlaceIds,
       );
 
-      if (hydratedConfirmedCount >= minMatches && !req.refresh) {
+      // Avoid a non-monotonic Keep-and-Backfill cliff on wide radii (> autoWidenMaxMiles):
+      // whenever the inner auto-widen zone (<= 15 mi) had < minMatches local confirmed hits
+      // (meaning a narrow search would have triggered live Keep-and-Backfill), keep live
+      // backfill active up to localIndexMaxHydrate so 25 mi never returns fewer results
+      // than an auto-widened 2 mi search.
+      const shouldKeepAndBackfillForWideMonotonicity =
+        requestedRadius > config.autoWidenMaxMiles &&
+        innerAutoWidenConfirmedCount < minMatches &&
+        hydratedConfirmedCount < config.localIndexMaxHydrate;
+
+      if (
+        hydratedConfirmedCount >= minMatches &&
+        !req.refresh &&
+        !shouldKeepAndBackfillForWideMonotonicity
+      ) {
         stats.searchSource = 'local_index';
         stats.totalCandidatesInRadius = hydrated.restaurants.length;
         stats.checkedCount = hydrated.restaurants.length;
@@ -580,7 +632,7 @@ export async function runDishSearchStream(
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
           if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
-            seenPlaceIds.add(restaurant.placeId);
+            markVenueSeen(restaurant);
             streamedTier0PlaceIds.add(restaurant.placeId);
             tallyAndEmit(restaurant);
           }
@@ -643,7 +695,7 @@ export async function runDishSearchStream(
         for (const restaurant of hydrated.restaurants) {
           if (aborted()) return;
           if (!streamedTier0PlaceIds.has(restaurant.placeId)) {
-            seenPlaceIds.add(restaurant.placeId);
+            markVenueSeen(restaurant);
             streamedTier0PlaceIds.add(restaurant.placeId);
             tallyAndEmit(restaurant);
           }
@@ -843,7 +895,7 @@ export async function runDishSearchStream(
         req.offset > 0
           ? mockAll.slice(req.offset, req.offset + waveSize)
           : mockAll
-              .filter((r) => !seenPlaceIds.has(r.placeId))
+              .filter((r) => !hasSeenVenue(r))
               .slice(0, waveSize);
 
       const stepTotal =
@@ -853,7 +905,7 @@ export async function runDishSearchStream(
 
       for (const item of slice) {
         if (aborted()) return;
-        seenPlaceIds.add(item.placeId);
+        markVenueSeen(item);
         liveSeenPlaceIds.add(item.placeId);
         await sleep(85);
         stats.checkedCount += 1;
@@ -897,13 +949,22 @@ export async function runDishSearchStream(
       stats.placesApiCalls += discovered.placesApiCalls;
       totalCandidatesAtEffectiveRadius = discovered.candidates.length;
 
+      const isWideSingleStep =
+        req.offset === 0 && radiusSteps.length === 1 && currentRadius > 10;
+      const stepWaveCap = isWideSingleStep
+        ? currentRadius > 15
+          ? Math.round(waveSize * 1.5)
+          : Math.round(waveSize * 1.25)
+        : waveSize;
       const remainingBudget =
-        req.offset > 0 ? waveSize : Math.max(0, waveSize - liveCheckedCount);
+        req.offset > 0
+          ? waveSize
+          : Math.max(0, stepWaveCap - liveCheckedCount);
       if (remainingBudget === 0) {
         break;
       }
 
-      // L7b: Partition the strict 18-cap across steps when running progressive multi-step widening
+      // L7b: Partition the strict wave cap across steps when running progressive multi-step widening
       // (e.g. non-indexed San Mateo [5, 10, 15]) so Step 0 never starves Steps 1 & 2.
       let stepCap = remainingBudget;
       if (req.offset === 0 && radiusSteps.length > 1) {
@@ -933,7 +994,7 @@ export async function runDishSearchStream(
       ) {
         lastScannedRawIdx = rawIdx;
         const c = discovered.candidates[rawIdx];
-        if (seenPlaceIds.has(c.placeId) || l7cSkipIds.has(c.placeId)) {
+        if (hasSeenVenue(c) || l7cSkipIds.has(c.placeId)) {
           continue;
         }
         indexedBatch.push({ candidate: c, rawIdx });
@@ -991,10 +1052,6 @@ export async function runDishSearchStream(
           },
         });
 
-        stats.cacheHits = counters.cacheHits;
-        stats.bedrockCalls = counters.bedrockCalls;
-        stats.geminiGroundingCalls = counters.geminiGroundingCalls;
-
         // L7d Adjustment #6: Only mark actually-verified candidates in seenPlaceIds/liveSeenPlaceIds
         // and advance nextRawOffset to the first unverified candidate so Load More skips zero spots.
         let verifiedInWave = batch.length;
@@ -1005,6 +1062,13 @@ export async function runDishSearchStream(
           'nextOffset' in waveOutcome
         ) {
           verifiedInWave = waveOutcome.verifiedPlaceIds.length;
+          const verifiedSet = new Set(waveOutcome.verifiedPlaceIds);
+          for (const c of batch) {
+            if (verifiedSet.has(c.placeId)) {
+              markVenueSeen(c);
+              liveSeenPlaceIds.add(c.placeId);
+            }
+          }
           for (const pid of waveOutcome.verifiedPlaceIds) {
             seenPlaceIds.add(pid);
             liveSeenPlaceIds.add(pid);
@@ -1021,7 +1085,7 @@ export async function runDishSearchStream(
         } else {
           // Backward compatibility for legacy test mocks returning VerifiedRestaurant[] | void
           for (const c of batch) {
-            seenPlaceIds.add(c.placeId);
+            markVenueSeen(c);
             liveSeenPlaceIds.add(c.placeId);
           }
           nextRawOffset = lastScannedRawIdx + 1;
@@ -1032,6 +1096,106 @@ export async function runDishSearchStream(
           stats.checkedCount += missingDelta;
           liveCheckedCount += missingDelta;
         }
+
+        // On wide single-step radii (> 10 mi), if the initial wave still yielded < 3 verified
+        // matches and unchecked candidates remain from concentric ring discovery, run one
+        // bounded follow-up pass so 25 mi matches the verification depth of 2 mi auto-widening.
+        if (
+          isWideSingleStep &&
+          !aborted() &&
+          expansion.queryType !== 'cuisine' &&
+          stats.confirmedCount + stats.mentionedCount < MIN_VERIFIED_BEFORE_WIDEN
+        ) {
+          const extraIndexed: Array<{ candidate: CandidatePlace; rawIdx: number }> = [];
+          let extraLastIdx = lastScannedRawIdx;
+          for (
+            let rawIdx = nextRawOffset;
+            rawIdx < discovered.candidates.length && extraIndexed.length < 12;
+            rawIdx++
+          ) {
+            extraLastIdx = rawIdx;
+            const c = discovered.candidates[rawIdx];
+            if (hasSeenVenue(c) || l7cSkipIds.has(c.placeId)) continue;
+            extraIndexed.push({ candidate: c, rawIdx });
+          }
+          const extraBatch = extraIndexed.map((item) => item.candidate);
+          if (extraBatch.length > 0) {
+            const extraTargetTotal = Math.max(
+              targetTotal,
+              stats.checkedCount + extraBatch.length,
+            );
+            let extraProgressDelta = 0;
+            const extraOutcome = await verifyWaveFn({
+              candidates: extraBatch,
+              expansion,
+              cache,
+              refresh: req.refresh,
+              counters,
+              signal,
+              earlyStopMinVerified: config.liveEarlyStopMinVerified,
+              onResult: (restaurant) => {
+                if (!aborted()) tallyAndEmit(restaurant);
+              },
+              onProgress: (delta, message) => {
+                extraProgressDelta += delta;
+                stats.checkedCount += delta;
+                liveCheckedCount += delta;
+                if (!aborted()) {
+                  emit({
+                    type: 'status',
+                    message,
+                    checked: stats.checkedCount,
+                    total: Math.max(extraTargetTotal, stats.checkedCount),
+                    currentRadiusMiles: currentRadius,
+                  });
+                }
+              },
+            });
+            let extraVerified = extraBatch.length;
+            if (
+              extraOutcome &&
+              !Array.isArray(extraOutcome) &&
+              typeof extraOutcome === 'object' &&
+              'nextOffset' in extraOutcome
+            ) {
+              extraVerified = extraOutcome.verifiedPlaceIds.length;
+              const extraSet = new Set(extraOutcome.verifiedPlaceIds);
+              for (const c of extraBatch) {
+                if (extraSet.has(c.placeId)) {
+                  markVenueSeen(c);
+                  liveSeenPlaceIds.add(c.placeId);
+                }
+              }
+              for (const pid of extraOutcome.verifiedPlaceIds) {
+                seenPlaceIds.add(pid);
+                liveSeenPlaceIds.add(pid);
+              }
+              const extraNextIdx = Math.max(
+                0,
+                Math.min(extraBatch.length, extraOutcome.nextOffset),
+              );
+              nextRawOffset =
+                extraNextIdx < extraIndexed.length
+                  ? extraIndexed[extraNextIdx].rawIdx
+                  : extraLastIdx + 1;
+            } else {
+              for (const c of extraBatch) {
+                markVenueSeen(c);
+                liveSeenPlaceIds.add(c.placeId);
+              }
+              nextRawOffset = extraLastIdx + 1;
+            }
+            if (extraVerified > extraProgressDelta) {
+              const missingDelta = extraVerified - extraProgressDelta;
+              stats.checkedCount += missingDelta;
+              liveCheckedCount += missingDelta;
+            }
+          }
+        }
+
+        stats.cacheHits = counters.cacheHits;
+        stats.bedrockCalls = counters.bedrockCalls;
+        stats.geminiGroundingCalls = counters.geminiGroundingCalls;
       }
     }
 

@@ -2,6 +2,7 @@ import type {
   EvidenceTier,
   VerificationSourceType,
 } from '../../../shared/types.js';
+import { evaluateDietaryMismatch } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 
 export interface TextVariantMatch {
@@ -35,10 +36,21 @@ function buildLineMatch(
   lines: string[],
   idx: number,
   variant: string,
+  matchedLineIndices?: ReadonlySet<number>,
 ): TextVariantMatch {
+  const nextLine = lines[idx + 1];
+  const lineAfterNext = lines[idx + 2];
+  const nextIsSeparateItem =
+    Boolean(nextLine) &&
+    (Boolean(matchedLineIndices?.has(idx + 1)) ||
+      (PRICE_REGEX.test(lines[idx]) &&
+        (PRICE_REGEX.test(nextLine) ||
+          (Boolean(lineAfterNext) &&
+            PRICE_REGEX.test(lineAfterNext) &&
+            nextLine.trim().length < 60))));
   const combined =
-    lines[idx].length < 90 && lines[idx + 1]
-      ? `${lines[idx]} ${lines[idx + 1]}`
+    lines[idx].length < 90 && nextLine && !nextIsSeparateItem
+      ? `${lines[idx]} ${nextLine}`
       : lines[idx];
   const priceMatch = combined.match(PRICE_REGEX);
   const snippet =
@@ -51,15 +63,17 @@ function buildLineMatch(
 }
 
 /**
- * Finds the best matching variant inside raw text (menu HTML, PDF text, or review)
- * using diacritic-insensitive + CJK-aware matching, followed by a flexible token-order
- * pass for multi-word Latin dish names (e.g. "Crab, Corn & Asparagus Soup" matches "crab asparagus soup").
+ * Finds up to `maxMatches` distinct line matches for the target variants inside raw text
+ * (menu HTML, PDF text, or review) using diacritic-insensitive + CJK-aware matching,
+ * followed by a flexible token-order pass for multi-word Latin dish names.
+ * Prevents adjacent distinct menu items from bleeding into a matched item's snippet.
  */
-export function findVariantInText(
+export function findVariantMatchesInText(
   rawText: string,
   variants: string[],
-): TextVariantMatch | null {
-  if (!rawText || variants.length === 0) return null;
+  maxMatches = 8,
+): TextVariantMatch[] {
+  if (!rawText || variants.length === 0 || maxMatches <= 0) return [];
 
   const sortedVariants = [...variants]
     .map((v) => v.trim())
@@ -70,15 +84,20 @@ export function findVariantInText(
     })
     .sort((a, b) => b.length - a.length);
 
+  if (sortedVariants.length === 0) return [];
+
   const lines = rawText
     .split(/\r?\n|(?<=[.!?])\s+/)
     .map((l) => l.replace(/\s+/g, ' ').trim())
     .filter((l) => l.length > 0);
 
   const normLines = lines.map((l) => normalizeText(l));
+  const rawHits: Array<{ idx: number; variant: string }> = [];
+  const seenLineIndices = new Set<number>();
 
   // Pass 1: exact contiguous phrase match (word-boundary for Latin, substring for CJK)
   for (const variant of sortedVariants) {
+    if (rawHits.length >= maxMatches) break;
     const normVariant = normalizeText(variant);
     if (!normVariant) continue;
 
@@ -91,11 +110,14 @@ export function findVariantInText(
         );
 
     for (let i = 0; i < normLines.length; i++) {
+      if (seenLineIndices.has(i)) continue;
       const hit = isNonLatin
         ? normLines[i].includes(normVariant)
         : regex!.test(normLines[i]);
       if (hit) {
-        return buildLineMatch(lines, i, variant);
+        seenLineIndices.add(i);
+        rawHits.push({ idx: i, variant });
+        if (rawHits.length >= maxMatches) break;
       }
     }
   }
@@ -104,6 +126,7 @@ export function findVariantInText(
   // (e.g. "crab asparagus soup" matches "Crab, Corn & Asparagus Soup", while generic 2-word
   // "crab soup" will NOT falsely match "Vietnamese crab noodle soup" like Bún Riêu / Bánh Canh Cua).
   for (const variant of sortedVariants) {
+    if (rawHits.length >= maxMatches) break;
     const normVariant = normalizeText(variant);
     if (!normVariant || NON_LATIN_REGEX.test(normVariant)) continue;
 
@@ -119,13 +142,30 @@ export function findVariantInText(
     );
 
     for (let i = 0; i < normLines.length; i++) {
+      if (seenLineIndices.has(i)) continue;
       if (tokenRegexes.every((rx) => rx.test(normLines[i]))) {
-        return buildLineMatch(lines, i, variant);
+        seenLineIndices.add(i);
+        rawHits.push({ idx: i, variant });
+        if (rawHits.length >= maxMatches) break;
       }
     }
   }
 
-  return null;
+  return rawHits.map(({ idx, variant }) =>
+    buildLineMatch(lines, idx, variant, seenLineIndices),
+  );
+}
+
+/**
+ * Finds the best matching variant inside raw text (menu HTML, PDF text, or review)
+ * using diacritic-insensitive + CJK-aware matching, followed by a flexible token-order
+ * pass for multi-word Latin dish names (e.g. "Crab, Corn & Asparagus Soup" matches "crab asparagus soup").
+ */
+export function findVariantInText(
+  rawText: string,
+  variants: string[],
+): TextVariantMatch | null {
+  return findVariantMatchesInText(rawText, variants, 1)[0] ?? null;
 }
 
 const NOODLE_DISH_MARKERS =
@@ -141,6 +181,14 @@ export function classifyGroundedDishMatch(params: {
   snippet: string | null;
   variants: string[];
   relatedCousins: string[];
+  restaurantName?: string | null;
+  rawQuery?: string | null;
+  canonicalQueryName?: string | null;
+  modifiers?: string[];
+  isVibe?: boolean;
+  isCuisine?: boolean;
+  dietaryTags?: string[] | string | null;
+  description?: string | null;
 }): EvidenceTier {
   const { proposedTier, matchedItemName, snippet, variants, relatedCousins } =
     params;
@@ -150,14 +198,43 @@ export function classifyGroundedDishMatch(params: {
   const trimmedSnippet = (snippet ?? '').trim();
   if (!trimmedSnippet) return 'cuisine_only';
 
-  const targetAllowsNoodles = variants.some((v) =>
-    NOODLE_DISH_MARKERS.test(normalizeText(v)),
-  );
+  const applyDietaryGuard = (tier: EvidenceTier): EvidenceTier => {
+    if (tier === 'cuisine_only') return 'cuisine_only';
+    const dietary = evaluateDietaryMismatch({
+      rawQuery: params.rawQuery ?? params.canonicalQueryName ?? '',
+      canonicalQueryName: params.canonicalQueryName ?? null,
+      queryVariants: variants,
+      modifiers: params.modifiers,
+      isVibe: params.isVibe,
+      candidate: {
+        dishName: matchedItemName,
+        description: params.description ?? trimmedSnippet,
+        dietaryTags: params.dietaryTags,
+        restaurantName: params.restaurantName,
+      },
+    });
+    if (dietary.alignment === 'veg_substitute_for_meat_query') {
+      return tier === 'confirmed_menu' || tier === 'mentioned'
+        ? 'similar_dish'
+        : tier;
+    }
+    if (
+      dietary.alignment === 'non_veg_for_veg_query' ||
+      (dietary.queryWantsVegetarian && !dietary.candidateContext.isVegetarian)
+    ) {
+      return 'cuisine_only';
+    }
+    return tier;
+  };
+
+  const targetAllowsNoodles =
+    Boolean(params.isCuisine) ||
+    variants.some((v) => NOODLE_DISH_MARKERS.test(normalizeText(v)));
   if (!targetAllowsNoodles && normItem && NOODLE_DISH_MARKERS.test(normItem)) {
     const matchesCousin =
       relatedCousins.length > 0 &&
       Boolean(findVariantInText(trimmedSnippet, relatedCousins));
-    return matchesCousin ? 'similar_dish' : 'cuisine_only';
+    return matchesCousin ? applyDietaryGuard('similar_dish') : 'cuisine_only';
   }
 
   if (proposedTier === 'confirmed_menu' || proposedTier === 'mentioned') {
@@ -173,13 +250,15 @@ export function classifyGroundedDishMatch(params: {
           return 'cuisine_only';
         }
       }
-      return proposedTier;
+      return applyDietaryGuard(proposedTier);
     }
 
     const snippetMatchesCousin =
       relatedCousins.length > 0 &&
       Boolean(findVariantInText(trimmedSnippet, relatedCousins));
-    return snippetMatchesCousin ? 'similar_dish' : 'cuisine_only';
+    return snippetMatchesCousin
+      ? applyDietaryGuard('similar_dish')
+      : 'cuisine_only';
   }
 
   if (proposedTier === 'similar_dish') {
@@ -190,7 +269,7 @@ export function classifyGroundedDishMatch(params: {
       findVariantInText(trimmedSnippet, variants),
     );
     return snippetMatchesCousin || snippetMatchesExact
-      ? 'similar_dish'
+      ? applyDietaryGuard('similar_dish')
       : 'cuisine_only';
   }
 
@@ -356,6 +435,11 @@ export function finalizeGroundedEvidence(params: {
   relatedCousins: string[];
   citations: CitationCandidate[];
   verifiedUrlSet?: ReadonlySet<string>;
+  rawQuery?: string | null;
+  canonicalQueryName?: string | null;
+  modifiers?: string[];
+  isVibe?: boolean;
+  isCuisine?: boolean;
 }): FinalizedGroundedMatch {
   const { item, candidateName, variants, relatedCousins, citations } = params;
   const validCitations = citations
@@ -382,6 +466,12 @@ export function finalizeGroundedEvidence(params: {
     snippet: item.snippet ?? null,
     variants,
     relatedCousins,
+    restaurantName: candidateName,
+    rawQuery: params.rawQuery,
+    canonicalQueryName: params.canonicalQueryName,
+    modifiers: params.modifiers,
+    isVibe: params.isVibe,
+    isCuisine: params.isCuisine,
   });
 
   if (tier === 'cuisine_only') {

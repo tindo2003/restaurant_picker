@@ -1,6 +1,7 @@
 import type { DishExpansion } from '../../../shared/types.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
+import { queryRequestsVegetarianOrVegan } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 import { invokeBedrockJson, isBedrockConfigured } from './bedrock.js';
 import { invokeGeminiTextJson, isGeminiConfigured } from './gemini.js';
@@ -322,9 +323,17 @@ export function extractModifiersFromQuery(rawQuery: string): {
 
     const withMatch = working.match(/\b(?:with|w\/)\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
     if (withMatch && withMatch[1] && (withMatch.index ?? 0) > 0) {
-      modifiers.push(withMatch[1].trim());
-      working = working.slice(0, withMatch.index).trim();
-      continue;
+      const prefix = working.slice(0, withMatch.index).trim();
+      if (
+        prefix &&
+        !/^(?:(?:spicy|crispy|fresh|mixed|steamed|sauteed|sautéed|stir[\s-]?fried|seasonal|grilled|roasted|assorted|garden)\s+)*veggies?$/i.test(
+          prefix,
+        )
+      ) {
+        modifiers.push(withMatch[1].trim());
+        working = prefix;
+        continue;
+      }
     }
 
     const noMatch = working.match(/\bno\s+([a-zA-ZÀ-ỹ0-9\s,&-]+)$/i);
@@ -342,16 +351,76 @@ export function extractModifiersFromQuery(rawQuery: string): {
   }
 
   const leadingModRegex =
-    /^(spicy|crispy|vegetarian|vegan|gluten[\s-]free|halal|authentic)\s+/i;
-  const leadingMatch = working.match(leadingModRegex);
-  if (leadingMatch && leadingMatch[1]) {
-    modifiers.push(leadingMatch[1].toLowerCase());
-    working = working.slice(leadingMatch[0].length).trim();
+    /^(spicy|crispy|vegetarian|vegan|veggie(?!\s*(?:&|\+|\/|,|\b(?:and|with|w)\b|\bw\/))|plant[\s-]based|meatless|meat[\s-]free|gluten[\s-]free|halal|authentic)\s+/i;
+  for (let pass = 0; pass < 2; pass++) {
+    const leadingMatch = working.match(leadingModRegex);
+    if (leadingMatch && leadingMatch[1]) {
+      modifiers.push(leadingMatch[1].toLowerCase().replace(/\s+/g, '-'));
+      working = working.slice(leadingMatch[0].length).trim();
+    } else {
+      break;
+    }
   }
+
+  // Strip trailing dietary modifiers (e.g. "crab soup vegetarian", "pho vegan", "súp cua chay")
+  // while keeping standalone generic prefixes like "cơm chay" intact and avoiding tonal words like "cơm cháy".
+  const CHAY_PROTECTED_PREFIXES = new Set(['com', 'do', 'mon', 'an', 'tiem', 'quan']);
+  for (let pass = 0; pass < 2; pass++) {
+    const trailingEngMatch = working.match(
+      /\s+(vegetarian|vegan|plant[\s-]based|meatless|meat[\s-]free)$/i,
+    );
+    if (trailingEngMatch && trailingEngMatch[1] && (trailingEngMatch.index ?? 0) > 0) {
+      const prefix = working.slice(0, trailingEngMatch.index).trim();
+      if (prefix && !/\b(?:non|not)(?:\s+(?:a|an))?$/i.test(prefix)) {
+        modifiers.push(trailingEngMatch[1].toLowerCase().replace(/\s+/g, '-'));
+        working = prefix;
+        continue;
+      }
+    }
+
+    const nfcWorking = working.normalize('NFC');
+    const trailingChayMatch = nfcWorking.match(/\s+(chay)$/iu);
+    if (
+      trailingChayMatch &&
+      trailingChayMatch[1] &&
+      trailingChayMatch[1].toLowerCase() === 'chay' &&
+      (trailingChayMatch.index ?? 0) > 0
+    ) {
+      const prefix = nfcWorking.slice(0, trailingChayMatch.index).trim();
+      const normPrefix = normalizeText(prefix);
+      if (
+        prefix &&
+        normPrefix &&
+        !CHAY_PROTECTED_PREFIXES.has(normPrefix) &&
+        !/\b(?:(?:non|not)(?:\s+(?:a|an))?|khong(?:\s+phai)?)$/i.test(normPrefix)
+      ) {
+        modifiers.push('chay');
+        working = prefix;
+        continue;
+      }
+    }
+
+    break;
+  }
+
+  // Detect mid-query dietary modifiers (e.g. "vietnamese vegetarian crab soup")
+  // while ignoring negated phrases like "non vegetarian crab soup" or "not vegan ramen".
+  const midDietaryRegex =
+    /\s+(vegetarian|vegan|plant[\s-]based|meatless|meat[\s-]free)\s+/i;
+  const midMatch = working.match(midDietaryRegex);
+  if (midMatch && midMatch[1] && midMatch.index !== undefined) {
+    const midPrefix = working.slice(0, midMatch.index).trim();
+    if (!/\b(?:non|not)(?:\s+(?:a|an))?$/i.test(midPrefix)) {
+      modifiers.push(midMatch[1].toLowerCase().replace(/\s+/g, '-'));
+      working = working.replace(midDietaryRegex, ' ').replace(/\s+/g, ' ').trim();
+    }
+  }
+
+  const uniqueModifiers = Array.from(new Set(modifiers));
 
   return {
     baseQuery: working.replace(/\s+/g, ' ').trim() || rawQuery.trim(),
-    modifiers,
+    modifiers: uniqueModifiers,
     openLateRequested,
   };
 }
@@ -740,7 +809,15 @@ export async function expandDishQuery(
   options: ExpandDishOptions = {},
 ): Promise<ExpandDishResult> {
   const cleanedRaw = rawQuery.trim();
-  const cacheKey = options.forceLiteral ? `literal::${cleanedRaw}` : cleanedRaw;
+  const normRaw = normalizeText(cleanedRaw);
+  const { baseQuery, modifiers, openLateRequested } =
+    extractModifiersFromQuery(cleanedRaw);
+  const normBase = normalizeText(baseQuery);
+  const queryWantsVeg = queryRequestsVegetarianOrVegan(cleanedRaw, modifiers);
+  const baseCacheKey = options.forceLiteral
+    ? `literal::${cleanedRaw}`
+    : cleanedRaw;
+  const cacheKey = queryWantsVeg ? `${baseCacheKey} vegintent1` : baseCacheKey;
 
   if (!options.skipCache) {
     const cached = await cache.getDishExpansion(cacheKey);
@@ -748,11 +825,6 @@ export async function expandDishQuery(
       return { expansion: cached, usedBedrock: false, fromCache: true };
     }
   }
-
-  const normRaw = normalizeText(cleanedRaw);
-  const { baseQuery, modifiers, openLateRequested } =
-    extractModifiersFromQuery(cleanedRaw);
-  const normBase = normalizeText(baseQuery);
 
   // 1. Broad cuisine check (unless user forced literal dish)
   if (!options.forceLiteral && BROAD_CUISINES.has(normBase)) {
@@ -764,13 +836,24 @@ export async function expandDishQuery(
       rawQuery: cleanedRaw,
       queryType: 'cuisine',
       canonicalName: title,
-      variants: [title],
+      variants: queryWantsVeg
+        ? [
+            `vegetarian ${title}`,
+            `vegan ${title}`,
+            'vegetarian',
+            'vegan',
+            'chay',
+            'plant-based',
+          ]
+        : [title],
       suggestedDishes: [],
       modifiers,
       inferredCuisine: title,
       relatedCousins: [],
       openLateRequested,
-      searchQueries: [`${title} restaurant`],
+      searchQueries: queryWantsVeg
+        ? [`vegetarian ${title} restaurant`, `vegan ${title} restaurant`]
+        : [`${title} restaurant`],
     };
     await cache.setDishExpansion(cacheKey, expansion);
     return { expansion, usedBedrock: false, fromCache: false };
@@ -780,6 +863,7 @@ export async function expandDishQuery(
   for (const [key, profile] of Object.entries(CURATED_DISHES)) {
     const normVariants = profile.variants.map((v) => normalizeText(v));
     if (normBase === key || normVariants.includes(normBase)) {
+      const wantsVeg = queryRequestsVegetarianOrVegan(cleanedRaw, modifiers);
       const expansion: DishExpansion = {
         rawQuery: cleanedRaw,
         queryType: 'dish',
@@ -790,10 +874,15 @@ export async function expandDishQuery(
         inferredCuisine: profile.inferredCuisine,
         relatedCousins: profile.relatedCousins,
         openLateRequested,
-        searchQueries: [
-          `${profile.canonicalName} restaurant`,
-          `${profile.inferredCuisine} restaurant`,
-        ],
+        searchQueries: wantsVeg
+          ? [
+              `vegetarian ${profile.canonicalName} restaurant`,
+              `vegetarian ${profile.inferredCuisine} restaurant`,
+            ]
+          : [
+              `${profile.canonicalName} restaurant`,
+              `${profile.inferredCuisine} restaurant`,
+            ],
       };
       await cache.setDishExpansion(cacheKey, expansion);
       return { expansion, usedBedrock: false, fromCache: false };

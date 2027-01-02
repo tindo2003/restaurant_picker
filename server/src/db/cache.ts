@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import type { OpeningPeriod } from '../../../shared/hours.js';
 import type {
   DishEvidence,
   DishExpansion,
@@ -9,6 +10,7 @@ import type {
 } from '../../../shared/types.js';
 import { config, DEFAULT_MENU_SHARD_ID } from '../config.js';
 import { recordCacheLookup } from '../telemetry/context.js';
+import { queryRequestsVegetarianOrVegan } from '../utils/dietaryContext.js';
 import { canonicalKey, normalizeText } from '../utils/text.js';
 
 export { DEFAULT_MENU_SHARD_ID };
@@ -94,6 +96,9 @@ export interface CachedPlace {
   priceLevel: PriceLevel;
   isOpenNow: boolean | null;
   todayHours: string | null;
+  weekdayDescriptions?: string[] | null;
+  openingPeriods?: OpeningPeriod[] | null;
+  utcOffsetMinutes?: number | null;
   websiteUri: string | null;
   googleMapsUri: string;
   cuisineLabel: string;
@@ -294,12 +299,13 @@ export function isHoursOnlyModifier(modifier: string): boolean {
 
 export function buildDishKey(canonicalDish: string, modifiers: string[]): string {
   const base = canonicalKey(canonicalDish);
-  if (modifiers.length === 0) return base;
-  const modKey = [...modifiers]
+  const modTokens = [...modifiers]
     .map((m) => canonicalKey(m))
-    .filter((m) => Boolean(m) && !HOURS_ONLY_MODIFIERS.has(m))
-    .sort()
-    .join('+');
+    .filter((m) => Boolean(m) && !HOURS_ONLY_MODIFIERS.has(m));
+  if (queryRequestsVegetarianOrVegan(canonicalDish, modifiers)) {
+    modTokens.push('vegq');
+  }
+  const modKey = Array.from(new Set(modTokens)).sort().join('+');
   return modKey ? `${base}__${modKey}` : base;
 }
 
