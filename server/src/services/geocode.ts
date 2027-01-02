@@ -94,6 +94,124 @@ interface NominatimItem {
   display_name: string;
   lat: string;
   lon: string;
+  class?: string;
+  type?: string;
+  addresstype?: string;
+  name?: string;
+}
+
+const PLACE_CLASSES = new Set(['place', 'boundary']);
+const PLACE_TYPES = new Set([
+  'city',
+  'town',
+  'village',
+  'hamlet',
+  'municipality',
+  'administrative',
+  'state',
+  'country',
+  'suburb',
+  'neighbourhood',
+  'neighborhood',
+  'quarter',
+  'borough',
+  'county',
+  'province',
+  'region',
+]);
+const POI_CLASSES = new Set([
+  'amenity',
+  'shop',
+  'tourism',
+  'leisure',
+  'building',
+  'office',
+  'craft',
+  'healthcare',
+  'highway',
+]);
+
+function looksLikePlaceQuery(query: string): boolean {
+  const trimmed = query.trim();
+  if (!trimmed || /\d/.test(trimmed)) return false;
+  return trimmed.split(/\s+/).length <= 4;
+}
+
+function nominatimKind(item: NominatimItem): 'place' | 'poi' | 'other' {
+  const cls = (item.class ?? '').toLowerCase();
+  const type = (item.type ?? item.addresstype ?? '').toLowerCase();
+  if (PLACE_CLASSES.has(cls) || PLACE_TYPES.has(type)) return 'place';
+  if (POI_CLASSES.has(cls)) return 'poi';
+  return 'other';
+}
+
+function nominatimPrimaryName(item: NominatimItem): string {
+  return (item.name || item.display_name.split(',')[0] || '').trim();
+}
+
+function pickNominatimMatch(
+  items: NominatimItem[],
+  query: string,
+  activeBounds: LocalIndexBounds[],
+): NominatimItem | null {
+  const parsed = items
+    .map((item) => ({
+      item,
+      lat: Number.parseFloat(item.lat),
+      lng: Number.parseFloat(item.lon),
+      kind: nominatimKind(item),
+      name: nominatimPrimaryName(item),
+    }))
+    .filter((row) => Number.isFinite(row.lat) && Number.isFinite(row.lng));
+  if (parsed.length === 0) return null;
+
+  const queryNorm = normalizeText(query);
+  const placeQuery = looksLikePlaceQuery(query);
+  const places = parsed.filter((row) => row.kind === 'place');
+  const nonPoi = parsed.filter((row) => row.kind !== 'poi');
+
+  let pool = parsed;
+  if (placeQuery && places.length > 0) {
+    pool = places;
+  } else if (placeQuery && nonPoi.length > 0) {
+    pool = nonPoi;
+  } else if (
+    placeQuery &&
+    parsed.every((row) => row.kind === 'poi') &&
+    !/\b(?:house|restaurant|cafe|grill|pho|kitchen|bistro|bar)\b/i.test(query)
+  ) {
+    return null;
+  }
+
+  const ranked = [...pool].sort((a, b) => {
+    const aExact = normalizeText(a.name) === queryNorm ? 1 : 0;
+    const bExact = normalizeText(b.name) === queryNorm ? 1 : 0;
+    if (aExact !== bExact) return bExact - aExact;
+    const aActive = activeBounds.some((bounds) =>
+      isWithinBounds(a.lat, a.lng, bounds),
+    )
+      ? 1
+      : 0;
+    const bActive = activeBounds.some((bounds) =>
+      isWithinBounds(b.lat, b.lng, bounds),
+    )
+      ? 1
+      : 0;
+    if (aActive !== bActive) return bActive - aActive;
+    const aMetro = SUPPORTED_METRO_BOUNDS.some((bounds) =>
+      isWithinBounds(a.lat, a.lng, bounds),
+    )
+      ? 1
+      : 0;
+    const bMetro = SUPPORTED_METRO_BOUNDS.some((bounds) =>
+      isWithinBounds(b.lat, b.lng, bounds),
+    )
+      ? 1
+      : 0;
+    return bMetro - aMetro;
+  });
+
+  return ranked[0]?.item ?? null;
 }
 
 export interface GeocodeLocationOptions {
@@ -141,12 +259,13 @@ export async function geocodeLocation(
   const cached = await cache.getGeocode(trimmed);
   if (cached) return cached;
 
-  // 3. Query OpenStreetMap Nominatim US-wide without forcing ", California"
+  // 3. Query OpenStreetMap Nominatim without forcing ", California" or US-only POIs.
+  // Place names such as "Hanoi" must resolve to the city, not a US business.
   const url = new URL('https://nominatim.openstreetmap.org/search');
   url.searchParams.set('q', trimmed);
   url.searchParams.set('format', 'json');
-  url.searchParams.set('limit', '5');
-  url.searchParams.set('countrycodes', 'us');
+  url.searchParams.set('addressdetails', '1');
+  url.searchParams.set('limit', '8');
 
   const fetchImpl = options.fetchFn ?? fetch;
 
@@ -178,18 +297,8 @@ export async function geocodeLocation(
       }
     }
 
-    const chosen =
-      items.find((item) => {
-        const lat = Number.parseFloat(item.lat);
-        const lng = Number.parseFloat(item.lon);
-        return activeBounds!.some((b) => isWithinBounds(lat, lng, b));
-      }) ??
-      items.find((item) => {
-        const lat = Number.parseFloat(item.lat);
-        const lng = Number.parseFloat(item.lon);
-        return SUPPORTED_METRO_BOUNDS.some((b) => isWithinBounds(lat, lng, b));
-      }) ??
-      items[0];
+    const chosen = pickNominatimMatch(items, trimmed, activeBounds ?? []);
+    if (!chosen) return null;
 
     const lat = Number.parseFloat(chosen.lat);
     const lng = Number.parseFloat(chosen.lon);

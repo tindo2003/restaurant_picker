@@ -689,7 +689,7 @@ export class DishCacheDb implements DishCacheStore {
   }
 
   async getGeocode(query: string): Promise<GeocodeResult | null> {
-    const key = normalizeText(query);
+    const key = `v2:${normalizeText(query)}`;
     const row = this.db
       .prepare(
         'SELECT payload_json, updated_at FROM geocode_cache WHERE query_key = ?',
@@ -710,7 +710,7 @@ export class DishCacheDb implements DishCacheStore {
   }
 
   async setGeocode(query: string, result: GeocodeResult): Promise<void> {
-    const key = normalizeText(query);
+    const key = `v2:${normalizeText(query)}`;
     this.db
       .prepare(
         `INSERT INTO geocode_cache (query_key, payload_json, updated_at)
