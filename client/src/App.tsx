@@ -1357,6 +1357,7 @@ export function App() {
           void executeSearch({ query: overrideQ });
         }}
         loading={geocoding || state.expanding || state.loading}
+        activeQuery={state.activeQuery}
         mockMode={effectiveMockMode}
         searchSource={state.hasSearched && !state.vibePicker ? state.searchSource : null}
         expansion={state.expansion}

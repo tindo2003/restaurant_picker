@@ -76,6 +76,7 @@ export interface DishSearchState {
   hasMore: boolean;
   nextOffset: number;
   hasSearched: boolean;
+  activeQuery: string | null;
   locationLabel: string | null;
   isBayArea: boolean | null;
   hydratingKeys: ReadonlySet<string>;
@@ -108,6 +109,7 @@ const INITIAL_STATE: DishSearchState = {
   hasMore: false,
   nextOffset: 0,
   hasSearched: false,
+  activeQuery: null,
   locationLabel: null,
   isBayArea: null,
   hydratingKeys: EMPTY_KEY_SET,
@@ -144,6 +146,7 @@ export function applyCancelSearchState(
       stats: null,
       hasMore: false,
       nextOffset: 0,
+      activeQuery: null,
     };
   }
   if (!prev.expanding && !prev.loading && !prev.loadingMore && !prev.statusMessage) {
@@ -207,6 +210,7 @@ export function useDishSearch(
   const hydratingKeysRef = useRef<Set<string>>(new Set());
   const lastParamsRef = useRef<ActiveSearchParams | null>(null);
   const activeSearchIdRef = useRef<string | null>(null);
+  const searchGenerationRef = useRef(0);
   const pendingVibeSearchIdRef = useRef<string | null>(null);
   const pendingChipIdRef = useRef<string | null>(null);
   const onHydrationSelectionSyncRef = useRef(options?.onHydrationSelectionSync);
@@ -243,6 +247,11 @@ export function useDishSearch(
     lastConsumedSyncRevRef.current = 0;
   }, [abortInFlightHydrations]);
 
+  const bumpSearchGeneration = useCallback(() => {
+    searchGenerationRef.current += 1;
+    return searchGenerationRef.current;
+  }, []);
+
   const closeStream = useCallback(() => {
     if (eventSourceRef.current) {
       eventSourceRef.current.close();
@@ -257,13 +266,20 @@ export function useDishSearch(
 
   const clearResults = useCallback(() => {
     closeStream();
+    bumpSearchGeneration();
     activeSearchIdRef.current = null;
     pendingVibeSearchIdRef.current = null;
     lastParamsRef.current = null;
     setState(INITIAL_STATE);
-  }, [closeStream]);
+  }, [bumpSearchGeneration, closeStream]);
 
-  useEffect(() => closeStream, [closeStream]);
+  useEffect(
+    () => () => {
+      closeStream();
+      searchGenerationRef.current += 1;
+    },
+    [closeStream],
+  );
 
   const requestHydration = useCallback((rawKeys: string[]) => {
     const searchId = activeSearchIdRef.current;
@@ -395,6 +411,7 @@ export function useDishSearch(
       } = {},
     ) => {
       closeStream();
+      const generation = bumpSearchGeneration();
       lastParamsRef.current = params;
 
       const refresh = Boolean(options.refresh);
@@ -428,6 +445,7 @@ export function useDishSearch(
         error: null,
         vibePicker: null,
         hasSearched: true,
+        activeQuery: params.query,
         locationLabel: params.locationLabel ?? prev.locationLabel,
         isBayArea: params.isBayArea ?? prev.isBayArea,
         ...(append
@@ -474,7 +492,18 @@ export function useDishSearch(
       const es = new EventSource(url.toString());
       eventSourceRef.current = es;
 
+      const applyIfCurrent = (
+        updater: (prev: DishSearchState) => DishSearchState,
+      ) => {
+        setState((prev) => {
+          if (searchGenerationRef.current !== generation) return prev;
+          return updater(prev);
+        });
+      };
+
       es.onmessage = (msg) => {
+        if (searchGenerationRef.current !== generation) return;
+        if (eventSourceRef.current !== es) return;
         try {
           const event = JSON.parse(msg.data) as SearchSSEEvent;
           switch (event.type) {
@@ -482,7 +511,7 @@ export function useDishSearch(
               if (!append && event.searchId) {
                 activeSearchIdRef.current = event.searchId;
               }
-              setState((prev) => ({
+              applyIfCurrent((prev) => ({
                 ...prev,
                 searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
                 expansion: event.expansion,
@@ -496,7 +525,7 @@ export function useDishSearch(
               const matchedChip = desiredChipId
                 ? event.chips.find((c) => c.id === desiredChipId) ?? null
                 : null;
-              setState((prev) => ({
+              applyIfCurrent((prev) => ({
                 ...prev,
                 groundedChips: event.chips,
                 activeDishChipId: matchedChip ? matchedChip.id : null,
@@ -504,7 +533,7 @@ export function useDishSearch(
               break;
             }
             case 'status':
-              setState((prev) => ({
+              applyIfCurrent((prev) => ({
                 ...prev,
                 statusMessage: event.message,
                 checked: event.checked,
@@ -513,7 +542,7 @@ export function useDishSearch(
               }));
               break;
             case 'widened':
-              setState((prev) => ({
+              applyIfCurrent((prev) => ({
                 ...prev,
                 effectiveRadiusMiles: event.toMiles,
                 widenNotice: {
@@ -524,7 +553,7 @@ export function useDishSearch(
               }));
               break;
             case 'restaurant':
-              setState((prev) => {
+              applyIfCurrent((prev) => {
                 const exists = prev.restaurants.some(
                   (r) => r.placeId === event.restaurant.placeId,
                 );
@@ -543,11 +572,13 @@ export function useDishSearch(
               break;
             case 'done':
               es.close();
-              eventSourceRef.current = null;
+              if (eventSourceRef.current === es) {
+                eventSourceRef.current = null;
+              }
               if (!append && event.searchId) {
                 activeSearchIdRef.current = event.searchId;
               }
-              setState((prev) => ({
+              applyIfCurrent((prev) => ({
                 ...prev,
                 searchId: !append ? (event.searchId ?? prev.searchId) : prev.searchId,
                 loading: false,
@@ -575,8 +606,10 @@ export function useDishSearch(
               break;
             case 'error':
               es.close();
-              eventSourceRef.current = null;
-              setState((prev) => ({
+              if (eventSourceRef.current === es) {
+                eventSourceRef.current = null;
+              }
+              applyIfCurrent((prev) => ({
                 ...prev,
                 loading: false,
                 loadingMore: false,
@@ -590,6 +623,8 @@ export function useDishSearch(
       };
 
       es.onerror = () => {
+        if (searchGenerationRef.current !== generation) return;
+        if (eventSourceRef.current !== es) return;
         es.close();
         eventSourceRef.current = null;
         const snapshot = stateRef.current;
@@ -603,6 +638,7 @@ export function useDishSearch(
           activeSearchIdRef.current,
         );
         setState((prev) => {
+          if (searchGenerationRef.current !== generation) return prev;
           if (!prev.loading && !prev.loadingMore) return prev;
           return {
             ...prev,
@@ -614,7 +650,7 @@ export function useDishSearch(
         });
       };
     },
-    [closeStream, resetHydrationTracking],
+    [bumpSearchGeneration, closeStream, resetHydrationTracking],
   );
 
   /**
@@ -643,6 +679,7 @@ export function useDishSearch(
       }
 
       closeStream();
+      const generation = bumpSearchGeneration();
       lastParamsRef.current = params;
       const searchId = options.searchId ?? createClientSearchId();
       activeSearchIdRef.current = searchId;
@@ -697,6 +734,7 @@ export function useDishSearch(
         checked: 0,
         total: 0,
         hasSearched: false,
+        activeQuery: params.query,
         locationLabel: params.locationLabel ?? prev.locationLabel,
         isBayArea: params.isBayArea ?? prev.isBayArea,
         statusMessage: `Understanding "${params.query}"…`,
@@ -720,6 +758,7 @@ export function useDishSearch(
         }
         const data = (await res.json()) as ExpandResponse;
         if (controller.signal.aborted) return;
+        if (searchGenerationRef.current !== generation) return;
 
         expandAbortRef.current = null;
         const resolvedSearchId = data.searchId ?? searchId;
@@ -727,7 +766,9 @@ export function useDishSearch(
         const suggested = data.expansion.suggestedDishes ?? [];
 
         if (data.expansion.queryType === 'non_food') {
-          setState((prev) => ({
+          setState((prev) => {
+            if (searchGenerationRef.current !== generation) return prev;
+            return {
             ...prev,
             searchId: resolvedSearchId,
             hasSearched: true,
@@ -753,7 +794,8 @@ export function useDishSearch(
             isBayArea: params.isBayArea ?? prev.isBayArea,
             statusMessage: '',
             error: null,
-          }));
+            };
+          });
           return;
         }
 
@@ -771,7 +813,9 @@ export function useDishSearch(
             },
             resolvedSearchId,
           );
-          setState((prev) => ({
+          setState((prev) => {
+            if (searchGenerationRef.current !== generation) return prev;
+            return {
             ...prev,
             searchId: resolvedSearchId,
             expanding: false,
@@ -802,7 +846,8 @@ export function useDishSearch(
               pendingParams: params,
               searchId: resolvedSearchId,
             },
-          }));
+            };
+          });
           return;
         }
 
@@ -817,6 +862,7 @@ export function useDishSearch(
         });
       } catch (err) {
         if (controller.signal.aborted) return;
+        if (searchGenerationRef.current !== generation) return;
         expandAbortRef.current = null;
         // Graceful fallback: start direct stream if /api/expand failed
         console.warn('[useDishSearch] Expand step failed, streaming directly:', err);
@@ -829,7 +875,7 @@ export function useDishSearch(
         });
       }
     },
-    [closeStream, startStream],
+    [bumpSearchGeneration, closeStream, startStream],
   );
 
   const selectDishChip = useCallback(
@@ -894,17 +940,19 @@ export function useDishSearch(
   const cancelSearch = useCallback(
     (options?: CancelSearchOptions) => {
       closeStream();
+      bumpSearchGeneration();
       pendingChipIdRef.current = null;
       if (options?.clearResults) {
         pendingVibeSearchIdRef.current = null;
       }
       setState((prev) => applyCancelSearchState(prev, options));
     },
-    [closeStream],
+    [bumpSearchGeneration, closeStream],
   );
 
   const resetSearch = useCallback(() => {
     closeStream();
+    bumpSearchGeneration();
     pendingChipIdRef.current = null;
     pendingVibeSearchIdRef.current = null;
     lastParamsRef.current = null;
@@ -913,7 +961,7 @@ export function useDishSearch(
       ...INITIAL_STATE,
       mockMode: prev.mockMode,
     }));
-  }, [closeStream]);
+  }, [bumpSearchGeneration, closeStream]);
 
   const toggleVibeDish = useCallback((dish: string) => {
     setState((prev) => {
