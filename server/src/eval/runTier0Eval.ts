@@ -22,7 +22,7 @@ import { normalizeText } from '../utils/text.js';
 import {
   compareAgainstBaseline,
   formatComparisonMarkdown,
-  loadBaselineRecord,
+  resolveBaselineRecord,
   saveBaselineRecord,
   type BaselineComparisonResult,
 } from './compare.js';
@@ -111,6 +111,7 @@ export interface Tier0AggregateSummary {
   warmLatencyP95Ms: number;
   coldBedrockQueries: number;
   warmBedrockQueries: number;
+  warmCasesWithStageBCount: number;
   warmStageBCacheHitsTotal: number;
   warmStageBCacheHitRatePct: number;
 }
@@ -1061,62 +1062,528 @@ export function buildFixtureQueryVector(text: string): Int8Array {
   return new Int8Array(makeVec({ 9: 60, 15: 60 }));
 }
 
-const FIXTURE_SIMILAR_SIGNALS_BY_CASE: Record<string, string[]> = {
-  'tier0-sup-cua': ['crab and corn soup', 'crab & sweet corn soup'],
-  'tier0-sup-cua-quail-egg': ['crab and corn soup', 'crab & sweet corn soup'],
-  'tier0-xiao-long-bao': ['sheng jian bao'],
-  'tier0-tacos-al-pastor': ['birria tacos'],
-  'tier0-mapo-tofu': ['sundubu'],
-  'tier0-khao-soi': ['laksa'],
-  'tier0-vibe-crispy-street-food': ['banh mi'],
+export interface FixtureDishRef {
+  restaurant: string;
+  dish: string;
+}
+
+export interface FixtureCaseGroundTruth {
+  exact: FixtureDishRef[];
+  similar?: FixtureDishRef[];
+}
+
+export function makeFixtureDishKey(restaurant: string, dish: string): string {
+  return `${normalizeText(restaurant)}::${normalizeText(dish)}`;
+}
+
+/**
+ * Exhaustive closed-world ground truth for the 12-restaurant / 45-dish fixture DB.
+ * In `--fixture` mode, every dish placed in `confirmed_menu` is graded strictly against
+ * `exact`; any dish not listed in `exact` is flagged as a false positive (eliminating
+ * blocklist-only blind spots and circular scoring against `expectedDishSignals`).
+ */
+export const FIXTURE_CLOSED_WORLD_GROUND_TRUTH: Record<string, FixtureCaseGroundTruth> = {
+  'tier0-sup-cua': {
+    exact: [
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Súp Măng Cua Trứng Cút (Crab & Asparagus Soup)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Harbor Cantonese Seafood',
+        dish: 'Crab & Sweet Corn Soup',
+      },
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Súp Măng Cua (Crab & Asparagus Soup w/ Quail Egg)',
+      },
+    ],
+  },
+  'tier0-banh-canh-cua': {
+    exact: [
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Bánh Canh Cua Đặc Biệt',
+      },
+    ],
+  },
+  'tier0-bun-bo-hue': {
+    exact: [
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bún Bò Huế Đặc Biệt',
+      },
+    ],
+  },
+  'tier0-banh-beo': {
+    exact: [
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bánh Bèo & Bánh Nậm Platter',
+      },
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Bánh Bèo Chén',
+      },
+    ],
+  },
+  'tier0-xiao-long-bao': {
+    exact: [
+      {
+        restaurant: 'Din Tai Dumpling House',
+        dish: 'Kurobuta Pork Xiao Long Bao (小笼包)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Din Tai Dumpling House',
+        dish: 'Sheng Jian Bao (Pan-Fried Soup Buns)',
+      },
+      {
+        restaurant: 'South Bay Pan-Asian & Tacos Cousin Kitchen',
+        dish: 'Sheng Jian Bao (Pan-Fried Soup Buns)',
+      },
+    ],
+  },
+  'tier0-tacos-al-pastor': {
+    exact: [
+      {
+        restaurant: 'Taqueria La Victoria South Bay',
+        dish: 'Tacos Al Pastor (3 pcs)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Taqueria La Victoria South Bay',
+        dish: 'Crispy Birria Tacos',
+      },
+    ],
+  },
+  'tier0-mapo-tofu': {
+    exact: [
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Authentic Sichuan Mapo Tofu (麻婆豆腐)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Spicy Sundubu Jjigae',
+      },
+      {
+        restaurant: 'South Bay Pan-Asian & Tacos Cousin Kitchen',
+        dish: 'Spicy Sundubu Jjigae',
+      },
+    ],
+  },
+  'tier0-khao-soi': {
+    exact: [
+      {
+        restaurant: 'Chiang Mai Street Kitchen',
+        dish: 'Khao Soi Gai (Northern Thai Curry Noodle)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Chiang Mai Street Kitchen',
+        dish: 'Malaysian Curry Laksa',
+      },
+      {
+        restaurant: 'South Bay Pan-Asian & Tacos Cousin Kitchen',
+        dish: 'Malaysian Curry Laksa',
+      },
+    ],
+  },
+  'tier0-luosifen': {
+    exact: [
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Liuzhou Luosifen River Snail Rice Noodles (螺蛳粉)',
+      },
+    ],
+  },
+  'tier0-mi-quang': {
+    exact: [
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Mì Quảng Tôm Thịt',
+      },
+    ],
+  },
+  'tier0-hainanese-chicken-rice': {
+    exact: [
+      {
+        restaurant: 'Harbor Cantonese Seafood',
+        dish: 'Hainanese Poached Chicken Rice (海南鸡饭)',
+      },
+      {
+        restaurant: 'Singapore Kopitiam & Dessert Bar',
+        dish: 'Hainanese Chicken Rice',
+      },
+    ],
+  },
+  'tier0-pho': {
+    exact: [
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Phở Tái Nạm Đặc Biệt',
+      },
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Phở Gà Ta',
+      },
+    ],
+  },
+  'tier0-sup-cua-quail-egg': {
+    exact: [
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Súp Măng Cua Trứng Cút (Crab & Asparagus Soup)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Harbor Cantonese Seafood',
+        dish: 'Crab & Sweet Corn Soup',
+      },
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Súp Măng Cua (Crab & Asparagus Soup w/ Quail Egg)',
+      },
+    ],
+  },
+  'tier0-sup-cua-chay': {
+    exact: [
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Súp Măng Cua (Crab & Asparagus Soup w/ Quail Egg)',
+      },
+    ],
+  },
+  'tier0-bbh-open-late': {
+    exact: [
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bún Bò Huế Đặc Biệt',
+      },
+    ],
+  },
+  'tier0-vibe-stinky': {
+    exact: [
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Taiwanese Crispy Stinky Tofu (臭豆腐)',
+      },
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Liuzhou Luosifen River Snail Rice Noodles (螺蛳粉)',
+      },
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Bún Đậu Mắm Tôm',
+      },
+    ],
+  },
+  'tier0-vibe-rainy-comfort-broth': {
+    exact: [
+      {
+        restaurant: 'Saigon Late Night Congee & Broth',
+        dish: 'Pork & Century Egg Congee (Jook)',
+      },
+      {
+        restaurant: 'Saigon Late Night Congee & Broth',
+        dish: 'Wonton Noodle Soup',
+      },
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Phở Tái Nạm Đặc Biệt',
+      },
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Phở Gà Ta',
+      },
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Súp Măng Cua Trứng Cút (Crab & Asparagus Soup)',
+      },
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Bánh Canh Cua Đặc Biệt',
+      },
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Súp Măng Cua (Crab & Asparagus Soup w/ Quail Egg)',
+      },
+      {
+        restaurant: 'Harbor Cantonese Seafood',
+        dish: 'Crab & Sweet Corn Soup',
+      },
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bún Bò Huế Đặc Biệt',
+      },
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bún Riêu Cua',
+      },
+    ],
+  },
+  'tier0-vibe-crispy-street-food': {
+    exact: [
+      {
+        restaurant: 'Hue Kitchen & Noodle House',
+        dish: 'Bánh Xèo Crispy Crepe',
+      },
+      {
+        restaurant: 'Taqueria La Victoria South Bay',
+        dish: 'Crispy Birria Tacos',
+      },
+      {
+        restaurant: 'Taqueria La Victoria South Bay',
+        dish: 'Chicken Sopes',
+      },
+      {
+        restaurant: 'Din Tai Dumpling House',
+        dish: 'Pan-Fried Pork Potstickers',
+      },
+      {
+        restaurant: 'Din Tai Dumpling House',
+        dish: 'Sheng Jian Bao (Pan-Fried Soup Buns)',
+      },
+      {
+        restaurant: 'South Bay Pan-Asian & Tacos Cousin Kitchen',
+        dish: 'Sheng Jian Bao (Pan-Fried Soup Buns)',
+      },
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Salt and Pepper Crispy Tofu',
+      },
+      {
+        restaurant: 'Chengdu Taste & Stinky Alley',
+        dish: 'Taiwanese Crispy Stinky Tofu (臭豆腐)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Bánh Mì Thịt Nướng',
+      },
+    ],
+  },
+  'tier0-vibe-sweet-icy-tropical': {
+    exact: [
+      {
+        restaurant: 'Singapore Kopitiam & Dessert Bar',
+        dish: 'Mango Pomelo Sago Snow Ice',
+      },
+      {
+        restaurant: 'Singapore Kopitiam & Dessert Bar',
+        dish: 'Chè Thái Tropical Fruit Cocktail',
+      },
+    ],
+  },
+  'tier0-punct-general-tsos': {
+    exact: [
+      {
+        restaurant: 'Harbor Cantonese Seafood',
+        dish: "General Tso's Chicken",
+      },
+    ],
+  },
+  'tier0-punct-tom-yum': {
+    exact: [
+      {
+        restaurant: 'Chiang Mai Street Kitchen',
+        dish: 'Tom Yum Goong Soup',
+      },
+    ],
+  },
+  'tier0-punct-banh-mi': {
+    exact: [
+      {
+        restaurant: 'Pho Ha Noi San Jose',
+        dish: 'Bánh Mì Thịt Nướng',
+      },
+    ],
+  },
+  'tier0-punct-crab-asparagus': {
+    exact: [
+      {
+        restaurant: 'Cha Ca Long Phung',
+        dish: 'Súp Măng Cua Trứng Cút (Crab & Asparagus Soup)',
+      },
+    ],
+    similar: [
+      {
+        restaurant: 'DiLac Vegetarian Cuisine',
+        dish: 'Súp Măng Cua (Crab & Asparagus Soup w/ Quail Egg)',
+      },
+    ],
+  },
+  'tier0-abstention-absent-dish': {
+    exact: [],
+  },
 };
+
+export function getFixtureClosedWorldExpectedRestaurantCount(caseId: string): number | undefined {
+  const gt = FIXTURE_CLOSED_WORLD_GROUND_TRUTH[caseId];
+  if (!gt) return undefined;
+  return new Set(gt.exact.map((e) => normalizeText(e.restaurant))).size;
+}
+
+export function getFixtureClosedWorldExactKeys(caseId: string): Set<string> | undefined {
+  const gt = FIXTURE_CLOSED_WORLD_GROUND_TRUTH[caseId];
+  if (!gt) return undefined;
+  return new Set(gt.exact.map((e) => makeFixtureDishKey(e.restaurant, e.dish)));
+}
+
+/**
+ * Independent culinary concept rules for the offline Stage B fixture classifier.
+ * Deliberately decoupled from `TIER0_EVAL_CASES.expectedDishSignals` / `falsePositiveTraps`
+ * so Stage B simulation does not share scoring heuristics with `evaluateCaseOutput`.
+ */
+interface FixtureStageBConceptRule {
+  matchesQuery: (normQuery: string) => boolean;
+  exactCanonicals: string[];
+  similarCanonicals?: string[];
+}
+
+const FIXTURE_STAGE_B_CONCEPT_RULES: FixtureStageBConceptRule[] = [
+  {
+    matchesQuery: (q) => q.includes('sup cua') || q.includes('crab asparagus'),
+    exactCanonicals: ['sup cua'],
+    similarCanonicals: ['crab and corn soup'],
+  },
+  {
+    matchesQuery: (q) => q.includes('banh canh cua') || q === 'banh canh',
+    exactCanonicals: ['banh canh cua'],
+  },
+  {
+    matchesQuery: (q) => q.includes('bun bo hue'),
+    exactCanonicals: ['bun bo hue'],
+  },
+  {
+    matchesQuery: (q) => q.includes('banh beo'),
+    exactCanonicals: ['banh beo'],
+  },
+  {
+    matchesQuery: (q) => q.includes('xiao long bao') || q.includes('soup dumpling'),
+    exactCanonicals: ['xiao long bao'],
+    similarCanonicals: ['sheng jian bao'],
+  },
+  {
+    matchesQuery: (q) => q.includes('tacos al pastor') || q.includes('al pastor'),
+    exactCanonicals: ['tacos al pastor'],
+    similarCanonicals: ['birria tacos'],
+  },
+  {
+    matchesQuery: (q) => q.includes('mapo tofu'),
+    exactCanonicals: ['mapo tofu'],
+    similarCanonicals: ['sundubu'],
+  },
+  {
+    matchesQuery: (q) => q.includes('khao soi'),
+    exactCanonicals: ['khao soi'],
+    similarCanonicals: ['laksa'],
+  },
+  {
+    matchesQuery: (q) => q.includes('luosifen'),
+    exactCanonicals: ['luosifen'],
+  },
+  {
+    matchesQuery: (q) => q.includes('mi quang'),
+    exactCanonicals: ['mi quang'],
+  },
+  {
+    matchesQuery: (q) => q.includes('hainanese chicken'),
+    exactCanonicals: ['hainanese chicken rice'],
+  },
+  {
+    matchesQuery: (q) => q === 'pho',
+    exactCanonicals: ['pho', 'pho ga'],
+  },
+  {
+    matchesQuery: (q) => q.includes('stinky'),
+    exactCanonicals: ['stinky tofu', 'luosifen', 'bun dau mam tom'],
+  },
+  {
+    matchesQuery: (q) => q.includes('comforting broth') || q.includes('rainy day'),
+    exactCanonicals: [
+      'congee',
+      'wonton soup',
+      'pho',
+      'pho ga',
+      'sup cua',
+      'banh canh cua',
+      'crab and corn soup',
+      'bun bo hue',
+      'bun rieu',
+    ],
+  },
+  {
+    matchesQuery: (q) => q.includes('crispy savory street food') || q.includes('street food'),
+    exactCanonicals: [
+      'banh xeo',
+      'birria tacos',
+      'sopes',
+      'potstickers',
+      'sheng jian bao',
+      'salt and pepper tofu',
+      'stinky tofu',
+      'popcorn chicken',
+    ],
+    similarCanonicals: ['banh mi'],
+  },
+  {
+    matchesQuery: (q) => q.includes('sweet') && q.includes('icy') && q.includes('tropical'),
+    exactCanonicals: ['mango shaved ice', 'che thai'],
+  },
+  {
+    matchesQuery: (q) => q.includes('general tso'),
+    exactCanonicals: ["general tso's chicken", 'general tsos chicken', 'general tso s chicken'],
+  },
+  {
+    matchesQuery: (q) => q.includes('tom yum'),
+    exactCanonicals: ['tom yum'],
+  },
+  {
+    matchesQuery: (q) => q.includes('banh mi'),
+    exactCanonicals: ['banh mi'],
+  },
+];
 
 export function createFixtureStageBClassifier(): (
   params: StageBClassifyParams,
 ) => Promise<StageBClassifyResult> {
   return async (params) => {
-    const normQuery = normalizeFixtureLookup(params.rawQuery);
-    const matchedCase =
-      TIER0_EVAL_CASES.find((c) => normalizeFixtureLookup(c.query) === normQuery) ??
-      TIER0_EVAL_CASES.find(
-        (c) =>
-          params.baseQuery &&
-          normalizeFixtureLookup(c.query) === normalizeFixtureLookup(params.baseQuery),
-      );
+    const normRaw = normalizeFixtureLookup(params.rawQuery);
+    const normBase = params.baseQuery ? normalizeFixtureLookup(params.baseQuery) : '';
+    const rule =
+      FIXTURE_STAGE_B_CONCEPT_RULES.find((r) => r.matchesQuery(normRaw)) ??
+      (normBase
+        ? FIXTURE_STAGE_B_CONCEPT_RULES.find((r) => r.matchesQuery(normBase))
+        : undefined);
+
+    const exactSet = new Set((rule?.exactCanonicals ?? []).map((c) => normalizeText(c)));
+    const similarSet = new Set((rule?.similarCanonicals ?? []).map((c) => normalizeText(c)));
 
     const verdicts = new Map<string, StageBVerdict>();
     for (const cand of params.candidates) {
-      const nameBag = `${cand.rawName} ${cand.canonicalName} ${cand.nativeName ?? ''}`;
-      const fullBag = `${nameBag} ${cand.description ?? ''}`;
-
-      if (!matchedCase) {
+      if (!rule) {
         verdicts.set(cand.signatureHash, 'reject');
         continue;
       }
 
-      if (matchedCase.expectZeroConfirmed) {
-        verdicts.set(cand.signatureHash, 'reject');
-        continue;
-      }
-
-      const similarSignals = FIXTURE_SIMILAR_SIGNALS_BY_CASE[matchedCase.id] ?? [];
-      if (similarSignals.some((s) => matchesSignalOrTrap(nameBag, s))) {
+      const normCanon = normalizeText(cand.canonicalName);
+      if (similarSet.has(normCanon)) {
         verdicts.set(cand.signatureHash, 'similar');
         continue;
       }
 
-      const isTrap = matchedCase.falsePositiveTraps.some((trap) =>
-        matchesSignalOrTrap(nameBag, trap),
-      );
-      if (isTrap) {
-        verdicts.set(cand.signatureHash, 'reject');
-        continue;
-      }
-
-      const isExact = matchedCase.expectedDishSignals.some((sig) =>
-        matchesSignalOrTrap(matchedCase.category === 'vibe' ? fullBag : nameBag, sig),
-      );
-      if (!isExact) {
+      if (!exactSet.has(normCanon)) {
         verdicts.set(cand.signatureHash, 'reject');
         continue;
       }
@@ -1173,19 +1640,42 @@ function restaurantMatchesSignals(
   return false;
 }
 
+export interface CaseScoringOptions {
+  /** Number of known relevant restaurants for this case (fixture ground truth or baseline confirmedCount) */
+  expectedRelevantCount?: number;
+  /** Exhaustive set of allowed `normalizeText(restaurant)::normalizeText(dish)` keys for closed-world fixture scoring */
+  closedWorldExactKeys?: ReadonlySet<string>;
+}
+
 export function computeCaseMrrAt5(
   tc: Tier0EvalCase,
   confirmed: LocalMatchedRestaurant[],
+  options?: CaseScoringOptions,
 ): number {
   if (tc.expectZeroConfirmed) {
     return confirmed.length === 0 ? 1 : 0;
   }
+  const top5 = confirmed.slice(0, 5);
+  if (options?.closedWorldExactKeys) {
+    for (let i = 0; i < top5.length; i++) {
+      const r = top5[i];
+      const allExact =
+        r.matchedDishes.length > 0 &&
+        r.matchedDishes.every((d) =>
+          options.closedWorldExactKeys!.has(makeFixtureDishKey(r.name, d.name)),
+        );
+      if (allExact) {
+        return Math.round((1 / (i + 1)) * 10000) / 10000;
+      }
+    }
+    return 0;
+  }
+
   const topSignals =
     tc.expectedTopSignals && tc.expectedTopSignals.length > 0
       ? tc.expectedTopSignals
       : tc.expectedDishSignals;
   const includeDesc = tc.category === 'vibe';
-  const top5 = confirmed.slice(0, 5);
   for (let i = 0; i < top5.length; i++) {
     if (restaurantMatchesSignals(top5[i], topSignals, includeDesc)) {
       return Math.round((1 / (i + 1)) * 10000) / 10000;
@@ -1197,6 +1687,7 @@ export function computeCaseMrrAt5(
 export function computeCaseNdcgAt5(
   tc: Tier0EvalCase,
   confirmed: LocalMatchedRestaurant[],
+  options?: CaseScoringOptions,
 ): number {
   if (tc.expectZeroConfirmed) {
     return confirmed.length === 0 ? 1 : 0;
@@ -1204,30 +1695,47 @@ export function computeCaseNdcgAt5(
   const top5 = confirmed.slice(0, 5);
   if (top5.length === 0) return 0;
 
-  const topSignals =
-    tc.expectedTopSignals && tc.expectedTopSignals.length > 0
-      ? tc.expectedTopSignals
-      : tc.expectedDishSignals;
-  const includeDesc = tc.category === 'vibe';
+  let grades: number[];
+  if (options?.closedWorldExactKeys) {
+    grades = top5.map((r) => {
+      if (r.matchedDishes.length === 0) return 0;
+      const exactHits = r.matchedDishes.filter((d) =>
+        options.closedWorldExactKeys!.has(makeFixtureDishKey(r.name, d.name)),
+      ).length;
+      if (exactHits === r.matchedDishes.length) return 2;
+      return exactHits > 0 ? 1 : 0;
+    });
+  } else {
+    const topSignals =
+      tc.expectedTopSignals && tc.expectedTopSignals.length > 0
+        ? tc.expectedTopSignals
+        : tc.expectedDishSignals;
+    const includeDesc = tc.category === 'vibe';
 
-  const grades: number[] = top5.map((r) => {
-    const matchesTop = restaurantMatchesSignals(r, topSignals, includeDesc);
-    if (matchesTop) return 2;
-    const matchesAny = restaurantMatchesSignals(r, tc.expectedDishSignals, true);
-    return matchesAny ? 1 : 0;
-  });
+    grades = top5.map((r) => {
+      const matchesTop = restaurantMatchesSignals(r, topSignals, includeDesc);
+      if (matchesTop) return 2;
+      const matchesAny = restaurantMatchesSignals(r, tc.expectedDishSignals, true);
+      return matchesAny ? 1 : 0;
+    });
+  }
 
   const dcg = grades.reduce<number>(
     (sum, g, idx) => sum + (Math.pow(2, g) - 1) / Math.log2(idx + 2),
     0,
   );
-  // Ideal DCG for the returned top-k depth assumes the best achievable grades (all 2s up to top5.length)
-  const idealGrades = [...grades].sort((a, b) => b - a);
-  const maxPossibleGrade = Math.max(2, idealGrades[0] ?? 0);
-  const idealDcg = top5.reduce(
-    (sum, _, idx) => sum + (Math.pow(2, maxPossibleGrade) - 1) / Math.log2(idx + 2),
-    0,
-  );
+  // Normalize ideal DCG against known relevant count (up to 5) so dropping
+  // relevant results causes NDCG@5 to fall instead of staying artificially at 1.0.
+  const knownRelevant =
+    typeof options?.expectedRelevantCount === 'number' && options.expectedRelevantCount > 0
+      ? options.expectedRelevantCount
+      : 0;
+  const idealDepth = Math.min(5, Math.max(top5.length, knownRelevant));
+  const maxPossibleGrade = 2;
+  let idealDcg = 0;
+  for (let idx = 0; idx < idealDepth; idx++) {
+    idealDcg += (Math.pow(2, maxPossibleGrade) - 1) / Math.log2(idx + 2);
+  }
   if (idealDcg <= 0) return 0;
   return Math.round((dcg / idealDcg) * 10000) / 10000;
 }
@@ -1251,31 +1759,52 @@ export function evaluateCaseOutput(
   warm: LocalSearchResult,
   coldLatencyMs: number,
   warmLatencyMs: number,
+  options?: CaseScoringOptions,
 ): Tier0CaseEvalResult {
   const confirmed = cold.restaurants.filter((r) => getMatchTier(r) === 'confirmed_menu');
   const similar = cold.restaurants.filter((r) => getMatchTier(r) === 'similar_dish');
 
   const falsePositiveHits: TrapHit[] = [];
-  for (const r of confirmed) {
-    for (const d of r.matchedDishes) {
-      const dishNameBag = `${d.name} ${d.canonicalName} ${d.nativeName ?? ''}`;
-      // Skip trap if dish name explicitly matches an expected dish signal for exact queries
-      const matchesExpectedName =
-        tc.category !== 'vibe' &&
-        !tc.expectZeroConfirmed &&
-        tc.expectedDishSignals.some((sig) => matchesSignalOrTrap(dishNameBag, sig));
-      if (matchesExpectedName) continue;
-
-      const hitTrap = tc.falsePositiveTraps.find((trap) =>
-        matchesSignalOrTrap(dishNameBag, trap),
-      );
-      if (hitTrap) {
+  if (options?.closedWorldExactKeys) {
+    // Closed-world precision: every dish placed in confirmed_menu must exist in ground truth
+    for (const r of confirmed) {
+      for (const d of r.matchedDishes) {
+        const key = makeFixtureDishKey(r.name, d.name);
+        if (options.closedWorldExactKeys.has(key)) continue;
+        const dishNameBag = `${d.name} ${d.canonicalName} ${d.nativeName ?? ''}`;
+        const hitTrap = tc.falsePositiveTraps.find((trap) =>
+          matchesSignalOrTrap(dishNameBag, trap),
+        );
         falsePositiveHits.push({
           restaurant: r.name,
           dish: d.name,
-          trap: hitTrap,
+          trap: hitTrap ?? 'closed-world:unexpected-dish',
         });
         break;
+      }
+    }
+  } else {
+    for (const r of confirmed) {
+      for (const d of r.matchedDishes) {
+        const dishNameBag = `${d.name} ${d.canonicalName} ${d.nativeName ?? ''}`;
+        // Skip trap if dish name explicitly matches an expected dish signal for exact queries
+        const matchesExpectedName =
+          tc.category !== 'vibe' &&
+          !tc.expectZeroConfirmed &&
+          tc.expectedDishSignals.some((sig) => matchesSignalOrTrap(dishNameBag, sig));
+        if (matchesExpectedName) continue;
+
+        const hitTrap = tc.falsePositiveTraps.find((trap) =>
+          matchesSignalOrTrap(dishNameBag, trap),
+        );
+        if (hitTrap) {
+          falsePositiveHits.push({
+            restaurant: r.name,
+            dish: d.name,
+            trap: hitTrap,
+          });
+          break;
+        }
       }
     }
   }
@@ -1307,11 +1836,28 @@ export function evaluateCaseOutput(
       : 0;
 
   const abstentionViolation = Boolean(tc.expectZeroConfirmed && confirmedCount > 0);
-  const expectedSignalHit = tc.expectZeroConfirmed
-    ? confirmedCount === 0
-    : matchedSignals.size > 0;
-  const mrrAt5 = computeCaseMrrAt5(tc, confirmed);
-  const ndcgAt5 = computeCaseNdcgAt5(tc, confirmed);
+  let expectedSignalHit: boolean;
+  if (tc.expectZeroConfirmed) {
+    expectedSignalHit = confirmedCount === 0;
+  } else if (options?.closedWorldExactKeys) {
+    const matchedGroundTruthRestaurants = new Set<string>();
+    for (const r of confirmed) {
+      if (
+        r.matchedDishes.some((d) =>
+          options.closedWorldExactKeys!.has(makeFixtureDishKey(r.name, d.name)),
+        )
+      ) {
+        matchedGroundTruthRestaurants.add(normalizeText(r.name));
+      }
+    }
+    const requiredCount = options.expectedRelevantCount ?? 1;
+    expectedSignalHit = matchedGroundTruthRestaurants.size >= requiredCount;
+  } else {
+    expectedSignalHit = matchedSignals.size > 0;
+  }
+
+  const mrrAt5 = computeCaseMrrAt5(tc, confirmed, options);
+  const ndcgAt5 = computeCaseNdcgAt5(tc, confirmed, options);
   const tierOrderViolation = hasTierOrderViolation(cold.restaurants);
   const stageBOmissions = cold.stageBOmissions ?? 0;
 
@@ -1377,6 +1923,7 @@ export function summarizeResults(
   mode: 'fixture' | 'db',
   dbPath: string,
   results: Tier0CaseEvalResult[],
+  options?: { skipLlm?: boolean },
 ): Tier0AggregateSummary {
   const n = results.length || 1;
   const casesByCategory: Record<Tier0QueryCategory, number> = {
@@ -1431,6 +1978,9 @@ export function summarizeResults(
   const warmCasesWithStageB = results.filter(
     (r) => r.warmStageBUsed || r.warmStageBCacheHits > 0,
   );
+  const hasNonAbstentionCases = results.some((r) => r.category !== 'abstention');
+  // Fail closed: when Stage B is enabled and non-abstention cases exist, 0 queries
+  // hitting Stage B means retrieval returned zero candidates — report 0%, never 100%.
   const warmStageBCacheHitRatePct =
     warmCasesWithStageB.length > 0
       ? Math.round(
@@ -1440,7 +1990,9 @@ export function summarizeResults(
             warmCasesWithStageB.length) *
             1000,
         ) / 10
-      : 100;
+      : options?.skipLlm || !hasNonAbstentionCases
+        ? 100
+        : 0;
 
   return {
     mode,
@@ -1469,6 +2021,7 @@ export function summarizeResults(
     warmLatencyP95Ms: percentile(warmLatencies, 95),
     coldBedrockQueries,
     warmBedrockQueries,
+    warmCasesWithStageBCount: warmCasesWithStageB.length,
     warmStageBCacheHitsTotal,
     warmStageBCacheHitRatePct,
   };
@@ -1481,6 +2034,8 @@ export function buildTier0EvalRunRecord(params: {
   results: Tier0CaseEvalResult[];
   estimatedCostUsd: number;
   extraMetrics?: Record<string, number>;
+  skipLlm?: boolean;
+  onlyFilter?: string | null;
 }): EvalRunRecord {
   const { gitSha, gitBranch } = resolveGitInfo(config.repoRoot);
   const suite = params.summary.mode === 'fixture' ? 'tier0-fixture' : 'tier0-real-db';
@@ -1532,6 +2087,16 @@ export function buildTier0EvalRunRecord(params: {
   if (params.summary.abstentionViolations > 0) {
     hardFailures.push(`${params.summary.abstentionViolations} abstention violation(s)`);
   }
+  const hasNonAbstentionCases = params.results.some((r) => r.category !== 'abstention');
+  if (
+    !params.skipLlm &&
+    hasNonAbstentionCases &&
+    params.summary.warmCasesWithStageBCount === 0
+  ) {
+    hardFailures.push(
+      'Warm Stage B cache check failed closed: 0 non-abstention queries exercised Stage B',
+    );
+  }
 
   return {
     schemaVersion: 1,
@@ -1543,7 +2108,7 @@ export function buildTier0EvalRunRecord(params: {
     dbFingerprint:
       params.summary.mode === 'db'
         ? computeFileFingerprint(params.summary.dbPath)
-        : 'fixture-v2',
+        : 'fixture-v3-closed-world',
     mode: params.summary.mode,
     metrics: {
       totalCases: params.summary.totalCases,
@@ -1563,6 +2128,7 @@ export function buildTier0EvalRunRecord(params: {
       coldLatencyP95Ms: params.summary.coldLatencyP95Ms,
       warmLatencyP50Ms: params.summary.warmLatencyP50Ms,
       warmLatencyP95Ms: params.summary.warmLatencyP95Ms,
+      warmCasesWithStageBCount: params.summary.warmCasesWithStageBCount,
       warmStageBCacheHitRatePct: params.summary.warmStageBCacheHitRatePct,
       ...(params.extraMetrics ?? {}),
     },
@@ -1574,6 +2140,7 @@ export function buildTier0EvalRunRecord(params: {
     metadata: {
       dbPath: params.summary.dbPath,
       casesByCategory: params.summary.casesByCategory,
+      ...(params.onlyFilter ? { onlyFilter: params.onlyFilter } : {}),
     },
   };
 }
@@ -1710,12 +2277,14 @@ export interface Tier0CliOptions {
   onlyFilter: string | null;
   label: string;
   compareBaselinePath: string | null;
+  compareHistoryPath?: string | null;
   updateBaselinePath: string | null;
   appendHistoryPath: string | null;
   stepSummary: boolean;
   maxBudgetUsd: number | undefined;
   qrelsPath: string | null;
   judgeQrels: boolean;
+  fixtureIndexOverrides?: Partial<LocalMenuIndexOptions>;
 }
 
 function parseCliArgs(argv: string[]): Tier0CliOptions {
@@ -1733,6 +2302,7 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
   let onlyFilter: string | null = null;
   let label = fixture ? 'tier0-fixture' : 'tier0-local-db';
   let compareBaselinePath: string | null = null;
+  let compareHistoryPath: string | null = null;
   let updateBaselinePath: string | null = null;
   let appendHistoryPath: string | null = null;
   let maxBudgetUsd: number | undefined;
@@ -1759,6 +2329,8 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
     if (r.value !== null) { label = r.value; i = r.nextIdx; continue; }
     r = readOpt(i, '--compare-baseline');
     if (r.value !== null) { compareBaselinePath = r.value; i = r.nextIdx; continue; }
+    r = readOpt(i, '--compare-history');
+    if (r.value !== null) { compareHistoryPath = r.value; i = r.nextIdx; continue; }
     r = readOpt(i, '--update-baseline');
     if (r.value !== null) { updateBaselinePath = r.value; i = r.nextIdx; continue; }
     r = readOpt(i, '--append-history');
@@ -1788,6 +2360,7 @@ function parseCliArgs(argv: string[]): Tier0CliOptions {
     onlyFilter,
     label,
     compareBaselinePath,
+    compareHistoryPath,
     updateBaselinePath,
     appendHistoryPath,
     stepSummary,
@@ -1807,6 +2380,21 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
   let fixtureCleanup: (() => void) | null = null;
   let effectiveDbPath = opts.dbPath;
   let indexOptions: LocalMenuIndexOptions;
+  const suite = opts.fixture ? 'tier0-fixture' : 'tier0-real-db';
+
+  const baseline = resolveBaselineRecord({
+    suite,
+    compareBaselinePath: opts.compareBaselinePath,
+    compareHistoryPath: opts.compareHistoryPath,
+  });
+  const baselineConfirmedByCaseId = new Map<string, number>();
+  if (baseline) {
+    for (const c of baseline.cases) {
+      if (typeof c.metrics?.confirmedCount === 'number' && c.metrics.confirmedCount > 0) {
+        baselineConfirmedByCaseId.set(c.id, c.metrics.confirmedCount);
+      }
+    }
+  }
 
   if (opts.fixture) {
     const fixture = createFixtureMenuIndexDb();
@@ -1825,6 +2413,7 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
         modelId: 'fixture-hyde-mock',
       }),
       stageBClassifyFn: createFixtureStageBClassifier(),
+      ...(opts.fixtureIndexOverrides ?? {}),
     };
   } else {
     if (!effectiveDbPath || !fs.existsSync(effectiveDbPath)) {
@@ -1886,8 +2475,24 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
           });
           const warmLatencyMs = Math.round((performance.now() - tWarm0) * 100) / 100;
 
+          const scoringOptions: CaseScoringOptions = opts.fixture
+            ? {
+                closedWorldExactKeys: getFixtureClosedWorldExactKeys(tc.id),
+                expectedRelevantCount: getFixtureClosedWorldExpectedRestaurantCount(tc.id),
+              }
+            : {
+                expectedRelevantCount: baselineConfirmedByCaseId.get(tc.id),
+              };
+
           caseResults.push(
-            evaluateCaseOutput(tc, coldRes, warmRes, coldLatencyMs, warmLatencyMs),
+            evaluateCaseOutput(
+              tc,
+              coldRes,
+              warmRes,
+              coldLatencyMs,
+              warmLatencyMs,
+              scoringOptions,
+            ),
           );
         }
         return caseResults;
@@ -1900,6 +2505,7 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
       opts.fixture ? 'fixture' : 'db',
       effectiveDbPath ?? '(fixture)',
       results,
+      { skipLlm: opts.skipLlm },
     );
 
     const extraMetrics: Record<string, number> = {};
@@ -1942,21 +2548,14 @@ export async function runTier0Evaluation(opts: Tier0CliOptions): Promise<{
       results,
       estimatedCostUsd: usage.estimatedCostUsd,
       extraMetrics,
+      skipLlm: opts.skipLlm,
+      onlyFilter: opts.onlyFilter,
     });
 
-    let comparison: BaselineComparisonResult | null = null;
-    if (opts.compareBaselinePath) {
-      const baseline = loadBaselineRecord(opts.compareBaselinePath);
-      comparison = compareAgainstBaseline(record, baseline);
-      record.passed = record.passed && comparison.passed;
-      record.failures = Array.from(new Set([...record.failures, ...comparison.failures]));
-      record.warnings = Array.from(new Set([...record.warnings, ...comparison.warnings]));
-    } else {
-      comparison = compareAgainstBaseline(record, null);
-      record.passed = record.passed && comparison.passed;
-      record.failures = Array.from(new Set([...record.failures, ...comparison.failures]));
-      record.warnings = Array.from(new Set([...record.warnings, ...comparison.warnings]));
-    }
+    const comparison = compareAgainstBaseline(record, baseline);
+    record.passed = record.passed && comparison.passed;
+    record.failures = Array.from(new Set([...record.failures, ...comparison.failures]));
+    record.warnings = Array.from(new Set([...record.warnings, ...comparison.warnings]));
 
     if (opts.updateBaselinePath) {
       saveBaselineRecord(opts.updateBaselinePath, record);

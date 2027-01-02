@@ -15,7 +15,7 @@ import {
 import {
   compareAgainstBaseline,
   formatComparisonMarkdown,
-  loadBaselineRecord,
+  resolveBaselineRecord,
   saveBaselineRecord,
 } from './compare.js';
 import { STAGE_B_DRIFT_PAIRS, type StageBDriftPair } from './stageBDriftDataset.js';
@@ -41,6 +41,7 @@ export async function runStageBDriftEval(options: {
   strict?: boolean;
   mock?: boolean;
   compareBaselinePath?: string | null;
+  compareHistoryPath?: string | null;
   updateBaselinePath?: string | null;
   appendHistoryPath?: string | null;
   stepSummary?: boolean;
@@ -176,9 +177,11 @@ export async function runStageBDriftEval(options: {
     cases,
   };
 
-  const baseline = options.compareBaselinePath
-    ? loadBaselineRecord(options.compareBaselinePath)
-    : null;
+  const baseline = resolveBaselineRecord({
+    suite: 'stage-b-drift',
+    compareBaselinePath: options.compareBaselinePath,
+    compareHistoryPath: options.compareHistoryPath,
+  });
   const comparison = compareAgainstBaseline(record, baseline);
   record.passed = comparison.passed;
   record.failures = comparison.failures;
@@ -228,6 +231,7 @@ function parseArgs(argv: string[]) {
   let label: string | undefined;
   let maxBudgetUsd: number | undefined;
   let compareBaselinePath: string | null = null;
+  let compareHistoryPath: string | null = null;
   let updateBaselinePath: string | null = null;
   let appendHistoryPath: string | null = null;
 
@@ -239,6 +243,8 @@ function parseArgs(argv: string[]) {
     else if (arg.startsWith('--max-budget-usd=')) maxBudgetUsd = Number(arg.slice('--max-budget-usd='.length));
     else if (arg === '--compare-baseline' && argv[i + 1]) compareBaselinePath = argv[++i];
     else if (arg.startsWith('--compare-baseline=')) compareBaselinePath = arg.slice('--compare-baseline='.length);
+    else if (arg === '--compare-history' && argv[i + 1]) compareHistoryPath = argv[++i];
+    else if (arg.startsWith('--compare-history=')) compareHistoryPath = arg.slice('--compare-history='.length);
     else if (arg === '--update-baseline' && argv[i + 1]) updateBaselinePath = argv[++i];
     else if (arg.startsWith('--update-baseline=')) updateBaselinePath = arg.slice('--update-baseline='.length);
     else if (arg === '--append-history' && argv[i + 1]) appendHistoryPath = argv[++i];
@@ -253,6 +259,7 @@ function parseArgs(argv: string[]) {
     stepSummary,
     maxBudgetUsd: Number.isFinite(maxBudgetUsd) ? maxBudgetUsd : undefined,
     compareBaselinePath,
+    compareHistoryPath,
     updateBaselinePath,
     appendHistoryPath,
   };

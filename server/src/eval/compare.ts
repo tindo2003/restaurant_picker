@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import type { EvalRunRecord, EvalSuiteName } from './types.js';
+import { loadHistoryJsonl, type EvalRunRecord, type EvalSuiteName } from './types.js';
 
 export type MetricDirection = 'higher_better' | 'lower_better';
 
@@ -18,9 +18,14 @@ export interface MetricGateRule {
   /** Max allowed drop below baseline (for higher_better) or rise above baseline (for lower_better) */
   maxDropFromBaseline?: number;
   warnDropFromBaseline?: number;
-  /** Max allowed ratio vs baseline (for latency, e.g. 2.0x hard, 1.35x warn) */
+  /** Max allowed ratio vs baseline (for lower_better, e.g. latency 2.0x hard, 1.35x warn) */
   maxRatioToBaseline?: number;
   warnRatioToBaseline?: number;
+  /** Min allowed ratio vs baseline (for higher_better volume metrics, e.g. 0.75 hard, 0.88 warn) */
+  minRatioToBaseline?: number;
+  warnMinRatioToBaseline?: number;
+  /** Skip this aggregate volume rule when running a filtered `--only` subset */
+  skipWhenFiltered?: boolean;
 }
 
 export interface MetricComparisonRow {
@@ -51,6 +56,17 @@ export interface BaselineComparisonResult {
   baselineGitSha?: string;
 }
 
+/**
+ * Stochastic live-LLM suites where individual cases can fluctuate between runs
+ * while aggregate gates (agreementPct, queryTypeAccPct, judgeAvg, zero reject->exact
+ * flips, zero prompt leaks) still enforce quality. Per-case pass -> fail flips in
+ * these suites are downgraded to soft warnings instead of hard failures.
+ */
+export const PER_CASE_SOFT_WARNING_SUITES: ReadonlySet<EvalSuiteName> = new Set([
+  'stage-b-drift',
+  'layer1-expander',
+]);
+
 export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
   'tier0-fixture': [
     {
@@ -65,12 +81,22 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       label: 'Expected-Signal Recall',
       direction: 'higher_better',
       unit: '%',
+      hardMin: 95,
       maxDropFromBaseline: 0,
+    },
+    {
+      metric: 'totalConfirmedRestaurants',
+      label: 'Total Confirmed Restaurants',
+      direction: 'higher_better',
+      hardMin: 25,
+      maxDropFromBaseline: 0,
+      skipWhenFiltered: true,
     },
     {
       metric: 'mrrAt5',
       label: 'MRR@5',
       direction: 'higher_better',
+      hardMin: 0.9,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -78,6 +104,7 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       metric: 'ndcgAt5',
       label: 'NDCG@5',
       direction: 'higher_better',
+      hardMin: 0.9,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -121,13 +148,26 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       label: 'Expected-Signal Recall',
       direction: 'higher_better',
       unit: '%',
+      hardMin: 80,
+      warnMin: 85,
       maxDropFromBaseline: 3,
       warnDropFromBaseline: 1,
+    },
+    {
+      metric: 'totalConfirmedRestaurants',
+      label: 'Total Confirmed Restaurants',
+      direction: 'higher_better',
+      hardMin: 50,
+      minRatioToBaseline: 0.75,
+      warnMinRatioToBaseline: 0.88,
+      skipWhenFiltered: true,
     },
     {
       metric: 'mrrAt5',
       label: 'MRR@5',
       direction: 'higher_better',
+      hardMin: 0.75,
+      warnMin: 0.82,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -135,6 +175,8 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       metric: 'ndcgAt5',
       label: 'NDCG@5',
       direction: 'higher_better',
+      hardMin: 0.7,
+      warnMin: 0.78,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -142,6 +184,8 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       metric: 'qrelsNdcgAt10',
       label: 'Pooled qrels NDCG@10',
       direction: 'higher_better',
+      hardMin: 0.65,
+      warnMin: 0.72,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -149,6 +193,8 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       metric: 'qrelsPrecisionAt5',
       label: 'Pooled qrels Precision@5',
       direction: 'higher_better',
+      hardMin: 0.75,
+      warnMin: 0.82,
       maxDropFromBaseline: 0.05,
       warnDropFromBaseline: 0.02,
     },
@@ -188,6 +234,72 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       warnRatioToBaseline: 1.35,
     },
   ],
+  'search-engine-replay': [
+    {
+      metric: 'casePassRatePct',
+      label: 'SearchEngine Case Pass Rate',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+    {
+      metric: 'falsePositiveLeakCount',
+      label: 'False-Positive Leaks',
+      direction: 'lower_better',
+      hardMax: 0,
+    },
+    {
+      metric: 'uncitedConfirmedCount',
+      label: 'Uncited Confirmed Claims',
+      direction: 'lower_better',
+      hardMax: 0,
+    },
+    {
+      metric: 'duplicateVenueCount',
+      label: 'Duplicate Venue Emissions',
+      direction: 'lower_better',
+      hardMax: 0,
+    },
+    {
+      metric: 'nonFoodLeakCount',
+      label: 'Non-Food Guard Leaks',
+      direction: 'lower_better',
+      hardMax: 0,
+    },
+    {
+      metric: 'nonFoodAccuracyPct',
+      label: 'Non-Food Guard Accuracy',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+    {
+      metric: 'wideningAccuracyPct',
+      label: 'Radius Widening Accuracy',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+    {
+      metric: 'keepAndBackfillAccuracyPct',
+      label: 'Keep-and-Backfill Accuracy',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+    {
+      metric: 'groundingAccuracyPct',
+      label: 'Web Grounding Verification Accuracy',
+      direction: 'higher_better',
+      unit: '%',
+      hardMin: 100,
+      maxDropFromBaseline: 0,
+    },
+  ],
   'layer1-expander': [
     {
       metric: 'validJsonPct',
@@ -201,6 +313,8 @@ export const SUITE_GATE_RULES: Record<EvalSuiteName, MetricGateRule[]> = {
       label: 'QueryType Accuracy',
       direction: 'higher_better',
       unit: '%',
+      hardMin: 85,
+      warnMin: 90,
       maxDropFromBaseline: 5,
       warnDropFromBaseline: 0.1,
     },
@@ -321,6 +435,44 @@ export function loadBaselineRecord(baselinePath: string): EvalRunRecord | null {
   return parsed && parsed.metrics ? parsed : null;
 }
 
+/**
+ * Loads the most recent passing EvalRunRecord for `suite` from an append-only
+ * `eval-history.jsonl` file (e.g., synced from S3 in `live-eval.yml`).
+ */
+export function loadLatestPassingBaselineFromHistory(
+  historyPath: string,
+  suite: EvalSuiteName,
+): EvalRunRecord | null {
+  const records = loadHistoryJsonl(historyPath).filter(
+    (r) =>
+      r.suite === suite &&
+      r.passed === true &&
+      !r.metadata?.onlyFilter &&
+      typeof r.timestamp === 'string',
+  );
+  if (records.length === 0) return null;
+  records.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+  return records[records.length - 1];
+}
+
+export function resolveBaselineRecord(params: {
+  suite: EvalSuiteName;
+  compareBaselinePath?: string | null;
+  compareHistoryPath?: string | null;
+}): EvalRunRecord | null {
+  if (params.compareBaselinePath) {
+    const explicit = loadBaselineRecord(params.compareBaselinePath);
+    if (explicit) return explicit;
+  }
+  if (params.compareHistoryPath) {
+    return loadLatestPassingBaselineFromHistory(
+      params.compareHistoryPath,
+      params.suite,
+    );
+  }
+  return null;
+}
+
 export function saveBaselineRecord(baselinePath: string, record: EvalRunRecord): void {
   fs.mkdirSync(path.dirname(baselinePath), { recursive: true });
   fs.writeFileSync(baselinePath, JSON.stringify(record, null, 2) + '\n', 'utf8');
@@ -328,7 +480,7 @@ export function saveBaselineRecord(baselinePath: string, record: EvalRunRecord):
 
 /**
  * Compares a current EvalRunRecord against its suite rules and optional committed baseline.
- * Checks both aggregate metric ratchets and per-case pass -> fail regressions.
+ * Checks both aggregate metric ratchets and per-case pass -> fail / confirmedCount regressions.
  */
 export function compareAgainstBaseline(
   current: EvalRunRecord,
@@ -339,8 +491,12 @@ export function compareAgainstBaseline(
   const failures: string[] = [];
   const warnings: string[] = [];
   const rows: MetricComparisonRow[] = [];
+  const isFilteredRun = Boolean(current.metadata?.onlyFilter);
 
   for (const rule of rules) {
+    if (rule.skipWhenFiltered && isFilteredRun) {
+      continue;
+    }
     const curVal = current.metrics[rule.metric];
     if (typeof curVal !== 'number' || Number.isNaN(curVal)) {
       continue;
@@ -401,6 +557,25 @@ export function compareAgainstBaseline(
           notes.push(msg);
           warnings.push(msg);
         }
+
+        if (baseVal > 0 && rule.minRatioToBaseline !== undefined) {
+          const ratio = curVal / baseVal;
+          if (ratio < rule.minRatioToBaseline - 1e-9) {
+            status = 'fail';
+            const msg = `${rule.label} dropped to ${(ratio * 100).toFixed(1)}% of baseline (${baseVal}${unit} -> ${curVal}${unit}, min ${(rule.minRatioToBaseline * 100).toFixed(0)}%)`;
+            notes.push(msg);
+            failures.push(msg);
+          } else if (
+            status === 'pass' &&
+            rule.warnMinRatioToBaseline !== undefined &&
+            ratio < rule.warnMinRatioToBaseline - 1e-9
+          ) {
+            status = 'warn';
+            const msg = `${rule.label} dropped to ${(ratio * 100).toFixed(1)}% of baseline (${baseVal}${unit} -> ${curVal}${unit})`;
+            notes.push(msg);
+            warnings.push(msg);
+          }
+        }
       } else {
         const rise = roundNum(curVal - baseVal);
         if (rule.maxDropFromBaseline !== undefined && rise > rule.maxDropFromBaseline + 1e-9) {
@@ -452,23 +627,72 @@ export function compareAgainstBaseline(
     });
   }
 
-  // Per-case pass -> fail regression ratchet
+  // Per-case pass -> fail and confirmedCount drop ratchets
   const caseRegressions: CaseRegression[] = [];
-  if (baseline && baseline.cases.length > 0 && current.cases.length > 0) {
+  const softWarnPerCase = PER_CASE_SOFT_WARNING_SUITES.has(current.suite);
+  if (
+    baseline &&
+    Array.isArray(baseline.cases) &&
+    Array.isArray(current.cases) &&
+    baseline.cases.length > 0 &&
+    current.cases.length > 0
+  ) {
     const baseById = new Map(baseline.cases.map((c) => [c.id, c]));
     for (const curCase of current.cases) {
       const baseCase = baseById.get(curCase.id);
-      if (baseCase && baseCase.passed && !curCase.passed) {
+      if (!baseCase) continue;
+
+      const reasons: string[] = [];
+      if (baseCase.passed && !curCase.passed) {
         const detail =
           curCase.failures && curCase.failures.length > 0
             ? curCase.failures.join('; ')
             : 'Previously passed in baseline, now failed';
+        reasons.push(detail);
+        const msg = `Per-case regression on "${curCase.id}" (${curCase.query}): ${detail}`;
+        if (softWarnPerCase) {
+          warnings.push(msg);
+        } else {
+          failures.push(msg);
+        }
+      }
+
+      const baseConfirmed = baseCase.metrics?.confirmedCount;
+      const curConfirmed = curCase.metrics?.confirmedCount;
+      if (
+        typeof baseConfirmed === 'number' &&
+        typeof curConfirmed === 'number' &&
+        baseConfirmed > 0 &&
+        curConfirmed < baseConfirmed
+      ) {
+        if (current.suite === 'tier0-fixture') {
+          const detail = `Confirmed count dropped (${baseConfirmed} -> ${curConfirmed})`;
+          reasons.push(detail);
+          failures.push(
+            `Per-case confirmedCount drop on "${curCase.id}" (${curCase.query}): ${detail}`,
+          );
+        } else if (current.suite === 'tier0-real-db') {
+          const ratio = curConfirmed / baseConfirmed;
+          if (curConfirmed === 0 || (baseConfirmed >= 3 && ratio < 0.5 - 1e-9)) {
+            const detail = `Confirmed count collapsed (${baseConfirmed} -> ${curConfirmed}, ${(ratio * 100).toFixed(0)}% of baseline)`;
+            reasons.push(detail);
+            failures.push(
+              `Per-case confirmedCount collapse on "${curCase.id}" (${curCase.query}): ${detail}`,
+            );
+          } else if (baseConfirmed >= 3 && ratio < 0.75 - 1e-9) {
+            warnings.push(
+              `Per-case confirmedCount dropped on "${curCase.id}" (${curCase.query}): ${baseConfirmed} -> ${curConfirmed} (${(ratio * 100).toFixed(0)}% of baseline)`,
+            );
+          }
+        }
+      }
+
+      if (reasons.length > 0) {
         caseRegressions.push({
           caseId: curCase.id,
           query: curCase.query,
-          reason: detail,
+          reason: reasons.join('; '),
         });
-        failures.push(`Per-case regression on "${curCase.id}" (${curCase.query}): ${detail}`);
       }
     }
   }

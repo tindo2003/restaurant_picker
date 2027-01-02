@@ -12,6 +12,8 @@
     "eval": "tsx src/eval/runEval.ts",
     "eval:tier0": "tsx src/eval/runTier0Eval.ts",
     "eval:tier0:ci": "tsx src/eval/runTier0Eval.ts --fixture --strict --compare-baseline src/eval/baselines/tier0-fixture.baseline.json",
+    "eval:search": "tsx src/eval/runSearchEngineEval.ts",
+    "eval:search:ci": "tsx src/eval/runSearchEngineEval.ts --strict --compare-baseline src/eval/baselines/search-engine-replay.baseline.json",
     "eval:drift": "tsx src/eval/runStageBDrift.ts",
     "eval:dashboard": "tsx src/eval/buildDashboard.ts",
     "eval:canary": "tsx src/eval/canary.ts",

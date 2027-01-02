@@ -6,6 +6,7 @@ import path from 'node:path';
 export type EvalSuiteName =
   | 'tier0-fixture'
   | 'tier0-real-db'
+  | 'search-engine-replay'
   | 'layer1-expander'
   | 'layer2-live'
   | 'stage-b-drift'
@@ -131,7 +132,16 @@ export function loadHistoryJsonl(filePath: string): EvalRunRecord[] {
     if (!trimmed) continue;
     try {
       const parsed = JSON.parse(trimmed) as EvalRunRecord;
-      if (parsed && parsed.schemaVersion === 1 && parsed.suite && parsed.metrics) {
+      if (
+        parsed &&
+        parsed.schemaVersion === 1 &&
+        typeof parsed.suite === 'string' &&
+        typeof parsed.timestamp === 'string' &&
+        parsed.timestamp.length > 0 &&
+        parsed.metrics &&
+        typeof parsed.metrics === 'object' &&
+        Array.isArray(parsed.cases)
+      ) {
         out.push(parsed);
       }
     } catch {
