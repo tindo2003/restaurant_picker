@@ -123,7 +123,7 @@ export function ProgressBanner({
                 Pick 1–3 dishes for &ldquo;{vibePicker.expansion.rawQuery}&rdquo;
               </h2>
               <p className="vibe-picker-sub">
-                Choose the specific dishes you want DishMap to verify on menus
+                Choose the specific dishes you want OnTheMenu to verify on menus
                 before spending live search checks.
               </p>
             </div>

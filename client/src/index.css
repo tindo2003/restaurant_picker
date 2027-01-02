@@ -150,6 +150,8 @@ a:focus-visible {
   color: var(--cab);
   line-height: 1;
   flex-shrink: 0;
+  text-decoration: none;
+  cursor: pointer;
 }
 
 .zine-form {

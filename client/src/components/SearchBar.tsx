@@ -15,6 +15,7 @@ import {
   useRef,
   type FormEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type RefObject,
 } from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
@@ -33,9 +34,28 @@ import {
   shouldShowCompactMobileBar,
 } from '../utils/mobileHeader';
 import { formatRadiusSliderLabel } from '../utils/radiusSync';
+import {
+  currentRelativeUrl,
+  ORIGINAL_HOME_PATH,
+  resolveHomeRefreshAction,
+} from '../utils/homeRefresh';
 import { isVoicePickerValue, LANGUAGE_PACKS } from '../voice/languagePacks';
 import { formatProgress } from '../voice/modelCache';
 import { useVoiceSearch } from '../voice/useVoiceSearch';
+
+function refreshToOriginalUrl(event: ReactMouseEvent<HTMLAnchorElement>) {
+  const action = resolveHomeRefreshAction(
+    event,
+    currentRelativeUrl(window.location),
+  );
+  if (action === 'ignore') return;
+  event.preventDefault();
+  if (action === 'reload') {
+    window.location.reload();
+    return;
+  }
+  window.location.assign(ORIGINAL_HOME_PATH);
+}
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -273,7 +293,14 @@ export function SearchBar({
       >
         <div className="zine-top-inner">
           <div className="zine-brand-row">
-            <span className="zine-mark">DishMap</span>
+            <a
+              className="zine-mark"
+              href={ORIGINAL_HOME_PATH}
+              aria-label="OnTheMenu home"
+              onClick={refreshToOriginalUrl}
+            >
+              OnTheMenu
+            </a>
 
             {hasSearched && isMobileCompact && (
               <button

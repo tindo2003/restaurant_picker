@@ -172,7 +172,7 @@ export function ResultList({
         <p>
           Pick a Bay Area city, set your straight-line radius, and enter a dish like{' '}
           <strong>súp cua</strong> or a craving like{' '}
-          <strong>something noodle soup and spicy</strong>. DishMap checks real menus
+          <strong>something noodle soup and spicy</strong>. OnTheMenu checks real menus
           and diner mentions so you don&apos;t have to dig through dozens of listings.
         </p>
       </div>
