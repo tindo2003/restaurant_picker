@@ -25,7 +25,14 @@ import {
 } from './languagePacks';
 import { fetchCached, gunzipIfNeeded, pickWasmBytes } from './modelCache';
 import { voiceSupportIssue } from './support';
-import type { VoiceDownloadProgress, WorkerInbound, WorkerOutbound } from './types';
+import {
+  EOU_DEBOUNCE_MS,
+  EOU_STOP,
+  shouldCancelEouStop,
+  type VoiceDownloadProgress,
+  type WorkerInbound,
+  type WorkerOutbound,
+} from './types';
 
 export type VoiceStatus = 'idle' | 'loading' | 'listening' | 'finishing';
 
@@ -41,8 +48,6 @@ interface LidWaiter {
 }
 
 const MAX_RECORD_SAMPLES = 20 * 16000;
-const EOU_STOP = 0.5;
-const EOU_DEBOUNCE_MS = 1300;
 
 export function useVoiceSearch({
   query,
@@ -76,6 +81,7 @@ export function useVoiceSearch({
   const heardRef = useRef(0);
   const lidWaiters = useRef<LidWaiter[]>([]);
   const eouTimerRef = useRef<number | null>(null);
+  const eouAtRef = useRef<number | null>(null);
   const ignoreFinalRef = useRef(false);
   const startGenRef = useRef(0);
   const onQueryChangeRef = useRef(onQueryChange);
@@ -108,6 +114,7 @@ export function useVoiceSearch({
       window.clearTimeout(eouTimerRef.current);
       eouTimerRef.current = null;
     }
+    eouAtRef.current = null;
   }, []);
 
   const fail = useCallback(
@@ -145,14 +152,23 @@ export function useVoiceSearch({
           if (statusRef.current === 'listening' || statusRef.current === 'finishing') {
             onQueryChangeRef.current(message.text);
           }
+          if (
+            statusRef.current === 'listening' &&
+            eouAtRef.current !== null &&
+            shouldCancelEouStop(eouAtRef.current, performance.now())
+          ) {
+            clearEouTimer();
+          }
           return;
         }
         if (message.type === 'eou') {
           if (statusRef.current !== 'listening') return;
           if (message.p > EOU_STOP) {
             if (eouTimerRef.current === null) {
+              eouAtRef.current = performance.now();
               eouTimerRef.current = window.setTimeout(() => {
                 eouTimerRef.current = null;
+                eouAtRef.current = null;
                 stopListeningRef.current();
               }, EOU_DEBOUNCE_MS);
             }
@@ -333,11 +349,9 @@ export function useVoiceSearch({
       }
     }
     post({
-      type: 'replay',
+      type: 'stop',
       file: pack.packFile,
       lang: pack.asrLang,
-      chunks: chunksRef.current.map((chunk) => chunk.slice()),
-      finish: true,
       context: contextRef.current,
     });
   }, [detect, ensurePack, post]);

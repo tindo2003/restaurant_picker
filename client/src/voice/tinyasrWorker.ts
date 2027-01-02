@@ -3,6 +3,7 @@ import {
   joinWords,
   parseEvents,
   parseWordsJson,
+  pickFinalTranscript,
   type TinyasrWord,
   type WorkerInbound,
   type WorkerOutbound,
@@ -84,8 +85,8 @@ let vadBytes: Uint8Array | null = null;
 let lidPtr = 0;
 const models = new Map<string, number>();
 let session = 0;
-let activeModel = 0;
 let currentLang = '';
+let currentFile = '';
 let currentContext = '';
 let committed: TinyasrWord[] = [];
 let openWords: TinyasrWord[] = [];
@@ -204,7 +205,7 @@ function startSession(file: string, lang: string): void {
   if (!model) throw new Error(`Language pack ${file} is not loaded`);
   closeSession();
   resetLive();
-  activeModel = model;
+  currentFile = file;
   currentLang = lang;
   const langBuf = allocCString(lang);
   const errPtr = api.tinyasr_alloc(ERR_LEN);
@@ -237,6 +238,13 @@ function finishSession(): void {
   if (!api || !session) return;
   applyEvents(readCString(api.tinyasr_session_finish(session)), true);
   closeSession();
+}
+
+function finalizeLiveOrFile(file: string, lang: string): string {
+  finishSession();
+  const live = liveText();
+  if (live || recorded.length === 0) return live;
+  return pickFinalTranscript(live, transcribeFile(file, lang, concatRecorded()));
 }
 
 function concatRecorded(): Float32Array {
@@ -411,25 +419,27 @@ self.onmessage = (event: MessageEvent<WorkerInbound>) => {
         startSession(message.file, message.lang);
         for (const chunk of message.chunks) pushAudio(chunk);
         if (message.finish) {
-          finishSession();
-          const text = transcribeFile(message.file, message.lang, concatRecorded());
-          post({ type: 'final', text: text || liveText() });
+          post({ type: 'final', text: finalizeLiveOrFile(message.file, message.lang) });
+          recorded.length = 0;
         } else {
           post({ type: 'partial', text: liveText() });
         }
         return;
       }
       if (message.type === 'stop') {
-        finishSession();
-        const file = [...models.entries()].find(([, ptr]) => ptr === activeModel)?.[0];
-        const langJson = liveText();
-        let finalText = langJson;
-        if (file && recorded.length > 0) {
-          // Language is recovered from the last session start; file pass uses the same pack.
-          const lastLang = currentLang;
-          if (lastLang) {
-            finalText = transcribeFile(file, lastLang, concatRecorded()) || langJson;
-          }
+        if (message.context) currentContext = message.context;
+        const file = message.file || currentFile;
+        const lang = message.lang || currentLang;
+        let finalText = '';
+        if (file && lang && (file !== currentFile || lang !== currentLang)) {
+          // Auto switched packs after the live session; one file pass in the new language.
+          closeSession();
+          finalText = recorded.length > 0 ? transcribeFile(file, lang, concatRecorded()) : '';
+        } else if (file && lang) {
+          finalText = finalizeLiveOrFile(file, lang);
+        } else {
+          finishSession();
+          finalText = liveText();
         }
         post({ type: 'final', text: finalText });
         recorded.length = 0;

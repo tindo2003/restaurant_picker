@@ -8,7 +8,14 @@ import {
   packByLidLang,
 } from '../src/voice/languagePacks.ts';
 import { gunzipIfNeeded } from '../src/voice/modelCache.ts';
-import { cleanTranscript, joinWords } from '../src/voice/types.ts';
+import {
+  EOU_DEBOUNCE_MS,
+  EOU_RESUME_GRACE_MS,
+  cleanTranscript,
+  joinWords,
+  pickFinalTranscript,
+  shouldCancelEouStop,
+} from '../src/voice/types.ts';
 
 describe('language pack mapping', () => {
   it('pins Hugging Face URLs to a commit revision', () => {
@@ -59,6 +66,25 @@ describe('transcript formatting', () => {
     assert.equal(cleanTranscript('khao soi?'), 'khao soi');
     assert.equal(cleanTranscript('小笼包。'), '小笼包');
     assert.equal(cleanTranscript('birria tacos...'), 'birria tacos');
+  });
+
+  it('uses the live transcript and falls back only when it is empty', () => {
+    assert.equal(pickFinalTranscript('She had Jaduxu and Greasy washwater all year.', ''), 'She had Jaduxu and Greasy washwater all year');
+    assert.equal(pickFinalTranscript('', 'bún bò huế.'), 'bún bò huế');
+    assert.equal(pickFinalTranscript('   ', ''), '');
+  });
+});
+
+describe('silence-stop debounce', () => {
+  it('keeps the end-of-turn wait configurable and long enough for a mid-sentence pause', () => {
+    assert.equal(EOU_DEBOUNCE_MS, 1000);
+    assert.ok(EOU_DEBOUNCE_MS > 800);
+    assert.equal(EOU_RESUME_GRACE_MS, 400);
+  });
+
+  it('cancels a pending silence stop only after the closing update grace period', () => {
+    assert.equal(shouldCancelEouStop(1000, 1240), false);
+    assert.equal(shouldCancelEouStop(1000, 1800), true);
   });
 });
 

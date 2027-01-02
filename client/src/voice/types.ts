@@ -37,7 +37,7 @@ export type WorkerInbound =
       finish: boolean;
       context: string;
     }
-  | { type: 'stop' }
+  | { type: 'stop'; file?: string; lang?: string; context?: string }
   | { type: 'detect'; pcm: Float32Array; candidates: string };
 
 export type WorkerOutbound =
@@ -61,6 +61,23 @@ export function joinWords(words: TinyasrWord[]): string {
 
 export function cleanTranscript(text: string): string {
   return text.replace(/[.…]+$/u, '').replace(/[。．.!?？！]+$/u, '').trim();
+}
+
+/** Prefer the live session transcript; use a fallback only when it is empty. */
+export function pickFinalTranscript(liveText: string, fallbackText = ''): string {
+  const live = cleanTranscript(liveText);
+  if (live) return live;
+  return cleanTranscript(fallbackText);
+}
+
+/** tinyasr already waits for end-of-turn; this extra wait is cancelled if speech resumes. */
+export const EOU_STOP = 0.5;
+export const EOU_DEBOUNCE_MS = 1000;
+/** Closing commit/partial arrives ~240 ms after EOU; later updates mean the speaker continued. */
+export const EOU_RESUME_GRACE_MS = 400;
+
+export function shouldCancelEouStop(eouAtMs: number, updateAtMs: number): boolean {
+  return updateAtMs - eouAtMs >= EOU_RESUME_GRACE_MS;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

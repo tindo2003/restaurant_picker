@@ -233,3 +233,8 @@ Because county health-permit APIs vary widely (or do not exist), expansion beyon
 - **Root Cause:** `models.json` maps each `.tzf` pack to one or more ASR codes, and each loaded pack uses about 120 MiB in the wasm heap. Keeping several packs resident, or letting `main` move under a committed wasm binary, is enough to break recognition or crash a mobile tab.
 - **Lesson & Resolution:** Pin model URLs to Hugging Face revision `688bb321efd4609a4ff1378647faba0a6ce4e48e`, version the Cache API as `dishmap-tinyasr-v2`, pass the exact ASR code, and call `tinyasr_free()` so only one pack stays loaded in the worker. Keep downloaded packs in Cache API storage so a later language switch reloads from cache instead of the network.
 
+### 7.10 Voice search post-stop latency from replay plus a second file pass
+- **Symptom:** On a 2.92 s English clip, time from stop to search was **2394 ms** with relaxed SIMD and **3145 ms** with baseline wasm, even though the live session already held the final transcript.
+- **Root Cause:** Stop replayed every recorded chunk through a new session, then ran a second `tinyasr_file_*` pass. The live session had already decoded that audio while the user was speaking.
+- **Lesson & Resolution:** Finish the live session and submit its transcript directly. Keep one file pass only when that transcript is empty, or when Auto switches language packs after recording. Measured stop latency fell to **570 ms** and **798 ms**, and the clip transcript stayed `She had Jaduxu and Greasy washwater all year`. A 700 ms silence debounce was rejected: an 800 ms mid-sentence pause produced end-of-turn `p=0.602`, and speech resumed about 800 ms later.
+
