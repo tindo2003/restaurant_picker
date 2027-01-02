@@ -61,7 +61,8 @@ export async function runStageBDriftEval(options: {
               (p) =>
                 p.query === params.rawQuery &&
                 p.mode === params.mode &&
-                p.rawName === c.rawName,
+                p.rawName === c.rawName &&
+                (p.restaurantName ?? null) === (c.restaurantName ?? null),
             );
             verdicts.set(c.signatureHash, match?.expectedVerdict ?? 'reject');
           }
@@ -90,12 +91,17 @@ export async function runStageBDriftEval(options: {
             canonicalName: p.canonicalName,
             category: p.category,
             description: p.description,
+            dietaryTags: p.dietaryTags,
+            isVegetarianRestaurant: p.isVegetarianContext,
           }),
           rawName: p.rawName,
           canonicalName: p.canonicalName,
           nativeName: p.nativeName ?? null,
           category: p.category ?? null,
           description: p.description ?? null,
+          restaurantName: p.restaurantName ?? null,
+          dietaryTags: p.dietaryTags ?? null,
+          isVegetarianContext: p.isVegetarianContext,
         }));
 
         const res = await classifyFn({

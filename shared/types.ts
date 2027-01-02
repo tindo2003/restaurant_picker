@@ -82,6 +82,8 @@ export interface MatchedMenuDish {
   description: string | null;
   sourceUrl: string | null;
   clusterKey: string;
+  category?: string | null;
+  dietaryTags?: string[];
 }
 
 export interface GroundedDishChip {

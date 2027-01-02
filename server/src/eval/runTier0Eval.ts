@@ -17,6 +17,7 @@ import {
   type StageBClassifyResult,
   type StageBVerdict,
 } from '../services/localMenuIndex.js';
+import { evaluateDietaryMismatch } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 import {
   compareAgainstBaseline,
@@ -259,11 +260,11 @@ const FIXTURE_RESTAURANTS: FixtureRestaurantSeed[] = [
     url: 'https://chacalongphung.example.com/menu',
     dishes: [
       {
-        raw: 'Súp Cua Trứng Cút',
+        raw: 'Súp Măng Cua Trứng Cút (Crab & Asparagus Soup)',
         canonical: 'Súp Cua',
-        native: 'Súp Cua',
+        native: 'Súp Măng Cua',
         category: 'Appetizers',
-        desc: 'Traditional Saigon crab meat soup with quail egg, shredded chicken, and cornstarch broth',
+        desc: 'Traditional Saigon crab meat and white asparagus soup with quail egg, shredded chicken, and cornstarch broth',
         price: '$11.95',
         cents: 1195,
         flavors: ['savory', 'comforting'],
@@ -1115,7 +1116,36 @@ export function createFixtureStageBClassifier(): (
       const isExact = matchedCase.expectedDishSignals.some((sig) =>
         matchesSignalOrTrap(matchedCase.category === 'vibe' ? fullBag : nameBag, sig),
       );
-      verdicts.set(cand.signatureHash, isExact ? 'exact' : 'reject');
+      if (!isExact) {
+        verdicts.set(cand.signatureHash, 'reject');
+        continue;
+      }
+
+      const dietary = evaluateDietaryMismatch({
+        rawQuery: params.rawQuery,
+        canonicalQueryName: params.baseQuery ?? params.rawQuery,
+        modifiers: params.modifiers,
+        isVibe: params.mode === 'vibe',
+        candidate: {
+          dishName: cand.rawName,
+          canonicalName: cand.canonicalName,
+          nativeName: cand.nativeName,
+          category: cand.category,
+          description: cand.description,
+          dietaryTags: cand.dietaryTags,
+          restaurantName: cand.restaurantName,
+        },
+      });
+      if (dietary.alignment === 'veg_substitute_for_meat_query') {
+        verdicts.set(cand.signatureHash, 'similar');
+      } else if (
+        dietary.alignment === 'non_veg_for_veg_query' ||
+        (dietary.queryWantsVegetarian && !dietary.candidateContext.isVegetarian)
+      ) {
+        verdicts.set(cand.signatureHash, 'reject');
+      } else {
+        verdicts.set(cand.signatureHash, 'exact');
+      }
     }
 
     return { verdicts, modelId: 'fixture-stage-b-mock' };

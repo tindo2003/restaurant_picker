@@ -98,7 +98,7 @@ describe('Continuous Eval Phase 2 & 3 Suites', () => {
   });
 
   it('Stage B drift suite passes on exact agreement and hard-fails if any reject flips to exact', async () => {
-    expect(STAGE_B_DRIFT_PAIRS).toHaveLength(30);
+    expect(STAGE_B_DRIFT_PAIRS).toHaveLength(36);
 
     const passRun = await runStageBDriftEval({ mock: true });
     expect(passRun.record.passed).toBe(true);
@@ -111,7 +111,10 @@ describe('Continuous Eval Phase 2 & 3 Suites', () => {
         const verdicts = new Map<string, 'exact' | 'similar' | 'reject'>();
         for (const c of params.candidates) {
           const match = STAGE_B_DRIFT_PAIRS.find(
-            (p) => p.query === params.rawQuery && p.rawName === c.rawName,
+            (p) =>
+              p.query === params.rawQuery &&
+              p.rawName === c.rawName &&
+              (p.restaurantName ?? null) === (c.restaurantName ?? null),
           );
           if (c.rawName.includes('Cuatro Quesos')) {
             verdicts.set(c.signatureHash, 'exact');

@@ -696,9 +696,12 @@ function extractNovaCitations(blocks: unknown[]): CitationCandidate[] {
 export async function verifyBatchWithBedrockGrounding(params: {
   candidates: GroundedCandidateInput[];
   canonicalDish: string;
+  rawQuery?: string;
   variants: string[];
   modifiers: string[];
   relatedCousins: string[];
+  isVibe?: boolean;
+  isCuisine?: boolean;
   signal?: AbortSignal;
 }): Promise<GroundedBatchResult> {
   const matches = new Map<string, GroundedVerificationMatch>();
@@ -740,7 +743,9 @@ export async function verifyBatchWithBedrockGrounding(params: {
     '- Use "confirmed_menu" ONLY if you found an actual menu listing for an accepted exact dish (include exact menu item name & price if shown).',
     '- Use "mentioned" ONLY if diners, reviews, Reddit posts, or food articles specifically mention this restaurant serving an accepted exact dish.',
     '- Do NOT match a different dish category just because it shares an ingredient (for example, do NOT match crab noodle soups like "mì tôm cua", "bánh canh cua", or "bún riêu" as "súp cua").',
-    '- Use "similar_dish" ONLY if it serves one of the listed close cousins rather than an exact dish.',
+    '- For meat or seafood dishes when the user did NOT request vegetarian/vegan/chay: classify vegetarian, vegan, chay, or mock-meat substitutes (including dishes at vegetarian/vegan restaurants) as "similar_dish", NEVER "confirmed_menu" or "mentioned".',
+    '- If the user explicitly requested vegetarian, vegan, or chay, classify non-vegetarian meat/seafood dishes AND unmarked dishes at non-vegetarian restaurants (not explicitly labeled vegetarian/vegan/chay/veggie) as "cuisine_only", NEVER "confirmed_menu", "mentioned", or "similar_dish".',
+    '- Use "similar_dish" ONLY if it serves one of the listed close cousins or a vegetarian substitute for a meat/seafood dish rather than an exact dish.',
     '- Otherwise use "cuisine_only" with nulls.',
     '- Your "snippet" MUST quote the actual menu item line or review sentence mentioning the dish (never quote a different menu item or omit the dish name).',
     '- NEVER guess or invent menu items, prices, or URLs. Keep snippets factual and <= 180 chars.',
@@ -863,6 +868,11 @@ export async function verifyBatchWithBedrockGrounding(params: {
           relatedCousins: params.relatedCousins,
           citations,
           verifiedUrlSet,
+          rawQuery: params.rawQuery ?? params.canonicalDish,
+          canonicalQueryName: params.canonicalDish,
+          modifiers: params.modifiers,
+          isVibe: params.isVibe,
+          isCuisine: params.isCuisine,
         }),
       );
     }
@@ -1109,6 +1119,9 @@ export interface StageBCandidateInput {
   nativeName?: string | null;
   category?: string | null;
   description?: string | null;
+  restaurantName?: string | null;
+  dietaryTags?: string[] | null;
+  isVegetarianContext?: boolean;
 }
 
 export interface StageBClassifyParams {
@@ -1192,7 +1205,7 @@ export function parseStageBVerdictsResponse(
   return out;
 }
 
-function formatStageBCandidateLine(c: StageBCandidateInput): string {
+export function formatStageBCandidateLine(c: StageBCandidateInput): string {
   const parts: string[] = [c.rawName.trim() || c.canonicalName.trim()];
   const canon = c.canonicalName.trim();
   if (canon && canon.toLowerCase() !== parts[0].toLowerCase()) {
@@ -1210,6 +1223,19 @@ function formatStageBCandidateLine(c: StageBCandidateInput): string {
   if (cat) {
     parts.push(`cat: ${cat.slice(0, 48)}`);
   }
+  const rest = c.restaurantName?.trim();
+  if (rest) {
+    parts.push(`rest: ${rest.slice(0, 60)}`);
+  }
+  const cleanTags = (c.dietaryTags ?? [])
+    .map((t) => t.trim())
+    .filter(Boolean);
+  if (cleanTags.length > 0) {
+    parts.push(`tags: ${cleanTags.slice(0, 6).join(', ')}`);
+  }
+  if (c.isVegetarianContext) {
+    parts.push('[VEGETARIAN/MOCK-MEAT]');
+  }
   const desc = c.description?.trim().replace(/\s+/g, ' ');
   if (desc) {
     parts.push(`desc: ${desc.length > 120 ? `${desc.slice(0, 117)}…` : desc}`);
@@ -1217,24 +1243,10 @@ function formatStageBCandidateLine(c: StageBCandidateInput): string {
   return `${c.id}. ${parts.join(' | ')}`;
 }
 
-/**
- * Stage B Listwise LLM Classifier for Tier 0 Local Menu Index.
- * Evaluates up to ~40 deduplicated dish candidates in a single compact Bedrock call
- * (Claude Haiku 4.5 primary -> Amazon Nova 2 Lite fallback) using mode-aware criteria
- * (`dish` strict culinary equivalence vs `vibe` thematic/sensory culinary fit).
- * Returns null on error, timeout, or invalid JSON so callers fail closed.
- */
-export async function classifyDishCandidatesListwise(
-  params: StageBClassifyParams,
-): Promise<StageBClassifyResult | null> {
-  if (
-    !isBedrockConfigured() ||
-    params.candidates.length === 0 ||
-    params.signal?.aborted
-  ) {
-    return null;
-  }
-
+export function buildStageBPrompt(params: StageBClassifyParams): {
+  systemPrompt: string;
+  userPrompt: string;
+} {
   const candidateLines = params.candidates
     .map(formatStageBCandidateLine)
     .join('\n');
@@ -1259,9 +1271,9 @@ export async function classifyDishCandidatesListwise(
           modifiersLine,
           '',
           'Classify EVERY candidate into strictly one of three verdicts:',
-          '- "exact": The menu item IS the requested dish (allow spelling, diacritic, native/English translation, size/combo, or vegetarian/meat variants of the same dish — e.g. for "súp cua", "Soup Măng Cua", "Súp Măng Cua Chay", and "Crab & Asparagus Soup" are "exact"). If the query includes hours ("open late") or optional toppings ("with quail egg"), still mark the core dish "exact" even when the menu title omits toppings or hours. However, if the user requested a strict dietary/exclusion constraint (e.g. "vegan", "vegetarian", "without pork", "no shrimp") and the item clearly contradicts it, do NOT mark "exact".',
-          '- "similar": A close culinary cousin in the same dish neighborhood or adjacent tradition, NOT the exact dish (e.g. for "súp cua", crab noodle soups like "Bún Riêu Cua" or "Bánh Canh Cua" or Cantonese "Crab & Corn Soup" are "similar").',
-          '- "reject": A different dish, wrong category, unrelated cuisine, or lexical/vector noise (e.g. for "súp cua", "Phở", "Bún Bò Huế", "Tarta de Queso de Cuatro Quesos", "Four Cheese Tart", "Sopes", "Gỏi Cuốn" are "reject").',
+          '- "exact": The menu item IS the requested dish (allow spelling, diacritic, native/English translation, or size/combo variants of the same dish — e.g. for "súp cua", "Soup Măng Cua" and "Crab & Asparagus Soup" made with real crab are "exact"). If the query includes hours ("open late") or optional toppings ("with quail egg"), still mark the core dish "exact" even when the menu title omits toppings or hours. Dietary rules: (a) When the user searches for a meat or seafood dish (e.g. "súp cua", "crab soup", "bún bò huế", "phở bò", "hainanese chicken rice") WITHOUT requesting vegetarian/vegan/chay, vegetarian/vegan/chay/mock-meat substitutes (e.g. "Súp Măng Cua Chay", "Veggie Crab Soup", or items from a vegetarian/vegan restaurant marked [VEGETARIAN/MOCK-MEAT]) MUST be classified as "similar", NEVER "exact". (b) When the user explicitly requests "vegetarian", "vegan", "chay", "meatless", or "plant-based", mark matching vegetarian/vegan versions (or items marked [VEGETARIAN/MOCK-MEAT]) "exact", and mark BOTH non-vegetarian meat/seafood versions AND unmarked dishes at non-vegetarian restaurants (not explicitly labeled vegetarian/vegan/chay/veggie and without [VEGETARIAN/MOCK-MEAT], e.g. unmarked "House Pho" or "Original Ramen" which may use bone broth or fish sauce) "reject". (c) For inherently vegetarian-friendly dishes with no animal protein specified in the query (e.g. "bánh bèo", "bánh mì", "pad thai", "tom yum", "mapo tofu"), vegetarian variants may still be "exact". (d) If the user requested an exclusion constraint ("without pork", "no shrimp") and the item clearly contradicts it, do NOT mark "exact".',
+          '- "similar": A close culinary cousin in the same dish neighborhood or adjacent tradition, OR a vegetarian/vegan/chay/mock-meat substitute for a non-vegetarian meat/seafood query (e.g. for "súp cua", "Súp Măng Cua Chay", vegetarian-restaurant crab soup, crab noodle soups like "Bún Riêu Cua" or "Bánh Canh Cua", or Cantonese "Crab & Corn Soup" are "similar").',
+          '- "reject": A different dish, wrong category, unrelated cuisine, non-vegetarian or unmarked dish at a non-vegetarian restaurant when the user requested vegetarian/vegan/chay, or lexical/vector noise (e.g. for "súp cua", "Phở", "Bún Bò Huế", "Tarta de Queso de Cuatro Quesos", "Four Cheese Tart", "Sopes", "Gỏi Cuốn" are "reject").',
         ]
       : [
           `User craving/vibe query: "${params.rawQuery.trim()}"`,
@@ -1270,7 +1282,7 @@ export async function classifyDishCandidatesListwise(
           'Classify EVERY candidate into strictly one of three verdicts for thematic & sensory culinary fit:',
           '- "exact": Strong culinary, flavor, texture, temperature, and mood match — a diner with this exact craving would be delighted to order it.',
           '- "similar": Partial or looser thematic fit — shares some sensory cues or mood, but not a bullseye match.',
-          '- "reject": Unrelated dish, wrong mood/flavor/temperature, or retrieval noise.',
+          '- "reject": Unrelated dish, wrong mood/flavor/temperature, non-vegetarian or unmarked dish at a non-vegetarian restaurant when the user requested vegetarian/vegan/chay, or retrieval noise.',
         ];
 
   const userPrompt = [
@@ -1280,8 +1292,31 @@ export async function classifyDishCandidatesListwise(
     candidateLines,
     '',
     `Return ONLY valid JSON with an entry for every candidate ID listed above:`,
-    `{"verdicts":{"${params.candidates[0].id}":"exact"|"similar"|"reject",...}}`,
+    `{"verdicts":{"${params.candidates[0]?.id ?? '1'}":"exact"|"similar"|"reject",...}}`,
   ].join('\n');
+
+  return { systemPrompt, userPrompt };
+}
+
+/**
+ * Stage B Listwise LLM Classifier for Tier 0 Local Menu Index.
+ * Evaluates up to ~40 deduplicated dish candidates in a single compact Bedrock call
+ * (Claude Haiku 4.5 primary -> Amazon Nova 2 Lite fallback) using mode-aware criteria
+ * (`dish` strict culinary equivalence vs `vibe` thematic/sensory culinary fit).
+ * Returns null on error, timeout, or invalid JSON so callers fail closed.
+ */
+export async function classifyDishCandidatesListwise(
+  params: StageBClassifyParams,
+): Promise<StageBClassifyResult | null> {
+  if (
+    !isBedrockConfigured() ||
+    params.candidates.length === 0 ||
+    params.signal?.aborted
+  ) {
+    return null;
+  }
+
+  const { systemPrompt, userPrompt } = buildStageBPrompt(params);
 
   const maxTokens = Math.max(
     420,

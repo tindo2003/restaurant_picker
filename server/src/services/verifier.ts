@@ -17,10 +17,16 @@ import {
 } from '../../../shared/cardLinks.js';
 import { config } from '../config.js';
 import type { DishCacheStore } from '../db/cache.js';
+import {
+  detectVegetarianContext,
+  evaluateDietaryMismatch,
+  queryRequestsVegetarianOrVegan,
+} from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
 import {
   classifyGroundedDishMatch,
   findVariantInText,
+  findVariantMatchesInText,
 } from './dishMatcher.js';
 import {
   extractDishFromMenuMedia,
@@ -44,18 +50,34 @@ export interface VerificationRunCounters {
   geminiGroundingCalls: number;
 }
 
-function hasModifierInText(text: string, modifiers: string[]): boolean {
+function hasModifierInText(
+  text: string,
+  modifiers: string[],
+  restaurantName?: string | null,
+  dishName?: string | null,
+): boolean {
   if (modifiers.length === 0) return false;
   const norm = normalizeText(text);
+  const vegContext = detectVegetarianContext({
+    dishName,
+    description: text,
+    restaurantName,
+  });
   return modifiers.some((m) => {
     const nm = normalizeText(m);
-    return (
-      nm.length > 0 &&
-      nm !== 'open late' &&
-      nm !== 'late night' &&
-      nm !== 'after midnight' &&
-      norm.includes(nm)
-    );
+    if (
+      nm.length === 0 ||
+      nm === 'open late' ||
+      nm === 'late night' ||
+      nm === 'after midnight'
+    ) {
+      return false;
+    }
+    if (queryRequestsVegetarianOrVegan(m)) {
+      if (vegContext.isVegetarian) return true;
+      if (!/\bveggies?\b/i.test(nm)) return false;
+    }
+    return norm.includes(nm);
   });
 }
 
@@ -212,6 +234,7 @@ export interface VerifyWaveOptions {
   onResult: (restaurant: VerifiedRestaurant) => void;
   onProgress: (checkedDelta: number, message: string) => void;
   verifyGroundingBatchFn?: typeof verifyBatchWithBedrockGrounding;
+  refineMenuSnippetFn?: typeof refineMenuSnippetWithLlm;
   fetchRestaurantMenuFn?: typeof fetchRestaurantMenu;
   extractDishFromMenuMediaFn?: typeof extractDishFromMenuMedia;
   earlyStopMinVerified?: number;
@@ -248,6 +271,7 @@ export async function verifyCandidateWave(
     onResult,
     onProgress,
     verifyGroundingBatchFn,
+    refineMenuSnippetFn,
     fetchRestaurantMenuFn = fetchRestaurantMenu,
     extractDishFromMenuMediaFn,
   } = params;
@@ -264,46 +288,108 @@ export async function verifyCandidateWave(
     };
   }
 
-  // Broad cuisine search skips dish-level verification completely
-  if (expansion.queryType === 'cuisine') {
-    const results: VerifiedRestaurant[] = [];
-    const verifiedPlaceIds: string[] = [];
-    for (const c of candidates) {
-      if (signal?.aborted) break;
-      const resolvedWebsite = classifyCardLink(c.websiteUri, {
-        googleMapsUri: c.googleMapsUri,
-      });
-      const restaurant = toVerifiedRestaurant(c, {
-        tier: 'confirmed_menu',
-        matchedItemName: `${expansion.canonicalName} Cuisine`,
-        price: null,
-        snippet: `Matched nearby ${expansion.canonicalName} restaurant within your radius.`,
-        sourceUrl: resolvedWebsite?.url ?? null,
-        sourceLabel: resolvedWebsite?.label ?? null,
-        sourceType: 'official_menu',
-        modifierMatch: false,
-        verifiedAt: Date.now(),
-        fromCache: false,
-      });
-      results.push(restaurant);
-      verifiedPlaceIds.push(c.placeId);
-      onResult(restaurant);
-      onProgress(1, `Found ${c.name}`);
-    }
-    return {
-      results,
-      verifiedPlaceIds,
-      nextOffset: results.length,
-      earlyStopped: false,
-    };
-  }
-
   const emitted: VerifiedRestaurant[] = [];
   const verifiedIndices = new Set<number>();
   const verifiedPlaceIds: string[] = [];
   let verifiedPositiveCount = 0;
   let earlyStopTriggered = false;
 
+  const cuisineWantsVeg =
+    expansion.queryType === 'cuisine' &&
+    queryRequestsVegetarianOrVegan(expansion.rawQuery, expansion.modifiers);
+  let activeCandidates: Array<{ candidate: CandidatePlace; index: number }> =
+    candidates.map((candidate, index) => ({ candidate, index }));
+
+  // Broad cuisine search skips dish-level verification when not vegetarian-qualified;
+  // when vegetarian-qualified (e.g. "vegetarian vietnamese"), immediately confirm explicitly
+  // vegetarian-named restaurants and send non-veg-named candidates through verification.
+  if (expansion.queryType === 'cuisine') {
+    if (!cuisineWantsVeg) {
+      for (const c of candidates) {
+        if (signal?.aborted) break;
+        const resolvedWebsite = classifyCardLink(c.websiteUri, {
+          googleMapsUri: c.googleMapsUri,
+        });
+        const restaurant = toVerifiedRestaurant(c, {
+          tier: 'confirmed_menu',
+          matchedItemName: `${expansion.canonicalName} Cuisine`,
+          price: null,
+          snippet: `Matched nearby ${expansion.canonicalName} restaurant within your radius.`,
+          sourceUrl: resolvedWebsite?.url ?? null,
+          sourceLabel: resolvedWebsite?.label ?? null,
+          sourceType: 'official_menu',
+          modifierMatch: false,
+          verifiedAt: Date.now(),
+          fromCache: false,
+        });
+        emitted.push(restaurant);
+        verifiedPlaceIds.push(c.placeId);
+        onResult(restaurant);
+        onProgress(1, `Found ${c.name}`);
+      }
+      return {
+        results: emitted,
+        verifiedPlaceIds,
+        nextOffset: emitted.length,
+        earlyStopped: false,
+      };
+    }
+
+    const remaining: Array<{ candidate: CandidatePlace; index: number }> = [];
+    for (let i = 0; i < candidates.length; i++) {
+      if (signal?.aborted) break;
+      const c = candidates[i];
+      const restVeg = detectVegetarianContext({ restaurantName: c.name });
+      if (restVeg.isVegetarianRestaurant) {
+        const resolvedWebsite = classifyCardLink(c.websiteUri, {
+          googleMapsUri: c.googleMapsUri,
+        });
+        const restaurant = toVerifiedRestaurant(c, {
+          tier: 'confirmed_menu',
+          matchedItemName: `Vegetarian ${expansion.canonicalName} Cuisine`,
+          price: null,
+          snippet: `Matched nearby vegetarian ${expansion.canonicalName} restaurant within your radius.`,
+          sourceUrl: resolvedWebsite?.url ?? null,
+          sourceLabel: resolvedWebsite?.label ?? null,
+          sourceType: 'official_menu',
+          modifierMatch: true,
+          verifiedAt: Date.now(),
+          fromCache: false,
+        });
+        emitted.push(restaurant);
+        verifiedIndices.add(i);
+        verifiedPlaceIds.push(c.placeId);
+        verifiedPositiveCount += 1;
+        onResult(restaurant);
+        onProgress(1, `Found ${c.name}`);
+      } else {
+        remaining.push({ candidate: c, index: i });
+      }
+    }
+    if (remaining.length === 0) {
+      return {
+        results: emitted,
+        verifiedPlaceIds,
+        nextOffset: candidates.length,
+        earlyStopped: false,
+      };
+    }
+    activeCandidates = remaining;
+  }
+
+  const isVibe = expansion.queryType === 'vibe';
+  const isCuisine = expansion.queryType === 'cuisine';
+  const queryWantsVeg =
+    !isVibe &&
+    queryRequestsVegetarianOrVegan(expansion.rawQuery, expansion.modifiers);
+  const verificationCacheModifiers =
+    queryWantsVeg &&
+    !queryRequestsVegetarianOrVegan(
+      expansion.canonicalName,
+      expansion.modifiers,
+    )
+      ? [...expansion.modifiers, 'vegintent1']
+      : expansion.modifiers;
   const hasGroundingProvider =
     Boolean(verifyGroundingBatchFn) ||
     isBedrockConfigured() ||
@@ -388,9 +474,12 @@ export async function verifyCandidateWave(
         address: item.candidate.address,
       })),
       canonicalDish: expansion.canonicalName,
+      rawQuery: expansion.rawQuery,
       variants: expansion.variants,
       modifiers: expansion.modifiers,
       relatedCousins: expansion.relatedCousins,
+      isVibe,
+      isCuisine,
       signal,
     };
 
@@ -455,8 +544,22 @@ export async function verifyCandidateWave(
       // Defense-in-depth: never emit an uncited live web-grounding claim as confirmed_menu
       const isUncitedConfirmed =
         hit?.tier === 'confirmed_menu' && !resolvedGroundedSource;
+      const failsVegCheck =
+        queryWantsVeg &&
+        hit &&
+        hit.tier !== 'cuisine_only' &&
+        !detectVegetarianContext({
+          dishName: hit.matchedItemName,
+          description: hit.snippet,
+          restaurantName: candidate.name,
+        }).isVegetarian;
 
-      if (hit && hit.tier !== 'cuisine_only' && !isUncitedConfirmed) {
+      if (
+        hit &&
+        hit.tier !== 'cuisine_only' &&
+        !isUncitedConfirmed &&
+        !failsVegCheck
+      ) {
         finalEvidence = sanitizeEvidence({
           tier: hit.tier,
           matchedItemName: hit.matchedItemName ?? expansion.canonicalName,
@@ -483,7 +586,7 @@ export async function verifyCandidateWave(
           candidate.placeId,
           expansion.canonicalName,
           finalEvidence,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
       }
 
@@ -533,22 +636,51 @@ export async function verifyCandidateWave(
   let cursor = 0;
 
   async function stage3Worker(): Promise<void> {
-    while (cursor < candidates.length && !signal?.aborted && !earlyStopTriggered) {
-      const idx = cursor++;
-      const candidate = candidates[idx];
+    while (cursor < activeCandidates.length && !signal?.aborted && !earlyStopTriggered) {
+      const slot = activeCandidates[cursor++];
+      const idx = slot.index;
+      const candidate = slot.candidate;
 
-      // 1. Check silent SQLite cache
+      // 1. Check silent SQLite cache (re-applying pure dietary guardrails on cached rows)
       if (!refresh) {
         const cachedEvidence = await cache.getVerification(
           candidate.placeId,
           expansion.canonicalName,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         if (signal?.aborted || (earlyStopTriggered && idx > 0)) break;
         if (cachedEvidence) {
           counters.cacheHits += 1;
+          let guardedCached = cachedEvidence;
+          if (cachedEvidence.tier !== 'cuisine_only') {
+            const cachedDietary = evaluateDietaryMismatch({
+              rawQuery: expansion.rawQuery,
+              canonicalQueryName: expansion.canonicalName,
+              queryVariants: expansion.variants,
+              modifiers: expansion.modifiers,
+              isVibe,
+              candidate: {
+                dishName: cachedEvidence.matchedItemName,
+                description: cachedEvidence.snippet,
+                restaurantName: candidate.name,
+              },
+            });
+            if (
+              cachedDietary.alignment === 'non_veg_for_veg_query' ||
+              (cachedDietary.queryWantsVegetarian &&
+                !cachedDietary.candidateContext.isVegetarian)
+            ) {
+              guardedCached = makeCuisineOnlyEvidence(true);
+            } else if (
+              cachedDietary.alignment === 'veg_substitute_for_meat_query' &&
+              (cachedEvidence.tier === 'confirmed_menu' ||
+                cachedEvidence.tier === 'mentioned')
+            ) {
+              guardedCached = { ...cachedEvidence, tier: 'similar_dish' };
+            }
+          }
           const sanitizedEvidence = sanitizeCachedEvidence(
-            cachedEvidence,
+            guardedCached,
             candidate.googleMapsUri,
           );
           const verified = toVerifiedRestaurant(candidate, sanitizedEvidence);
@@ -586,25 +718,83 @@ export async function verifyCandidateWave(
           menuWallStart,
         );
         if (menuBundle && !signal?.aborted) {
-          // 2A. Exact dish match in extracted HTML / PDF text
-          const exactHit = findVariantInText(
+          // 2A. Exact dish match in extracted HTML / PDF text (multi-hit aware so mixed menus
+          // containing both "Súp Măng Cua" and "Súp Măng Cua Chay" select the dietarily aligned dish)
+          const exactHits = findVariantMatchesInText(
             menuBundle.extractedText,
             expansion.variants,
           );
+          let bestHit: (typeof exactHits)[number] | null = null;
+          let fallbackHit: (typeof exactHits)[number] | null = null;
+          for (const hit of exactHits) {
+            if (
+              cuisineWantsVeg &&
+              !detectVegetarianContext({
+                description: hit.snippet,
+                restaurantName: candidate.name,
+              }).isVegetarian
+            ) {
+              continue;
+            }
+            const preTier = classifyGroundedDishMatch({
+              proposedTier: 'confirmed_menu',
+              matchedItemName: null,
+              snippet: hit.snippet,
+              variants: expansion.variants,
+              relatedCousins: expansion.relatedCousins,
+              restaurantName: candidate.name,
+              rawQuery: expansion.rawQuery,
+              canonicalQueryName: expansion.canonicalName,
+              modifiers: expansion.modifiers,
+              isVibe,
+              isCuisine,
+            });
+            if (preTier === 'confirmed_menu') {
+              const matchesModifiers =
+                expansion.modifiers.length === 0 ||
+                hasModifierInText(
+                  hit.snippet,
+                  expansion.modifiers,
+                  candidate.name,
+                  null,
+                );
+              if (matchesModifiers) {
+                bestHit = hit;
+                break;
+              }
+              if (!bestHit) {
+                bestHit = hit;
+              }
+              continue;
+            }
+            if (preTier === 'similar_dish' && !fallbackHit) {
+              fallbackHit = hit;
+            }
+          }
+          const exactHit = bestHit ?? fallbackHit;
           if (exactHit) {
-            let matchedItemName = exactHit.variant;
+            let matchedItemName = cuisineWantsVeg
+              ? `Vegetarian ${expansion.canonicalName} Menu`
+              : exactHit.variant;
+            let llmExtractedItemName: string | null = null;
             let price = exactHit.price;
             let snippet = exactHit.snippet;
             let modifierMatch = hasModifierInText(
               exactHit.snippet,
               expansion.modifiers,
+              candidate.name,
+              null,
             );
 
-            // Only run LLM snippet cleanup if price is missing or excerpt is noisy/long
+            // Only run LLM snippet cleanup if price is missing, excerpt is noisy/long, or modifier isn't matched yet
             const needsCleanup =
-              price === null || snippet.length > 140 || expansion.modifiers.length > 0;
+              price === null ||
+              snippet.length > 140 ||
+              (expansion.modifiers.length > 0 && !modifierMatch);
             if (needsCleanup && !signal?.aborted) {
-              const refined = await refineMenuSnippetWithLlm({
+              const refined = await (
+                refineMenuSnippetFn ?? refineMenuSnippetWithLlm
+              )({
                 restaurantName: candidate.name,
                 canonicalDish: expansion.canonicalName,
                 modifiers: expansion.modifiers,
@@ -613,8 +803,12 @@ export async function verifyCandidateWave(
               });
               if (refined.usedBedrock) counters.bedrockCalls += 1;
               if (refined.result) {
-                matchedItemName =
-                  refined.result.matchedItemName || matchedItemName;
+                const cleanedLlmName =
+                  refined.result.matchedItemName?.trim() || null;
+                if (cleanedLlmName) {
+                  llmExtractedItemName = cleanedLlmName;
+                  matchedItemName = cleanedLlmName;
+                }
                 price = refined.result.price || price;
                 if (
                   refined.result.snippet &&
@@ -622,17 +816,32 @@ export async function verifyCandidateWave(
                 ) {
                   snippet = refined.result.snippet;
                 }
-                modifierMatch = modifierMatch || refined.result.modifierMatch;
+                modifierMatch =
+                  modifierMatch ||
+                  refined.result.modifierMatch ||
+                  hasModifierInText(
+                    snippet,
+                    expansion.modifiers,
+                    candidate.name,
+                    llmExtractedItemName,
+                  );
               }
             }
 
-            // Guard against false-positive category mismatches (e.g. "Bánh Canh Cua — crab meat soup" for "Súp Cua")
+            // Guard against false-positive category and dietary mismatches
+            // (e.g. "Bánh Canh Cua" or vegetarian "Súp Măng Cua Chay" for non-veg "Súp Cua")
             const validatedTier = classifyGroundedDishMatch({
               proposedTier: 'confirmed_menu',
-              matchedItemName,
+              matchedItemName: llmExtractedItemName,
               snippet,
               variants: expansion.variants,
               relatedCousins: expansion.relatedCousins,
+              restaurantName: candidate.name,
+              rawQuery: expansion.rawQuery,
+              canonicalQueryName: expansion.canonicalName,
+              modifiers: expansion.modifiers,
+              isVibe,
+              isCuisine,
             });
             if (validatedTier === 'confirmed_menu') {
               const resolvedMenuSource = classifyCardLink(menuBundle.sourceUrl, {
@@ -646,6 +855,22 @@ export async function verifyCandidateWave(
                 snippet,
                 sourceUrl: resolvedMenuSource?.url ?? null,
                 sourceLabel: resolvedMenuSource?.label ?? null,
+                sourceType: menuBundle.sourceType,
+                modifierMatch,
+                verifiedAt: Date.now(),
+                fromCache: false,
+              };
+            } else if (validatedTier === 'similar_dish' && !similarFallback) {
+              similarFallback = {
+                tier: 'similar_dish',
+                matchedItemName,
+                price,
+                snippet,
+                sourceUrl: menuBundle.sourceUrl,
+                sourceLabel:
+                  menuBundle.sourceType === 'pdf_menu'
+                    ? 'PDF Menu (Similar Dish)'
+                    : 'Official Menu (Similar Dish)',
                 sourceType: menuBundle.sourceType,
                 modifierMatch,
                 verifiedAt: Date.now(),
@@ -684,52 +909,97 @@ export async function verifyCandidateWave(
               ocrWallStart,
             );
             if (ocr?.found) {
-              const ocrInputSourceType: VerificationSourceType =
-                menuBundle.scannedMedia.mediaKind === 'pdf'
-                  ? 'pdf_menu'
-                  : 'ocr_menu';
-              const resolvedOcrSource = classifyCardLink(
-                menuBundle.scannedMedia.url,
-                {
-                  sourceType: ocrInputSourceType,
-                  googleMapsUri: candidate.googleMapsUri,
+              const ocrExtractedName = ocr.matchedItemName?.trim() || null;
+              const ocrItemName = ocrExtractedName ?? expansion.canonicalName;
+              const ocrDietary = evaluateDietaryMismatch({
+                rawQuery: expansion.rawQuery,
+                canonicalQueryName: expansion.canonicalName,
+                queryVariants: expansion.variants,
+                modifiers: expansion.modifiers,
+                isVibe: expansion.queryType === 'vibe',
+                candidate: {
+                  dishName: ocrExtractedName,
+                  description: ocr.snippet,
+                  restaurantName: candidate.name,
                 },
-              );
-              const ocrEvidence: DishEvidence = {
-                tier: ocr.isSimilarCousin ? 'similar_dish' : 'confirmed_menu',
-                matchedItemName:
-                  ocr.matchedItemName ?? expansion.canonicalName,
-                price: ocr.price,
-                snippet: ocr.snippet,
-                sourceUrl: resolvedOcrSource?.url ?? null,
-                sourceLabel: resolvedOcrSource?.label ?? null,
-                sourceType:
-                  resolvedOcrSource?.label === 'Menu (PDF)'
+              });
+              if (
+                ocrDietary.alignment !== 'non_veg_for_veg_query' &&
+                !(
+                  ocrDietary.queryWantsVegetarian &&
+                  !ocrDietary.candidateContext.isVegetarian
+                )
+              ) {
+                const ocrInputSourceType: VerificationSourceType =
+                  menuBundle.scannedMedia.mediaKind === 'pdf'
                     ? 'pdf_menu'
-                    : 'ocr_menu',
-                modifierMatch: ocr.modifierMatch,
-                verifiedAt: Date.now(),
-                fromCache: false,
-              };
-              if (ocrEvidence.tier === 'confirmed_menu') {
-                exactEvidence = ocrEvidence;
-              } else {
-                similarFallback = ocrEvidence;
+                    : 'ocr_menu';
+                const resolvedOcrSource = classifyCardLink(
+                  menuBundle.scannedMedia.url,
+                  {
+                    sourceType: ocrInputSourceType,
+                    googleMapsUri: candidate.googleMapsUri,
+                  },
+                );
+                const ocrTier =
+                  ocr.isSimilarCousin ||
+                  ocrDietary.alignment === 'veg_substitute_for_meat_query'
+                    ? 'similar_dish'
+                    : 'confirmed_menu';
+                const ocrEvidence: DishEvidence = {
+                  tier: ocrTier,
+                  matchedItemName: ocrItemName,
+                  price: ocr.price,
+                  snippet: ocr.snippet,
+                  sourceUrl: resolvedOcrSource?.url ?? null,
+                  sourceLabel: resolvedOcrSource?.label ?? null,
+                  sourceType:
+                    resolvedOcrSource?.label === 'Menu (PDF)'
+                      ? 'pdf_menu'
+                      : 'ocr_menu',
+                  modifierMatch: ocr.modifierMatch,
+                  verifiedAt: Date.now(),
+                  fromCache: false,
+                };
+                if (ocrEvidence.tier === 'confirmed_menu') {
+                  exactEvidence = ocrEvidence;
+                } else {
+                  similarFallback = ocrEvidence;
+                }
               }
             }
           }
 
-          // 2C. Close cousin match in text if no exact match yet
+          // 2C. Close cousin match in text if no exact match yet (guarded against non-veg leaks on veg queries)
           if (
             !exactEvidence &&
             !similarFallback &&
             expansion.relatedCousins.length > 0
           ) {
-            const cousinHit = findVariantInText(
+            const cousinHits = findVariantMatchesInText(
               menuBundle.extractedText,
               expansion.relatedCousins,
             );
-            if (cousinHit) {
+            for (const cousinHit of cousinHits) {
+              const cousinDietary = evaluateDietaryMismatch({
+                rawQuery: expansion.rawQuery,
+                canonicalQueryName: expansion.canonicalName,
+                queryVariants: expansion.variants,
+                modifiers: expansion.modifiers,
+                isVibe,
+                candidate: {
+                  dishName: null,
+                  description: cousinHit.snippet,
+                  restaurantName: candidate.name,
+                },
+              });
+              if (
+                cousinDietary.alignment === 'non_veg_for_veg_query' ||
+                (cousinDietary.queryWantsVegetarian &&
+                  !cousinDietary.candidateContext.isVegetarian)
+              ) {
+                continue;
+              }
               const resolvedCousinSource = classifyCardLink(
                 menuBundle.sourceUrl,
                 {
@@ -745,10 +1015,16 @@ export async function verifyCandidateWave(
                 sourceUrl: resolvedCousinSource?.url ?? null,
                 sourceLabel: resolvedCousinSource?.label ?? null,
                 sourceType: menuBundle.sourceType,
-                modifierMatch: false,
+                modifierMatch: hasModifierInText(
+                  cousinHit.snippet,
+                  expansion.modifiers,
+                  candidate.name,
+                  null,
+                ),
                 verifiedAt: Date.now(),
                 fromCache: false,
               };
+              break;
             }
           }
         }
@@ -759,22 +1035,39 @@ export async function verifyCandidateWave(
       // 3. Always scan free Places API review snippets if no exact menu confirmation yet
       // (even if 2B/2C found a similar_dish!)
       if (!exactEvidence && candidate.reviews.length > 0) {
-        const allReviews = candidate.reviews.map((r) => r.text).join('\n');
-        const reviewHit = findVariantInText(allReviews, expansion.variants);
-        if (reviewHit) {
-          const isMultiDish = Boolean(
-            expansion.selectedDishes && expansion.selectedDishes.length > 1,
-          );
-          const candidateItemName =
-            expansion.queryType === 'vibe' || isMultiDish
+        const reviewHits = candidate.reviews
+          .flatMap((r) => findVariantMatchesInText(r.text, expansion.variants, 4))
+          .slice(0, 8);
+        const isMultiDish = Boolean(
+          expansion.selectedDishes && expansion.selectedDishes.length > 1,
+        );
+        for (const reviewHit of reviewHits) {
+          if (
+            cuisineWantsVeg &&
+            !detectVegetarianContext({
+              description: reviewHit.snippet,
+              restaurantName: candidate.name,
+            }).isVegetarian
+          ) {
+            continue;
+          }
+          const candidateItemName = cuisineWantsVeg
+            ? `Vegetarian ${expansion.canonicalName} Options`
+            : isVibe || isMultiDish
               ? reviewHit.variant
               : expansion.canonicalName;
           const validatedReviewTier = classifyGroundedDishMatch({
             proposedTier: 'mentioned',
-            matchedItemName: reviewHit.variant,
+            matchedItemName: null,
             snippet: reviewHit.snippet,
             variants: expansion.variants,
             relatedCousins: expansion.relatedCousins,
+            restaurantName: candidate.name,
+            rawQuery: expansion.rawQuery,
+            canonicalQueryName: expansion.canonicalName,
+            modifiers: expansion.modifiers,
+            isVibe,
+            isCuisine,
           });
           if (validatedReviewTier === 'mentioned') {
             exactEvidence = {
@@ -788,6 +1081,30 @@ export async function verifyCandidateWave(
               modifierMatch: hasModifierInText(
                 reviewHit.snippet,
                 expansion.modifiers,
+                candidate.name,
+                null,
+              ),
+              verifiedAt: Date.now(),
+              fromCache: false,
+            };
+            break;
+          } else if (
+            validatedReviewTier === 'similar_dish' &&
+            !similarFallback
+          ) {
+            similarFallback = {
+              tier: 'similar_dish',
+              matchedItemName: candidateItemName,
+              price: reviewHit.price,
+              snippet: reviewHit.snippet,
+              sourceUrl: null,
+              sourceLabel: null,
+              sourceType: 'google_review',
+              modifierMatch: hasModifierInText(
+                reviewHit.snippet,
+                expansion.modifiers,
+                candidate.name,
+                null,
               ),
               verifiedAt: Date.now(),
               fromCache: false,
@@ -804,7 +1121,7 @@ export async function verifyCandidateWave(
           candidate.placeId,
           expansion.canonicalName,
           cleanExact,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         const verified = toVerifiedRestaurant(candidate, cleanExact);
         recordEmittedCandidate(idx, verified, `Verified ${candidate.name}`);
@@ -825,7 +1142,7 @@ export async function verifyCandidateWave(
           candidate.placeId,
           expansion.canonicalName,
           finalEvidence,
-          expansion.modifiers,
+          verificationCacheModifiers,
         );
         const verified = toVerifiedRestaurant(candidate, finalEvidence);
         recordEmittedCandidate(idx, verified, `Checked ${candidate.name}`);

@@ -36,6 +36,10 @@ import {
   type DishCacheStore,
   type RestaurantPlaceLink,
 } from '../db/cache.js';
+import {
+  detectVegetarianContext,
+  queryRequestsVegetarianOrVegan,
+} from '../utils/dietaryContext.js';
 import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
 import { normalizeText } from '../utils/text.js';
 import { extractCityFromAddress, isOpenLateHours } from './places.js';
@@ -983,17 +987,35 @@ function buildLocalEvidence(
     .map((d) => `${d.name} ${d.canonicalName} ${d.description ?? ''}`)
     .join(' ');
   const normCombined = normalizeText(combinedText);
+  const isVegMatched = r.matchedDishes.some(
+    (d) =>
+      detectVegetarianContext({
+        dishName: d.name,
+        canonicalName: d.canonicalName,
+        nativeName: d.nativeName,
+        category: d.category,
+        description: d.description,
+        dietaryTags: d.dietaryTags,
+        restaurantName: r.name,
+      }).isVegetarian,
+  );
   const modifierMatch = modifiers.some((m) => {
     const nm = normalizeText(m);
-    return (
-      nm.length > 0 &&
-      nm !== 'open late' &&
-      nm !== 'late night' &&
-      nm !== 'after midnight' &&
-      !nm.startsWith('without ') &&
-      !nm.startsWith('no ') &&
-      normCombined.includes(nm)
-    );
+    if (
+      !nm ||
+      nm === 'open late' ||
+      nm === 'late night' ||
+      nm === 'after midnight' ||
+      nm.startsWith('without ') ||
+      nm.startsWith('no ')
+    ) {
+      return false;
+    }
+    if (queryRequestsVegetarianOrVegan(m)) {
+      if (isVegMatched) return true;
+      if (!/\bveggies?\b/i.test(nm)) return false;
+    }
+    return normCombined.includes(nm);
   });
 
   const cleanedTop = top
