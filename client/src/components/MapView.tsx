@@ -160,6 +160,13 @@ export function MapView({
 
       markersRef.current.set(r.placeId, marker);
     }
+
+    if (selectedPlaceId) {
+      const selectedMarker = markersRef.current.get(selectedPlaceId);
+      if (selectedMarker) {
+        selectedMarker.openPopup();
+      }
+    }
   }, [restaurants, selectedPlaceId, onSelectPlace]);
 
   useEffect(() => {

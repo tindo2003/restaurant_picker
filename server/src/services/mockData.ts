@@ -626,6 +626,7 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           tier: 'confirmed_menu',
           matchedItemName: `${expansion.canonicalName} Cuisine`,
@@ -695,6 +696,7 @@ export function getMockRestaurantsForQuery(params: {
           websiteUri: place.websiteUri,
           googleMapsUri: place.googleMapsUri,
           cuisineLabel: place.cuisineLabel,
+          placesHydrated: true,
           evidence: {
             ...matchedEntry,
             verifiedAt: Date.now(),
@@ -724,6 +726,7 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           ...dishMatch,
           verifiedAt: Date.now(),
@@ -747,6 +750,7 @@ export function getMockRestaurantsForQuery(params: {
         websiteUri: place.websiteUri,
         googleMapsUri: place.googleMapsUri,
         cuisineLabel: place.cuisineLabel,
+        placesHydrated: true,
         evidence: {
           tier: 'cuisine_only',
           matchedItemName: null,

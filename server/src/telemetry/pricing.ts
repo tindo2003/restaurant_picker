@@ -50,6 +50,7 @@ export function getPricingRates(
 export type PlacesSku =
   | 'places_search_atmosphere'
   | 'places_search_enterprise'
+  | 'places_search_ids_only'
   | 'places_details_enterprise';
 
 export function estimateCohereEmbedTokens(text: string): number {
@@ -96,6 +97,8 @@ export function estimatePlacesCostUsd(
       return roundUsd(units * rates.placesSearchAtmospherePerReq);
     case 'places_search_enterprise':
       return roundUsd(units * rates.placesSearchEnterprisePerReq);
+    case 'places_search_ids_only':
+      return 0;
     case 'places_details_enterprise':
       return roundUsd(units * rates.placesDetailsEnterprisePerReq);
   }
