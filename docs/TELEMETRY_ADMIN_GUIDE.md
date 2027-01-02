@@ -76,6 +76,7 @@ Shows a table of individual searches so you can see exactly what users typed and
 
 ### Tab 2: Costs & Caches
 - **Left table (API Spend):** Breaks down your estimated USD spend by provider and AI model/Google Places tier, with call counts and average speed.
+  - **Two-step Places & Lazy Hydration:** Tier 0 reconciliation logs `$0` `places_search_ids_only` lookups alongside `$0.020` Place Details calls (`places_details_enterprise`). When users scroll, click, or filter deferred Tier 0 cards, on-demand `POST /api/places/hydrate` calls are attributed back to the parent `searchId` in both `api_usage_events` and `search_runs` (including cross-batch buffering if hydration finishes before the search row flushes, and leader-abort preservation) while respecting `x-dishmap-canary: 1` / `telemetry=0`.
 - **Right panel (Cache Hit Rates):** Green progress bars showing how well each internal cache table is saving repeat API calls.
 
 ### Tab 3: Pipeline Latency

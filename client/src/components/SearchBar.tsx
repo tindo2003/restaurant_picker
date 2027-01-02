@@ -1,6 +1,36 @@
-import { Crosshair, Loader2, MapPin, Search, Utensils } from 'lucide-react';
-import type { FormEvent } from 'react';
+import {
+  ChevronDown,
+  Crosshair,
+  Loader2,
+  MapPin,
+  Search,
+  Utensils,
+  X,
+} from 'lucide-react';
+import {
+  useEffect,
+  useReducer,
+  useRef,
+  type FormEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type RefObject,
+} from 'react';
 import type { BayAreaPreset, DishExpansion } from '../../../shared/types';
+import type { WidenNotice } from '../hooks/useDishSearch';
+import {
+  buildHeroHeading,
+  cleanLocationInput,
+  formatShortCityLabel,
+  isDraftLocationDirty,
+  type CommittedLocation,
+} from '../utils/locationState';
+import {
+  formatMobileHeaderSummary,
+  getInitialMobileFormExpanded,
+  reduceMobileFormExpanded,
+  shouldShowCompactMobileBar,
+} from '../utils/mobileHeader';
+import { formatRadiusSliderLabel } from '../utils/radiusSync';
 
 const EXAMPLE_DISHES = [
   'súp cua',
@@ -16,15 +46,23 @@ const EXAMPLE_DISHES = [
 interface SearchBarProps {
   query: string;
   onQueryChange: (v: string) => void;
-  locationText: string;
-  onLocationTextChange: (v: string) => void;
+  locationInput: string;
+  onLocationInputChange: (v: string) => void;
+  committedLocation: CommittedLocation;
+  locationInputRef?: RefObject<HTMLInputElement | null>;
+  locationInvalid?: boolean;
   activePresetId: string | null;
   presets: BayAreaPreset[];
   onSelectPreset: (preset: BayAreaPreset) => void;
   onUseMyLocation: () => void;
   locatingGps: boolean;
+  geocoding?: boolean;
   radiusMiles: number;
   onRadiusChange: (miles: number) => void;
+  onRadiusDragStart?: () => void;
+  onRadiusCommit?: (miles: number) => void;
+  onRadiusDragCancel?: () => void;
+  widenNotice?: WidenNotice | null;
   onSubmit: (overrideQuery?: string) => void;
   loading: boolean;
   mockMode: boolean;
@@ -36,15 +74,23 @@ interface SearchBarProps {
 export function SearchBar({
   query,
   onQueryChange,
-  locationText,
-  onLocationTextChange,
+  locationInput,
+  onLocationInputChange,
+  committedLocation,
+  locationInputRef,
+  locationInvalid = false,
   activePresetId,
   presets,
   onSelectPreset,
   onUseMyLocation,
   locatingGps,
+  geocoding = false,
   radiusMiles,
   onRadiusChange,
+  onRadiusDragStart,
+  onRadiusCommit,
+  onRadiusDragCancel,
+  widenNotice = null,
   onSubmit,
   loading,
   mockMode,
@@ -52,18 +98,117 @@ export function SearchBar({
   expansion,
   hasSearched,
 }: SearchBarProps) {
+  const [mobileFormExpanded, dispatchMobileForm] = useReducer(
+    reduceMobileFormExpanded,
+    hasSearched,
+    getInitialMobileFormExpanded,
+  );
+  const prevHasSearchedRef = useRef(hasSearched);
+  const dishInputRef = useRef<HTMLInputElement | null>(null);
+  const internalLocationInputRef = useRef<HTMLInputElement | null>(null);
+  const resolvedLocationInputRef = locationInputRef ?? internalLocationInputRef;
+
+  useEffect(() => {
+    if (prevHasSearchedRef.current !== hasSearched) {
+      prevHasSearchedRef.current = hasSearched;
+      dispatchMobileForm({ type: 'sync_has_searched', hasSearched });
+    }
+  }, [hasSearched]);
+
+  useEffect(() => {
+    if (!hasSearched || !mobileFormExpanded) return;
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        dispatchMobileForm({ type: 'collapse' });
+        requestAnimationFrame(() =>
+          document.getElementById('mobile-search-toggle')?.focus(),
+        );
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [hasSearched, mobileFormExpanded]);
+
+  const isMobileCompact = shouldShowCompactMobileBar(
+    hasSearched,
+    mobileFormExpanded,
+  );
+  const mobileSummary = formatMobileHeaderSummary({
+    query,
+    locationLabel: committedLocation.label,
+    radiusMiles,
+  });
+
+  useEffect(() => {
+    const handleGlobalKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.key !== '/' ||
+        e.ctrlKey ||
+        e.metaKey ||
+        e.altKey ||
+        e.defaultPrevented
+      ) {
+        return;
+      }
+      const target = e.target as HTMLElement | null;
+      if (target) {
+        const tag = target.tagName;
+        if (
+          tag === 'INPUT' ||
+          tag === 'TEXTAREA' ||
+          tag === 'SELECT' ||
+          target.isContentEditable
+        ) {
+          return;
+        }
+      }
+      e.preventDefault();
+      if (isMobileCompact) {
+        dispatchMobileForm({ type: 'toggle' });
+        requestAnimationFrame(() => {
+          const input = dishInputRef.current;
+          if (input) {
+            input.focus();
+            input.select();
+          }
+        });
+        return;
+      }
+      const input = dishInputRef.current;
+      if (input) {
+        input.focus();
+        input.select();
+      }
+    };
+
+    window.addEventListener('keydown', handleGlobalKeyDown);
+    return () => window.removeEventListener('keydown', handleGlobalKeyDown);
+  }, [isMobileCompact]);
+
+  const handleInputKeyDown = (e: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (e.key === 'Escape') {
+      e.currentTarget.blur();
+    }
+  };
+
   const handleFormSubmit = (e: FormEvent) => {
     e.preventDefault();
+    if (geocoding || loading) return;
+    if (!query.trim()) {
+      dishInputRef.current?.focus();
+      return;
+    }
+    dispatchMobileForm({ type: 'search_submitted' });
     onSubmit();
   };
 
-  const cityShort = locationText.split(',')[0]?.trim() || 'Bay Area';
-  const heroHeading =
-    hasSearched && expansion
-      ? expansion.queryType === 'non_food'
-        ? `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`
-        : `${expansion.canonicalName} near ${cityShort}`
-      : `${query.trim() || 'Bay Area dishes'} near ${cityShort}`;
+  const regionWord = committedLocation.isBayArea ? 'Bay Area' : 'nearby';
+  const heroHeading = buildHeroHeading({
+    query,
+    committedLocation,
+    expansion,
+    hasSearched,
+  });
 
   const heroSubtitle =
     hasSearched && expansion
@@ -73,11 +218,18 @@ export function SearchBar({
         : expansion.selectedDishes && expansion.selectedDishes.length > 1
           ? `Checking real menus and diner mentions across ${expansion.selectedDishes.join(', ')}.`
           : expansion.queryType === 'vibe'
-            ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across Bay Area menus.`
+            ? `Matched your craving to ${expansion.suggestedDishes?.slice(0, 4).join(', ') || expansion.canonicalName} across ${regionWord} menus.`
             : expansion.queryType === 'cuisine'
               ? `Showing nearby ${expansion.canonicalName} restaurants within your straight-line radius.`
               : `Checking real menus and diner mentions for ${expansion.variants.slice(0, 5).join(', ')}.`
-      : 'Type an exact dish, a cuisine, or a flavor craving to check real Bay Area menus inside your radius.';
+      : `Type an exact dish, a cuisine, or a flavor craving to check real ${regionWord} menus inside your radius.`;
+
+  const draftDirty = isDraftLocationDirty(locationInput, committedLocation);
+  const committedShort = formatShortCityLabel(
+    committedLocation.label,
+    committedLocation.isBayArea ? 'Bay Area' : 'selected area',
+  );
+  const trimmedDraft = cleanLocationInput(locationInput);
 
   const modeTagLabel =
     searchSource === 'local_index'
@@ -88,47 +240,151 @@ export function SearchBar({
 
   return (
     <>
-      <header className="zine-top">
+      <header
+        className={`zine-top ${isMobileCompact ? 'mobile-compact' : 'mobile-expanded'}`}
+      >
         <div className="zine-top-inner">
-          <span className="zine-mark">DishMap</span>
+          <div className="zine-brand-row">
+            <span className="zine-mark">DishMap</span>
 
-          <form className="zine-form" onSubmit={handleFormSubmit}>
+            {hasSearched && isMobileCompact && (
+              <button
+                type="button"
+                id="mobile-search-toggle"
+                className="mobile-search-pill"
+                aria-expanded={mobileFormExpanded}
+                aria-controls="zine-search-form"
+                aria-label={mobileSummary.ariaLabel}
+                onClick={() => {
+                  dispatchMobileForm({ type: 'toggle' });
+                  requestAnimationFrame(() =>
+                    document.getElementById('dish-query-input')?.focus(),
+                  );
+                }}
+              >
+                <Search
+                  size={15}
+                  className="mobile-pill-icon"
+                  aria-hidden="true"
+                />
+                <span className="mobile-pill-text">
+                  <span className="mobile-pill-query">
+                    {mobileSummary.queryText}
+                  </span>
+                  <span className="mobile-pill-sep" aria-hidden="true">
+                    ·
+                  </span>
+                  <span className="mobile-pill-meta">
+                    {mobileSummary.metaText}
+                  </span>
+                </span>
+                <ChevronDown
+                  size={15}
+                  className="mobile-pill-chevron"
+                  aria-hidden="true"
+                />
+              </button>
+            )}
+
+            {hasSearched && mobileFormExpanded && (
+              <button
+                type="button"
+                id="mobile-search-collapse"
+                className="mobile-search-close"
+                aria-expanded={true}
+                aria-controls="zine-search-form"
+                aria-label="Collapse search form"
+                onClick={() => {
+                  dispatchMobileForm({ type: 'collapse' });
+                  requestAnimationFrame(() =>
+                    document.getElementById('mobile-search-toggle')?.focus(),
+                  );
+                }}
+              >
+                <X size={16} aria-hidden="true" />
+                <span>Close</span>
+              </button>
+            )}
+          </div>
+
+          <form
+            id="zine-search-form"
+            className={`zine-form ${isMobileCompact ? 'is-mobile-collapsed' : ''}`}
+            onSubmit={handleFormSubmit}
+          >
             <div className="zine-field">
               <label className="sr-only" htmlFor="dish-query-input">
                 Dish, cuisine, or craving
               </label>
               <Utensils size={16} className="zine-field-icon" aria-hidden="true" />
               <input
+                ref={dishInputRef}
                 id="dish-query-input"
                 type="text"
                 className="zine-input"
                 value={query}
                 onChange={(e) => onQueryChange(e.target.value)}
+                onKeyDown={handleInputKeyDown}
                 placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
                 autoComplete="off"
+                enterKeyHint="search"
+                spellCheck={false}
               />
+              {query.length > 0 && (
+                <button
+                  type="button"
+                  className="field-clear-btn"
+                  aria-label="Clear dish search"
+                  title="Clear dish search"
+                  onClick={() => {
+                    onQueryChange('');
+                    dishInputRef.current?.focus();
+                  }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              )}
             </div>
 
-            <div className="zine-field">
+            <div className={`zine-field ${locationInvalid ? 'zine-field-invalid' : ''}`}>
               <label className="sr-only" htmlFor="location-input">
-                Bay Area city, ZIP, or street address
+                City, ZIP code, or street address
               </label>
               <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
               <input
+                ref={resolvedLocationInputRef}
                 id="location-input"
                 type="text"
                 className="zine-input"
-                value={locationText}
-                onChange={(e) => onLocationTextChange(e.target.value)}
-                placeholder="Bay Area city, ZIP, or street address"
+                value={locationInput}
+                onChange={(e) => onLocationInputChange(e.target.value)}
+                onKeyDown={handleInputKeyDown}
+                placeholder="City, ZIP code, or street address"
                 autoComplete="off"
+                enterKeyHint="search"
+                spellCheck={false}
+                aria-invalid={locationInvalid ? 'true' : undefined}
               />
+              {locationInput.length > 0 && (
+                <button
+                  type="button"
+                  className="field-clear-btn"
+                  aria-label="Clear location"
+                  title="Clear location"
+                  onClick={() => {
+                    onLocationInputChange('');
+                    resolvedLocationInputRef.current?.focus();
+                  }}
+                >
+                  <X size={14} aria-hidden="true" />
+                </button>
+              )}
               <button
                 id="gps-location-btn"
                 type="button"
                 className="gps-btn"
                 onClick={onUseMyLocation}
-                disabled={locatingGps}
+                disabled={locatingGps || geocoding}
                 title="Use my current location"
                 aria-label="Use my current location"
               >
@@ -141,29 +397,84 @@ export function SearchBar({
             </div>
 
             <div className="zine-radius">
-              <div className="zine-radius-top">
-                <label htmlFor="radius-slider">Radius</label>
-                <span>{radiusMiles} mi</span>
-              </div>
-              <input
-                id="radius-slider"
-                type="range"
-                min={1}
-                max={25}
-                step={1}
-                value={radiusMiles}
-                aria-valuetext={`${radiusMiles} ${radiusMiles === 1 ? 'mile' : 'miles'}`}
-                onChange={(e) => onRadiusChange(Number(e.target.value))}
-              />
+              {(() => {
+                const radiusLabel = formatRadiusSliderLabel({
+                  sliderMiles: radiusMiles,
+                  widenNotice,
+                  hasSearched,
+                });
+                return (
+                  <>
+                    <div className="zine-radius-top">
+                      <label htmlFor="radius-slider">Radius</label>
+                      <span>{radiusLabel.valueText}</span>
+                    </div>
+                    <input
+                      id="radius-slider"
+                      type="range"
+                      min={1}
+                      max={25}
+                      step={1}
+                      value={radiusMiles}
+                      aria-valuetext={radiusLabel.ariaValueText}
+                      onPointerDown={(e) => {
+                        try {
+                          e.currentTarget.setPointerCapture?.(e.pointerId);
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusDragStart?.();
+                      }}
+                      onTouchStart={() => onRadiusDragStart?.()}
+                      onChange={(e) => onRadiusChange(Number(e.target.value))}
+                      onPointerUp={(e) => {
+                        try {
+                          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture?.(e.pointerId);
+                          }
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusCommit?.(Number(e.currentTarget.value));
+                      }}
+                      onTouchEnd={(e) =>
+                        onRadiusCommit?.(Number(e.currentTarget.value))
+                      }
+                      onPointerCancel={(e) => {
+                        try {
+                          if (e.currentTarget.hasPointerCapture?.(e.pointerId)) {
+                            e.currentTarget.releasePointerCapture?.(e.pointerId);
+                          }
+                        } catch {
+                          // Ignore synthetic/unsupported pointer capture errors
+                        }
+                        onRadiusDragCancel?.();
+                      }}
+                      onTouchCancel={() => onRadiusDragCancel?.()}
+                      onBlur={() => onRadiusDragCancel?.()}
+                    />
+                    {radiusLabel.badgeText && (
+                      <span className="radius-widened-pill" role="status">
+                        {radiusLabel.badgeText}
+                      </span>
+                    )}
+                  </>
+                );
+              })()}
             </div>
 
             <button
               id="search-submit-btn"
               type="submit"
               className="zine-go"
-              disabled={loading || !query.trim()}
+              disabled={loading || geocoding || !query.trim()}
             >
-              {loading ? (
+              {geocoding ? (
+                <>
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
+                  Locating…
+                </>
+              ) : loading ? (
                 <>
                   <Loader2 size={16} className="spin" aria-hidden="true" />
                   Checking
@@ -179,12 +490,22 @@ export function SearchBar({
         </div>
       </header>
 
-      <section className="dish-banner" aria-label="Active dish and Bay Area quick picks">
+      <section
+        className={`dish-banner${hasSearched ? ' is-searched' : ''}`}
+        aria-label="Active dish and Bay Area quick picks"
+      >
         <div className="banner-inner">
           <div className="banner-row">
             <div className="banner-copy">
               <h1 className="big-dish-title">{heroHeading}</h1>
               <p className="banner-sub">{heroSubtitle}</p>
+              {hasSearched && draftDirty && !geocoding && !locationInvalid && (
+                <p className="location-draft-hint" role="status">
+                  {trimmedDraft
+                    ? `Showing results for ${committedShort} — press Find dish to search "${trimmedDraft}".`
+                    : `Showing results for ${committedShort} — enter a location and press Find dish.`}
+                </p>
+              )}
             </div>
             <span className="mode-tag">{modeTagLabel}</span>
           </div>
@@ -198,9 +519,11 @@ export function SearchBar({
                   <button
                     key={dish}
                     type="button"
+                    disabled={geocoding}
                     aria-pressed={isActive}
                     className={`zine-chip ${isActive ? 'active' : ''}`}
                     onClick={() => {
+                      dispatchMobileForm({ type: 'example_chip_selected' });
                       onQueryChange(dish);
                       onSubmit(dish);
                     }}
@@ -221,7 +544,12 @@ export function SearchBar({
                     type="button"
                     aria-pressed={isActive}
                     className={`zine-chip ${isActive ? 'active' : ''}`}
-                    onClick={() => onSelectPreset(preset)}
+                    onClick={() => {
+                      if (query.trim().length > 0) {
+                        dispatchMobileForm({ type: 'preset_selected' });
+                      }
+                      onSelectPreset(preset);
+                    }}
                   >
                     {preset.shortLabel}
                   </button>

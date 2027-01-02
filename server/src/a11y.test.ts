@@ -306,12 +306,14 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(css).toMatch(/\.clipping:has\(\.card-select-trigger:focus-visible\)\s*\{/);
 
     // Outbound links carry descriptive aria-labels with restaurant name and new-tab notice
-    const sourceLinkTag = extractJsxTag(src, 'a', "emitOutboundClick('menu')");
-    const mapsLinkTag = extractJsxTag(src, 'a', "emitOutboundClick('maps')");
+    const sourceLinkTag = extractJsxTag(src, 'a', "emitOutboundClick('menu'");
+    const mapsLinkTag = extractJsxTag(src, 'a', "emitOutboundClick('maps'");
     expect(sourceLinkTag).not.toBeNull();
     expect(mapsLinkTag).not.toBeNull();
     for (const tag of [sourceLinkTag!, mapsLinkTag!]) {
-      expect(tag).toMatch(/aria-label=\{`[^`]*\$\{restaurant\.name\}[^`]*\(opens in new tab\)`\}/);
+      expect(tag).toMatch(
+        /aria-label=\{`[^`]*\$\{(?:cleanedRestaurantName|restaurant\.name)\}[^`]*\(opens in new tab\)`\}/,
+      );
     }
   });
 
@@ -357,7 +359,7 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     expect(gridTargets).toHaveLength(toggleButtons.length);
   });
 
-  it('MapView.tsx sets role="region", role="group" on legend, marker title/alt/aria-label with empty guard, and >= 44px centered pin hit target', () => {
+  it('MapView.tsx sets role="region", role="group" on legend, marker title/alt/aria-label with empty guard, and >= 44px centered pin hit target', async () => {
     const src = readClientFile('components/MapView.tsx');
 
     const mapDiv = extractJsxTag(src, 'div', 'id="bay-area-map"');
@@ -385,10 +387,21 @@ describe('Accessibility: Form labels, landmarks, ARIA & keyboard semantics', () 
     // Guard against empty matchedLabel so markerLabel never ends with a trailing em-dash
     expect(src).toMatch(/matchedLabel\s*\?\s*`\$\{r\.name\}\s*—\s*\$\{matchedLabel\}`\s*:\s*r\.name/);
 
-    const targetMatch = src.match(/const\s+PIN_HIT_TARGET_PX\s*=\s*(\d+)/);
-    expect(targetMatch).not.toBeNull();
-    expect(Number(targetMatch![1])).toBeGreaterThanOrEqual(44);
-    expect(src).toMatch(/iconAnchor:\s*\[PIN_HIT_TARGET_PX\s*\/\s*2,\s*PIN_HIT_TARGET_PX\s*\/\s*2\]/);
+    const { getOriginIconMetrics, getPinIconMetrics } = await import(
+      '../../client/src/utils/mapSizing'
+    );
+    for (const metrics of [
+      getPinIconMetrics(false),
+      getPinIconMetrics(true),
+      getOriginIconMetrics(),
+    ]) {
+      expect(metrics.iconSize[0]).toBeGreaterThanOrEqual(44);
+      expect(metrics.iconSize[1]).toBeGreaterThanOrEqual(44);
+      expect(metrics.iconAnchor).toEqual([
+        metrics.iconSize[0] / 2,
+        metrics.iconSize[1] / 2,
+      ]);
+    }
   });
 
   it('never places aria-label on a plain <div> without an explicit valid role across client/src/', () => {
