@@ -1,8 +1,10 @@
 export const VOICE_LANG_STORAGE_KEY = 'dishmap.voice.language';
 export const VOICE_FALLBACK_STORAGE_KEY = 'dishmap.voice.fallback';
 
+/** Pin the Hugging Face revision so a later models.json bump cannot outrun the vendored wasm. */
+export const HF_MODEL_REVISION = '688bb321efd4609a4ff1378647faba0a6ce4e48e';
 export const HF_MODELS_BASE =
-  'https://huggingface.co/TelegramMessenger/TinyASR/resolve/main/models';
+  `https://huggingface.co/TelegramMessenger/TinyASR/resolve/${HF_MODEL_REVISION}/models`;
 
 export type VoiceLanguageId = 'en' | 'vi' | 'zh' | 'th' | 'es' | 'ja' | 'ko';
 export type VoicePickerValue = VoiceLanguageId | 'auto';

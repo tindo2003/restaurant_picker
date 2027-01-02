@@ -33,6 +33,7 @@ interface UseVoiceSearchOptions {
   query: string;
   onQueryChange: (value: string) => void;
   onFinal: (text: string) => void;
+  context?: string;
 }
 
 interface LidWaiter {
@@ -41,8 +42,14 @@ interface LidWaiter {
 
 const MAX_RECORD_SAMPLES = 20 * 16000;
 const EOU_STOP = 0.5;
+const EOU_DEBOUNCE_MS = 1300;
 
-export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearchOptions) {
+export function useVoiceSearch({
+  query,
+  onQueryChange,
+  onFinal,
+  context = '',
+}: UseVoiceSearchOptions) {
   const [picker, setPickerState] = useState<VoicePickerValue>(() =>
     typeof window === 'undefined' ? 'en' : readStoredPicker(),
   );
@@ -68,13 +75,18 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
   const peakRef = useRef(0);
   const heardRef = useRef(0);
   const lidWaiters = useRef<LidWaiter[]>([]);
+  const eouTimerRef = useRef<number | null>(null);
+  const ignoreFinalRef = useRef(false);
+  const startGenRef = useRef(0);
   const onQueryChangeRef = useRef(onQueryChange);
   const onFinalRef = useRef(onFinal);
+  const contextRef = useRef(context);
 
   pickerRef.current = picker;
   statusRef.current = status;
   onQueryChangeRef.current = onQueryChange;
   onFinalRef.current = onFinal;
+  contextRef.current = context;
 
   const setPicker = useCallback((value: VoicePickerValue) => {
     setPickerState(value);
@@ -91,16 +103,25 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
     micRef.current = null;
   }, []);
 
+  const clearEouTimer = useCallback(() => {
+    if (eouTimerRef.current !== null) {
+      window.clearTimeout(eouTimerRef.current);
+      eouTimerRef.current = null;
+    }
+  }, []);
+
   const fail = useCallback(
     (message: string, restoreQuery: boolean) => {
       stopMic();
+      clearEouTimer();
       stoppingRef.current = false;
+      ignoreFinalRef.current = true;
       setStatus('idle');
       setProgress(null);
       setError(message);
       if (restoreQuery) onQueryChangeRef.current(queryBeforeRef.current);
     },
-    [stopMic],
+    [clearEouTimer, stopMic],
   );
 
   const ensureWorker = useCallback(async () => {
@@ -117,7 +138,7 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
           return;
         }
         if (message.type === 'loaded') {
-          loadedPacksRef.current.add(message.file);
+          loadedPacksRef.current = new Set([message.file]);
           return;
         }
         if (message.type === 'partial') {
@@ -127,8 +148,16 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
           return;
         }
         if (message.type === 'eou') {
-          if (message.p > EOU_STOP && statusRef.current === 'listening') {
-            stopListeningRef.current();
+          if (statusRef.current !== 'listening') return;
+          if (message.p > EOU_STOP) {
+            if (eouTimerRef.current === null) {
+              eouTimerRef.current = window.setTimeout(() => {
+                eouTimerRef.current = null;
+                stopListeningRef.current();
+              }, EOU_DEBOUNCE_MS);
+            }
+          } else {
+            clearEouTimer();
           }
           return;
         }
@@ -138,6 +167,7 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
           return;
         }
         if (message.type === 'final') {
+          if (ignoreFinalRef.current) return;
           const text = message.text.trim();
           setStatus('idle');
           setProgress(null);
@@ -204,17 +234,20 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
     const pack = packById(language);
     if (loadedPacksRef.current.has(pack.packFile)) return pack;
     const gz = await fetchCached(pack.gzipUrl, pack.approxMb * 1e6, (loaded, total) => {
+      if (statusRef.current !== 'loading') return;
       setProgress({
         loaded,
         total,
         label: `Downloading ${pack.label} voice model…`,
       });
     });
-    setProgress({
-      loaded: 1,
-      total: 1,
-      label: `Loading ${pack.label} voice model…`,
-    });
+    if (statusRef.current === 'loading') {
+      setProgress({
+        loaded: 1,
+        total: 1,
+        label: `Loading ${pack.label} voice model…`,
+      });
+    }
     const buf = await gunzipIfNeeded(gz);
     await new Promise<void>((resolve, reject) => {
       const worker = workerRef.current;
@@ -274,6 +307,7 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
         lang: loaded.asrLang,
         chunks: chunksRef.current.map((chunk) => chunk.slice()),
         finish: false,
+        context: contextRef.current,
       });
     } catch {
       // Keep the fallback language if detection fails.
@@ -304,6 +338,7 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
       lang: pack.asrLang,
       chunks: chunksRef.current.map((chunk) => chunk.slice()),
       finish: true,
+      context: contextRef.current,
     });
   }, [detect, ensurePack, post]);
 
@@ -311,10 +346,11 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
     if (stoppingRef.current) return;
     if (statusRef.current !== 'listening') return;
     stoppingRef.current = true;
+    clearEouTimer();
     setStatus('finishing');
     stopMic();
     void finishWithLid();
-  }, [finishWithLid, stopMic]);
+  }, [clearEouTimer, finishWithLid, stopMic]);
 
   const stopListeningRef = useRef(stopListening);
   stopListeningRef.current = stopListening;
@@ -329,6 +365,9 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
     queryBeforeRef.current = query;
     setStatus('loading');
     stoppingRef.current = false;
+    ignoreFinalRef.current = false;
+    const gen = ++startGenRef.current;
+    clearEouTimer();
     chunksRef.current = [];
     samplesRef.current = 0;
     lidStepRef.current = 0;
@@ -379,20 +418,39 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
       };
 
       const mic = await openMicrophone(onChunk, true);
+      if (startGenRef.current !== gen) {
+        closeMicrophone(mic);
+        setProgress(null);
+        return;
+      }
       micRef.current = mic;
 
       await ensureWorker();
+      if (startGenRef.current !== gen) {
+        setProgress(null);
+        return;
+      }
       const startLang =
         pickerRef.current === 'auto' ? readFallbackLanguage() : pickerRef.current;
       const pack = await ensurePack(startLang);
+      if (startGenRef.current !== gen) {
+        setProgress(null);
+        return;
+      }
       activePackRef.current = pack;
       setProgress(null);
 
-      post({ type: 'start', file: pack.packFile, lang: pack.asrLang });
+      post({
+        type: 'start',
+        file: pack.packFile,
+        lang: pack.asrLang,
+        context: contextRef.current,
+      });
       setStatus('listening');
       statusRef.current = 'listening';
       for (const chunk of pending) onChunk(chunk);
     } catch (err) {
+      if (startGenRef.current !== gen) return;
       stopMic();
       setStatus('idle');
       setProgress(null);
@@ -408,7 +466,23 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
       }
       setError('Voice search could not start. You can still type the dish name.');
     }
-  }, [ensurePack, ensureWorker, fail, maybeLid, post, query, stopMic]);
+  }, [clearEouTimer, ensurePack, ensureWorker, fail, maybeLid, post, query, stopMic]);
+
+  const cancel = useCallback(
+    (restoreQuery: boolean) => {
+      if (statusRef.current === 'idle') return;
+      startGenRef.current += 1;
+      ignoreFinalRef.current = true;
+      stoppingRef.current = false;
+      clearEouTimer();
+      stopMic();
+      setStatus('idle');
+      setProgress(null);
+      setError(null);
+      if (restoreQuery) onQueryChangeRef.current(queryBeforeRef.current);
+    },
+    [clearEouTimer, stopMic],
+  );
 
   const toggle = useCallback(() => {
     if (statusRef.current === 'listening') {
@@ -421,11 +495,12 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
 
   useEffect(() => {
     return () => {
+      clearEouTimer();
       stopMic();
       workerRef.current?.terminate();
       workerRef.current = null;
     };
-  }, [stopMic]);
+  }, [clearEouTimer, stopMic]);
 
   return {
     picker,
@@ -434,5 +509,6 @@ export function useVoiceSearch({ query, onQueryChange, onFinal }: UseVoiceSearch
     error,
     progress,
     toggle,
+    cancel,
   };
 }

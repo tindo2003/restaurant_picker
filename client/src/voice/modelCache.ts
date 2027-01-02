@@ -1,6 +1,6 @@
 import type { VoiceDownloadProgress } from './types';
 
-const CACHE_NAME = 'dishmap-tinyasr-v1';
+const CACHE_NAME = 'dishmap-tinyasr-v2';
 
 export async function gunzipIfNeeded(buf: ArrayBuffer): Promise<ArrayBuffer> {
   const bytes = new Uint8Array(buf);

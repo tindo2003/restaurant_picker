@@ -27,9 +27,16 @@ export interface VoiceDownloadProgress {
 export type WorkerInbound =
   | { type: 'init'; wasm: ArrayBuffer; vad: ArrayBuffer; lid: ArrayBuffer | null }
   | { type: 'model'; file: string; buf: ArrayBuffer }
-  | { type: 'start'; file: string; lang: string }
+  | { type: 'start'; file: string; lang: string; context: string }
   | { type: 'audio'; pcm: Float32Array }
-  | { type: 'replay'; file: string; lang: string; chunks: Float32Array[]; finish: boolean }
+  | {
+      type: 'replay';
+      file: string;
+      lang: string;
+      chunks: Float32Array[];
+      finish: boolean;
+      context: string;
+    }
   | { type: 'stop' }
   | { type: 'detect'; pcm: Float32Array; candidates: string };
 

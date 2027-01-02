@@ -55,18 +55,20 @@ export function SearchBar({
   expansion,
   hasSearched,
 }: SearchBarProps) {
-  const handleFormSubmit = (e: FormEvent) => {
-    e.preventDefault();
-    onSubmit();
-  };
-
   const voice = useVoiceSearch({
     query,
     onQueryChange,
+    context: EXAMPLE_DISHES.join('\n'),
     onFinal: (text) => {
       onSubmit(text);
     },
   });
+
+  const handleFormSubmit = (e: FormEvent) => {
+    e.preventDefault();
+    voice.cancel(false);
+    onSubmit();
+  };
 
   const voiceBusy = voice.status === 'loading' || voice.status === 'finishing';
   const voiceListening = voice.status === 'listening';
@@ -125,9 +127,13 @@ export function SearchBar({
                 type="text"
                 className="zine-input"
                 value={query}
-                onChange={(e) => onQueryChange(e.target.value)}
+                onChange={(e) => {
+                  voice.cancel(false);
+                  onQueryChange(e.target.value);
+                }}
                 placeholder="Dish, cuisine, or craving (e.g. súp cua, spicy noodle soup)"
                 autoComplete="off"
+                aria-label="Dish, cuisine, or craving"
               />
               <select
                 id="voice-lang-select"
@@ -271,6 +277,7 @@ export function SearchBar({
                   type="button"
                   className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
                   onClick={() => {
+                    voice.cancel(false);
                     onQueryChange(dish);
                     onSubmit(dish);
                   }}

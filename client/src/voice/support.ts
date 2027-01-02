@@ -2,6 +2,9 @@ export function voiceSupportIssue(): string | null {
   if (typeof window === 'undefined') {
     return 'Voice search is not supported in this browser.';
   }
+  if (!window.isSecureContext) {
+    return 'Voice search needs HTTPS or localhost.';
+  }
   if (typeof WebAssembly === 'undefined') {
     return 'Voice search needs WebAssembly, which this browser does not support.';
   }

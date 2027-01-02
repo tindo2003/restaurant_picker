@@ -35,6 +35,13 @@ interface TinyasrExports {
   tinyasr_session_push: (s: number, pcm: number, n: number) => number;
   tinyasr_session_finish: (s: number) => number;
   tinyasr_session_free: (s: number) => void;
+  tinyasr_session_set_context: (
+    s: number,
+    title: number,
+    description: number,
+    caption: number,
+    score: number,
+  ) => void;
   tinyasr_file_new: (
     m: number,
     lang: number,
@@ -42,6 +49,13 @@ interface TinyasrExports {
     err: number,
     errLen: number,
   ) => number;
+  tinyasr_file_set_context: (
+    f: number,
+    title: number,
+    description: number,
+    caption: number,
+    score: number,
+  ) => void;
   tinyasr_file_push: (f: number, pcm: number, n: number) => void;
   tinyasr_file_finish: (f: number) => void;
   tinyasr_file_next: (f: number) => number;
@@ -72,6 +86,7 @@ const models = new Map<string, number>();
 let session = 0;
 let activeModel = 0;
 let currentLang = '';
+let currentContext = '';
 let committed: TinyasrWord[] = [];
 let openWords: TinyasrWord[] = [];
 let tailWords: TinyasrWord[] = [];
@@ -167,6 +182,22 @@ function closeSession(): void {
   session = 0;
 }
 
+function applyContext(
+  setContext: (
+    handle: number,
+    title: number,
+    description: number,
+    caption: number,
+    score: number,
+  ) => void,
+  handle: number,
+): void {
+  if (!api || !currentContext) return;
+  const title = allocCString(currentContext);
+  setContext(handle, title[0], 0, 0, 0);
+  freeAlloc(title[0], title[1]);
+}
+
 function startSession(file: string, lang: string): void {
   if (!api) throw new Error('tinyasr is not initialized');
   const model = models.get(file);
@@ -192,6 +223,7 @@ function startSession(file: string, lang: string): void {
   api.tinyasr_dealloc(errPtr, ERR_LEN);
   if (!ptr) throw new Error(err || 'Could not start recognition');
   session = ptr;
+  applyContext(api.tinyasr_session_set_context, session);
 }
 
 function pushAudio(pcm: Float32Array): void {
@@ -230,6 +262,7 @@ function transcribeFile(file: string, lang: string, pcm: Float32Array): string {
   freeAlloc(langBuf[0], langBuf[1]);
   api.tinyasr_dealloc(errPtr, ERR_LEN);
   if (!handle) throw new Error(err || 'Could not start file transcription');
+  applyContext(api.tinyasr_file_set_context, handle);
 
   const words: TinyasrWord[] = [];
   const drain = () => {
@@ -259,12 +292,23 @@ function transcribeFile(file: string, lang: string, pcm: Float32Array): string {
   return cleanTranscript(joinWords(words));
 }
 
+function unloadOtherModels(keep: string): void {
+  if (!api) return;
+  for (const [loadedFile, ptr] of [...models.entries()]) {
+    if (loadedFile === keep) continue;
+    api.tinyasr_free(ptr);
+    models.delete(loadedFile);
+  }
+}
+
 function loadModel(file: string, buf: ArrayBuffer): void {
   if (!api || !vadBytes) throw new Error('tinyasr is not initialized');
   if (models.has(file)) {
+    unloadOtherModels(file);
     post({ type: 'loaded', file });
     return;
   }
+  unloadOtherModels(file);
   const asr = allocBytes(new Uint8Array(buf));
   const vad = allocBytes(vadBytes);
   const errPtr = api.tinyasr_alloc(ERR_LEN);
@@ -287,8 +331,11 @@ async function instantiate(wasm: ArrayBuffer): Promise<TinyasrExports> {
     'memory',
     'tinyasr_alloc',
     'tinyasr_load',
+    'tinyasr_free',
     'tinyasr_session_new',
+    'tinyasr_session_set_context',
     'tinyasr_file_new',
+    'tinyasr_file_set_context',
     'tinylid_detect',
   ];
   for (const name of needed) {
@@ -350,6 +397,7 @@ self.onmessage = (event: MessageEvent<WorkerInbound>) => {
       }
       if (message.type === 'start') {
         recorded.length = 0;
+        currentContext = message.context;
         startSession(message.file, message.lang);
         return;
       }
@@ -359,6 +407,7 @@ self.onmessage = (event: MessageEvent<WorkerInbound>) => {
       }
       if (message.type === 'replay') {
         recorded.length = 0;
+        currentContext = message.context;
         startSession(message.file, message.lang);
         for (const chunk of message.chunks) pushAudio(chunk);
         if (message.finish) {

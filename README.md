@@ -56,7 +56,7 @@ Open `http://127.0.0.1:5173`. By default `USE_MOCK_DATA=true`, so you can immedi
 
 Click the mic in the dish field to dictate a query. Recognition uses [tinyasr](https://github.com/dkaraush/tinyasr) (Apache 2.0) in the browser: the wasm engine, Silero VAD, and one language pack download on first use and are cached locally. Each pack is about **30–38 MB**. Audio stays on the device; nothing is sent to DishMap or a speech API.
 
-Supported browsers need WebAssembly SIMD, AudioWorklet, and microphone access (current Chrome, Edge, Firefox, and Safari). Pick English, Vietnamese, Chinese, Thai, Spanish, Japanese, Korean, or Auto. tinyasr recognizes **one language per recording**, so mixed queries such as “súp cua with quail egg” may transcribe imperfectly.
+Supported browsers need a secure context (HTTPS or localhost), WebAssembly SIMD, AudioWorklet, and microphone access (current Chrome, Edge, Firefox, and Safari). Pick English, Vietnamese, Chinese, Thai, Spanish, Japanese, Korean, or Auto. tinyasr recognizes **one language per recording**. The Vietnamese, Chinese, Japanese, Korean, Thai, and Spanish packs are trained with English code-switching, so a mixed query such as “súp cua with quail egg” usually works better with Vietnamese selected than with English.
 
 To run or test the standalone county menu indexer separately, see [indexer/README.md](./indexer/README.md):
 
