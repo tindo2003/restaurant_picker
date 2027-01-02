@@ -447,6 +447,7 @@ describe('urlState (Issue 11)', () => {
       hasMore: true,
       nextOffset: 10,
       hasSearched: true,
+      activeQuery: 'pho',
     };
 
     it('stops in-flight flags without clearing current results on standard Cancel click', () => {
