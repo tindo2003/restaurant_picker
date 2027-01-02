@@ -118,6 +118,7 @@ export interface DishEvidence {
   sourceLabel: string | null;
   sourceType: VerificationSourceType;
   modifierMatch: boolean;
+  isVegetarian?: boolean;
   verifiedAt: number;
   fromCache: boolean;
 }

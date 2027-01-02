@@ -38,6 +38,7 @@ import {
 } from '../db/cache.js';
 import {
   detectVegetarianContext,
+  matchesQueryModifier,
   queryRequestsVegetarianOrVegan,
 } from '../utils/dietaryContext.js';
 import { circleToBoundingBox, haversineMiles } from '../utils/geo.js';
@@ -984,21 +985,26 @@ function buildLocalEvidence(
 ): DishEvidence {
   const top = sanitizedDishes[0];
   const combinedText = sanitizedDishes
-    .map((d) => `${d.name} ${d.canonicalName} ${d.description ?? ''}`)
+    .map(
+      (d) =>
+        `${d.name} ${d.canonicalName} ${d.nativeName ?? ''} ${d.description ?? ''}`,
+    )
     .join(' ');
-  const normCombined = normalizeText(combinedText);
-  const isVegMatched = r.matchedDishes.some(
-    (d) =>
-      detectVegetarianContext({
-        dishName: d.name,
-        canonicalName: d.canonicalName,
-        nativeName: d.nativeName,
-        category: d.category,
-        description: d.description,
-        dietaryTags: d.dietaryTags,
-        restaurantName: r.name,
-      }).isVegetarian,
-  );
+  const isVegMatched =
+    Boolean(r.isVegetarianRestaurant) ||
+    r.matchedDishes.some(
+      (d) =>
+        detectVegetarianContext({
+          dishName: d.name,
+          canonicalName: d.canonicalName,
+          nativeName: d.nativeName,
+          category: d.category,
+          description: d.description,
+          dietaryTags: d.dietaryTags,
+          restaurantName: r.name,
+          restaurantMostlyVegetarian: r.isVegetarianRestaurant,
+        }).isVegetarian,
+    );
   const modifierMatch = modifiers.some((m) => {
     const nm = normalizeText(m);
     if (
@@ -1015,7 +1021,7 @@ function buildLocalEvidence(
       if (isVegMatched) return true;
       if (!/\bveggies?\b/i.test(nm)) return false;
     }
-    return normCombined.includes(nm);
+    return matchesQueryModifier(combinedText, m);
   });
 
   const cleanedTop = top
@@ -1069,6 +1075,7 @@ function buildLocalEvidence(
     sourceLabel: resolvedSource?.label ?? null,
     sourceType,
     modifierMatch,
+    ...(isVegMatched ? { isVegetarian: true } : {}),
     verifiedAt: Date.now(),
     fromCache: true,
   };

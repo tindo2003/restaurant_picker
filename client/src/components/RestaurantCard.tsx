@@ -345,8 +345,16 @@ export function RestaurantCard({
 
         <p className="place-address">{displayAddress}</p>
 
-        {evidence.modifierMatch && modifiers.length > 0 && (
-          <span className="modifier-chip">Matches {modifiers[0]}</span>
+        {((evidence.modifierMatch && modifiers.length > 0) ||
+          evidence.isVegetarian) && (
+          <div className="card-chips-row">
+            {evidence.modifierMatch && modifiers.length > 0 && (
+              <span className="modifier-chip">Matches {modifiers[0]}</span>
+            )}
+            {evidence.isVegetarian && (
+              <span className="veg-chip">Vegetarian</span>
+            )}
+          </div>
         )}
 
         {proofText && <p className="proof-line">{proofText}</p>}

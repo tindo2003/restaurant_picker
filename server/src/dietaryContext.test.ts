@@ -185,7 +185,7 @@ describe('dietaryContext pure helpers', () => {
     const tofuDeli = detectVegetarianContext({
       dishName: 'Bún Đậu Mắm Tôm',
       description: 'Crispy tofu, pork, and fermented shrimp paste',
-      restaurantName: 'Dong Phuong Tofu',
+      restaurantName: 'Saigon Tofu & Grill',
     });
     expect(tofuDeli.isVegetarian).toBe(false);
   });

@@ -30,8 +30,10 @@ import {
 } from '../db/cache.js';
 import type { HydratableLocalRestaurant } from './localHydrationTypes.js';
 import {
+  countMatchingContentModifiers,
   detectVegetarianContext,
   evaluateDietaryMismatch,
+  KOREAN_TOFU_HOUSE_REGEX,
   parseDietaryTags,
   queryImpliesAnimalProtein,
   queryRequestsVegetarianOrVegan,
@@ -382,6 +384,7 @@ export interface LocalMatchedRestaurant {
   bestVectorScore: number | null;
   matchedDishes: MatchedMenuDish[];
   clusterLabels: Map<string, string>;
+  isVegetarianRestaurant?: boolean;
 }
 
 export interface VectorRankedDish {
@@ -2321,6 +2324,86 @@ export class LocalMenuIndex {
       return null;
     };
 
+    const mostlyVegRestaurantKeys = new Set<string>();
+    const checkedVegRestaurantKeys = new Set<string>();
+    const collectMostlyVegRestaurants = (
+      handles: Array<{ slot: ShardSlot; handle: ShardHandle }>,
+    ) => {
+      const handleByShard = new Map<string, ShardHandle>();
+      for (const { handle } of handles) {
+        handleByShard.set(handle.shardId, handle);
+      }
+      const idsByShard = new Map<
+        string,
+        Array<{ id: number; key: string; name: string }>
+      >();
+      for (const entry of hydrated.values()) {
+        const key = formatPlaceLinkKey(entry.shardId, entry.row.restaurant_id);
+        if (checkedVegRestaurantKeys.has(key)) continue;
+        checkedVegRestaurantKeys.add(key);
+        const list = idsByShard.get(entry.shardId) ?? [];
+        list.push({
+          id: entry.row.restaurant_id,
+          key,
+          name: entry.row.restaurant_name,
+        });
+        idsByShard.set(entry.shardId, list);
+      }
+
+      for (const [shardId, items] of idsByShard.entries()) {
+        const handle = handleByShard.get(shardId);
+        if (!handle || items.length === 0) continue;
+        const nameById = new Map<number, string>();
+        for (const it of items) nameById.set(it.id, it.name);
+        const ids = items.map((it) => it.id);
+        const vegTagExpr = handle.hasDietaryTags
+          ? `LOWER(COALESCE(dietary_tags, '')) LIKE '%vegetarian%' OR LOWER(COALESCE(dietary_tags, '')) LIKE '%vegan%' OR LOWER(COALESCE(dietary_tags, '')) LIKE '%chay%'`
+          : '0';
+        const rows = handle.db
+          .prepare(
+            `SELECT restaurant_id,
+                    COUNT(*) AS total_cnt,
+                    SUM(CASE WHEN (
+                      ${vegTagExpr}
+                      OR LOWER(COALESCE(raw_name, '')) LIKE '%chay%'
+                      OR LOWER(COALESCE(raw_name, '')) LIKE '%vegetarian%'
+                      OR LOWER(COALESCE(raw_name, '')) LIKE '%vegan%'
+                      OR LOWER(COALESCE(raw_name, '')) LIKE '%mock %'
+                      OR LOWER(COALESCE(canonical_name, '')) LIKE '%vegetarian%'
+                      OR LOWER(COALESCE(canonical_name, '')) LIKE '%vegan%'
+                      OR LOWER(COALESCE(category, '')) LIKE '%vegetarian%'
+                      OR LOWER(COALESCE(category, '')) LIKE '%vegan%'
+                      OR LOWER(COALESCE(category, '')) LIKE '%chay%'
+                    ) THEN 1 ELSE 0 END) AS veg_cnt
+             FROM dishes
+             WHERE restaurant_id IN (${ids.map(() => '?').join(',')})
+               AND is_addon = 0
+             GROUP BY restaurant_id`,
+          )
+          .all(...ids) as Array<{
+          restaurant_id: number;
+          total_cnt: number;
+          veg_cnt: number;
+        }>;
+        for (const row of rows) {
+          if (row.total_cnt <= 0) continue;
+          const restName = nameById.get(row.restaurant_id) ?? '';
+          const normName = normalizeText(restName);
+          const ratio = row.veg_cnt / row.total_cnt;
+          const isTofuDeli =
+            /\btofu\b/i.test(normName) && !KOREAN_TOFU_HOUSE_REGEX.test(normName);
+          if (
+            (row.total_cnt >= 4 && ratio >= 0.65) ||
+            (isTofuDeli && row.total_cnt >= 3 && ratio >= 0.35)
+          ) {
+            mostlyVegRestaurantKeys.add(
+              formatPlaceLinkKey(shardId, row.restaurant_id),
+            );
+          }
+        }
+      }
+    };
+
     // Pin all target shard handles across Step 1 (FTS5), Step 2 (await HyDE/Cohere),
     // and Step 3 (vector scan + hydration) so concurrent reloadShard() never closes
     // an in-use DatabaseSync handle mid-query. Acquire inside try/finally so no
@@ -2454,6 +2537,7 @@ export class LocalMenuIndex {
           return earlyNonFood;
         }
       }
+      collectMostlyVegRestaurants(pinned);
     } finally {
       for (const { slot, handle } of pinned) {
         this.releaseHandle(slot, handle);
@@ -2685,6 +2769,7 @@ export class LocalMenuIndex {
     ): Promise<{
       dedupedPool: LocalMatchedRestaurant[];
       dietaryRankByRestKey: Map<string, number>;
+      modifierRankByRestKey: Map<string, number>;
       totalDishesMatched: number;
       stageBMetrics: Parameters<typeof recordStageBMetrics>[0] | null;
     }> => {
@@ -2744,8 +2829,10 @@ export class LocalMenuIndex {
       // Vegetarian-restaurant context & dietary_tags are hashed in so identically named dishes
       // at a real crab restaurant vs a vegetarian restaurant never share a Stage B cache verdict.
       const candidatesWithSig = rrfCandidates.map((item) => {
-        const { row } = item.entry;
+        const { shardId, row } = item.entry;
         const dietaryTags = parseDietaryTags(row.dietary_tags);
+        const restKey = formatPlaceLinkKey(shardId, row.restaurant_id);
+        const restaurantMostlyVegetarian = mostlyVegRestaurantKeys.has(restKey);
         const vegContext = detectVegetarianContext({
           dishName: row.raw_name,
           canonicalName: row.canonical_name,
@@ -2754,11 +2841,13 @@ export class LocalMenuIndex {
           description: row.description,
           dietaryTags,
           restaurantName: row.restaurant_name,
+          restaurantMostlyVegetarian,
         });
         return {
           ...item,
           dietaryTags,
           vegContext,
+          restaurantMostlyVegetarian,
           signatureHash: computeDishSignatureHash({
             rawName: row.raw_name,
             canonicalName: row.canonical_name,
@@ -2773,6 +2862,7 @@ export class LocalMenuIndex {
       });
 
       const signatureCandidates = new Map<string, StageBCandidateInput>();
+      const signatureMostlyVeg = new Map<string, boolean>();
       const admitSignature = (
         item: (typeof candidatesWithSig)[number],
         maxSigs: number,
@@ -2792,6 +2882,10 @@ export class LocalMenuIndex {
           dietaryTags: item.dietaryTags.length > 0 ? item.dietaryTags : null,
           isVegetarianContext: item.vegContext.isVegetarian,
         });
+        signatureMostlyVeg.set(
+          item.signatureHash,
+          item.restaurantMostlyVegetarian,
+        );
         return true;
       };
 
@@ -2831,6 +2925,7 @@ export class LocalMenuIndex {
           description: cand.description,
           dietaryTags: cand.dietaryTags,
           restaurantName: cand.restaurantName,
+          restaurantMostlyVegetarian: signatureMostlyVeg.get(sigHash) ?? false,
         });
         sigEvalMap.set(sigHash, evaluation);
       }
@@ -2843,6 +2938,7 @@ export class LocalMenuIndex {
         signatureHash: string;
         dietaryTags: string[];
         vegContext: VegetarianContextResult;
+        restaurantMostlyVegetarian: boolean;
         entry: HydratedDishEntry;
       }> = [];
       const includedStageADishKeys = new Set<string>();
@@ -3064,6 +3160,7 @@ export class LocalMenuIndex {
       type ClassifiedDishRow = (typeof stageARows)[number] & {
         verdict: 'exact' | 'similar';
         dietaryAlignment: DietaryAlignment;
+        modifierMatchCount: number;
       };
       const classifiedDishes: ClassifiedDishRow[] = [];
       for (const item of stageARows) {
@@ -3076,6 +3173,7 @@ export class LocalMenuIndex {
           description: row.description,
           dietaryTags: item.dietaryTags,
           restaurantName: row.restaurant_name,
+          restaurantMostlyVegetarian: item.restaurantMostlyVegetarian,
         });
         const known = verdictBySig.get(item.signatureHash);
         const canRescueStrictAnd =
@@ -3090,10 +3188,16 @@ export class LocalMenuIndex {
             : 'reject';
         const verdict = applyDietaryGuard(rawVerdict, dietaryEval);
         if (verdict === 'exact' || verdict === 'similar') {
+          const modifierText = `${row.raw_name} ${row.canonical_name} ${row.native_name ?? ''} ${row.description ?? ''} ${row.category ?? ''}`;
+          const modifierMatchCount = countMatchingContentModifiers(
+            modifierText,
+            stageBModifiers,
+          );
           classifiedDishes.push({
             ...item,
             verdict,
             dietaryAlignment: dietaryEval.alignment,
+            modifierMatchCount,
           });
         }
       }
@@ -3132,6 +3236,7 @@ export class LocalMenuIndex {
 
       const restaurantPool: LocalMatchedRestaurant[] = [];
       const dietaryRankByRestKey = new Map<string, number>();
+      const modifierRankByRestKey = new Map<string, number>();
       for (const bucket of buckets.values()) {
         const hasExact = bucket.exactItems.length > 0;
         const winningItems = [
@@ -3140,6 +3245,9 @@ export class LocalMenuIndex {
           const pa = alignmentPriority(a.dietaryAlignment);
           const pb = alignmentPriority(b.dietaryAlignment);
           if (pa !== pb) return pa - pb;
+          if (b.modifierMatchCount !== a.modifierMatchCount) {
+            return b.modifierMatchCount - a.modifierMatchCount;
+          }
           return b.rrf - a.rrf;
         });
         if (winningItems.length === 0) continue;
@@ -3154,6 +3262,8 @@ export class LocalMenuIndex {
         let bestVectorScore: number | null = null;
         let hasVegBoost = false;
         let allVegDemoted = true;
+        let bestModifierCount = 0;
+        let isVegRestaurant = false;
 
         for (const item of winningItems) {
           if (item.dietaryAlignment === 'veg_match_for_veg_query') {
@@ -3161,6 +3271,12 @@ export class LocalMenuIndex {
           }
           if (item.dietaryAlignment !== 'veg_substitute_for_meat_query') {
             allVegDemoted = false;
+          }
+          if (item.modifierMatchCount > bestModifierCount) {
+            bestModifierCount = item.modifierMatchCount;
+          }
+          if (item.vegContext.isVegetarianRestaurant || item.restaurantMostlyVegetarian) {
+            isVegRestaurant = true;
           }
           if (item.rrf > bestRrfScore) bestRrfScore = item.rrf;
           if (
@@ -3228,6 +3344,7 @@ export class LocalMenuIndex {
           restaurantKey,
           hasVegBoost ? -1 : allVegDemoted ? 1 : 0,
         );
+        modifierRankByRestKey.set(restaurantKey, bestModifierCount);
         const cleanedRestName =
           cleanCardText(baseRow.restaurant_name) || baseRow.restaurant_name;
         const cleanedAddress = cleanCardText(baseRow.address);
@@ -3253,12 +3370,14 @@ export class LocalMenuIndex {
           bestVectorScore,
           matchedDishes,
           clusterLabels,
+          ...(isVegRestaurant ? { isVegetarianRestaurant: true } : {}),
         });
       }
 
       // Order `confirmed_menu` restaurants strictly ahead of `similar_dish` restaurants,
-      // boosting vegetarian matches on vegetarian queries and demoting vegetarian substitutes
-      // on non-vegetarian animal-protein queries.
+      // boosting vegetarian matches on vegetarian queries, demoting vegetarian substitutes
+      // on non-vegetarian animal-protein queries, and boosting requested content modifiers
+      // (e.g. "quail egg" / "trứng cút") within each tier.
       restaurantPool.sort((a, b) => {
         if (a.matchTier !== b.matchTier) {
           return a.matchTier === 'confirmed_menu' ? -1 : 1;
@@ -3266,6 +3385,9 @@ export class LocalMenuIndex {
         const dietA = dietaryRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
         const dietB = dietaryRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
         if (dietA !== dietB) return dietA - dietB;
+        const modA = modifierRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
+        const modB = modifierRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
+        if (modA !== modB) return modB - modA;
         const scoreA =
           a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
         const scoreB =
@@ -3283,6 +3405,7 @@ export class LocalMenuIndex {
       return {
         dedupedPool,
         dietaryRankByRestKey,
+        modifierRankByRestKey,
         totalDishesMatched: classifiedDishes.length,
         stageBMetrics,
       };
@@ -3318,6 +3441,7 @@ export class LocalMenuIndex {
         if (fallbackPinned.length > 0) {
           ftsShortCircuited = false;
           earlyNonFood = await runVectorAndHydrationLeg(fallbackPinned);
+          collectMostlyVegRestaurants(fallbackPinned);
         }
       } finally {
         for (const { slot, handle } of fallbackPinned) {
@@ -3428,6 +3552,9 @@ export class LocalMenuIndex {
           const dietA = grouped.dietaryRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
           const dietB = grouped.dietaryRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
           if (dietA !== dietB) return dietA - dietB;
+          const modA = grouped.modifierRankByRestKey.get(a.restaurantKey ?? '') ?? 0;
+          const modB = grouped.modifierRankByRestKey.get(b.restaurantKey ?? '') ?? 0;
+          if (modA !== modB) return modB - modA;
           const scoreA =
             a.bestRrfScore + Math.min(2, a.matchedDishes.length - 1) * 0.002;
           const scoreB =

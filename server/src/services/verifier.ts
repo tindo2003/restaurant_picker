@@ -20,6 +20,7 @@ import type { DishCacheStore } from '../db/cache.js';
 import {
   detectVegetarianContext,
   evaluateDietaryMismatch,
+  matchesQueryModifier,
   queryRequestsVegetarianOrVegan,
 } from '../utils/dietaryContext.js';
 import { normalizeText } from '../utils/text.js';
@@ -57,7 +58,6 @@ function hasModifierInText(
   dishName?: string | null,
 ): boolean {
   if (modifiers.length === 0) return false;
-  const norm = normalizeText(text);
   const vegContext = detectVegetarianContext({
     dishName,
     description: text,
@@ -77,7 +77,7 @@ function hasModifierInText(
       if (vegContext.isVegetarian) return true;
       if (!/\bveggies?\b/i.test(nm)) return false;
     }
-    return norm.includes(nm);
+    return matchesQueryModifier(text, m);
   });
 }
 
@@ -125,6 +125,18 @@ function toVerifiedRestaurant(
   evidence: DishEvidence,
 ): VerifiedRestaurant {
   const cleanEvidence = sanitizeEvidence(evidence);
+  const vegContext = detectVegetarianContext({
+    dishName: cleanEvidence.matchedItemName,
+    description: cleanEvidence.snippet,
+    restaurantName: candidate.name,
+  });
+  const isVeg =
+    Boolean(cleanEvidence.isVegetarian) ||
+    vegContext.isVegetarianRestaurant ||
+    (cleanEvidence.tier !== 'cuisine_only' && vegContext.isVegetarian);
+  const finalEvidence: DishEvidence = isVeg
+    ? { ...cleanEvidence, isVegetarian: true }
+    : cleanEvidence;
   return {
     placeId: candidate.placeId,
     name: cleanCardText(candidate.name) || candidate.name,
@@ -137,7 +149,7 @@ function toVerifiedRestaurant(
     ratingCount: candidate.ratingCount,
     priceLevel:
       candidate.priceLevel ??
-      inferPriceLevelFromPrices([cleanEvidence.price]),
+      inferPriceLevelFromPrices([finalEvidence.price]),
     isOpenNow: candidate.isOpenNow,
     todayHours: candidate.todayHours,
     utcOffsetMinutes: sanitizeUtcOffsetMinutes(candidate.utcOffsetMinutes),
@@ -150,7 +162,7 @@ function toVerifiedRestaurant(
     googleMapsUri: candidate.googleMapsUri,
     cuisineLabel: cleanCardText(candidate.cuisineLabel) || 'Restaurant',
     placesHydrated: true,
-    evidence: cleanEvidence,
+    evidence: finalEvidence,
   };
 }
 

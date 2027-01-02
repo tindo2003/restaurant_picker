@@ -8,6 +8,7 @@ export interface VegetarianContextInput {
   description?: string | null;
   dietaryTags?: string[] | string | null;
   restaurantName?: string | null;
+  restaurantMostlyVegetarian?: boolean;
 }
 
 export interface VegetarianContextResult {
@@ -219,7 +220,15 @@ const OPTIONAL_CHOICE_VEG_LIST_REGEX = new RegExp(
 );
 
 const RESTAURANT_VEG_ASCII_REGEX =
-  /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|plant[\s-]?based|meatless|herbivore|herbivorous|loving\s+hut|bodhi|tofoo)\b/i;
+  /\b(?:vegetarian|vegetarians|vegan|vegans|veggie|plant[\s-]?based|meatless|herbivore|herbivorous|loving\s+hut|bodhi|tofoo|au\s+lac|di\s*lac|merit\s+veg(?:etarian)?|golden\s+bamboo|thien\s+tam|tu\s+tam|an\s+lac)\b/i;
+
+// Vietnamese Buddhist/vegetarian tofu shops & delis (e.g. "Dong Phuong Tofu", "Thanh Son Tofu")
+// — explicitly guarded against Korean soondubu houses ("BCD Tofu House", "SGD Tofu House").
+const VIETNAMESE_VEG_TOFU_RESTAURANT_REGEX =
+  /\b(?:dong\s+phuong|thanh\s+son|thien\s+thanh|hoa\s+binh|tu\s+tam|an\s+lac|au\s+lac|van'?s|binh\s+minh|phuoc\s+loc\s+tho|tuan\s+anh|kim\s+lan|huong\s+lan)\s+tofu\b/i;
+
+export const KOREAN_TOFU_HOUSE_REGEX =
+  /\b(?:tofu\s+house|soondubu|sundubu|soon\s+tofu|sgd\s+tofu|bcd\s+tofu)\b/i;
 
 const DIETARY_TAG_VEG_REGEX =
   /\b(?:vegetarian|vegan|plant[\s-]?based|meatless|meat[\s-]+free|veggie)\b/i;
@@ -882,11 +891,19 @@ export function detectVegetarianContext(
       restHasChay ||
       VIETNAMESE_RESTAURANT_VEG_NFC_REGEX.test(cleanedRest) ||
       CJK_RESTAURANT_VEG_REGEX.test(cleanedRest) ||
-      (normRest && RESTAURANT_VEG_ASCII_REGEX.test(normRest))
+      (normRest &&
+        (RESTAURANT_VEG_ASCII_REGEX.test(normRest) ||
+          (VIETNAMESE_VEG_TOFU_RESTAURANT_REGEX.test(normRest) &&
+            !KOREAN_TOFU_HOUSE_REGEX.test(normRest))))
     ) {
       isVegetarianRestaurant = true;
       reasons.push('vegetarian_restaurant');
     }
+  }
+
+  if (input.restaurantMostlyVegetarian) {
+    isVegetarianRestaurant = true;
+    reasons.push('vegetarian_restaurant_menu');
   }
 
   return {
@@ -952,4 +969,88 @@ export function evaluateDietaryMismatch(
     queryImpliesAnimalProtein: queryAnimalProtein,
     candidateContext,
   };
+}
+
+const MODIFIER_SYNONYM_GROUPS: ReadonlyArray<readonly string[]> = [
+  ['quail egg', 'quail eggs', 'trung cut'],
+  ['century egg', 'thousand year egg', 'preserved egg', 'trung bac thao', 'pi dan'],
+  ['salted egg', 'salted duck egg', 'trung muoi'],
+  ['pork blood', 'blood cake', 'blood cube', 'blood curd', 'huyet'],
+  ['bone marrow', 'marrow', 'tuy'],
+  ['pork belly', 'ba chi', 'ba roi'],
+  ['crab', 'cua'],
+  ['shrimp', 'prawn', 'prawns', 'tom'],
+  ['tofu', 'bean curd', 'dau hu', 'tau hu'],
+  ['crispy', 'crunchy', 'gion'],
+  ['spicy', 'chili', 'sate', 'sa te', 'cay'],
+  ['asparagus', 'mang tay'],
+  ['bamboo shoot', 'bamboo shoots', 'mang'],
+  ['tendon', 'gan'],
+  ['tripe', 'sach'],
+  ['brisket', 'nam'],
+  ['meatball', 'meatballs', 'bo vien'],
+  ['pig feet', 'pork hock', 'pork knuckle', 'gio heo', 'chan gio'],
+];
+
+const HOURS_OR_EXCLUSION_MODIFIER_RE =
+  /^(?:open late|late night|after midnight|without .+|no .+)$/i;
+
+function modifierTermAppearsInNormalized(
+  normText: string,
+  normTerm: string,
+): boolean {
+  if (!normTerm || !normText) return false;
+  if (normTerm.includes(' ')) {
+    return normText.includes(normTerm);
+  }
+  const escaped = normTerm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`\\b${escaped}s?\\b`, 'i').test(normText);
+}
+
+/**
+ * Multilingual content-modifier matcher used consistently across LocalMenuIndex
+ * ranking, Places hydration (`modifierMatch`), and live HTML/review verification.
+ * Handles synonyms such as `"quail egg"` <-> `"trứng cút"` (`"trung cut"`).
+ */
+export function matchesQueryModifier(
+  candidateText: string,
+  modifier: string,
+): boolean {
+  const nm = normalizeText(modifier);
+  if (!nm || HOURS_OR_EXCLUSION_MODIFIER_RE.test(nm)) {
+    return false;
+  }
+  const normText = normalizeText(candidateText);
+  if (!normText) return false;
+  if (modifierTermAppearsInNormalized(normText, nm)) {
+    return true;
+  }
+  const singular = nm.endsWith('s') && nm.length > 3 ? nm.slice(0, -1) : nm;
+  for (const group of MODIFIER_SYNONYM_GROUPS) {
+    if (group.includes(nm) || group.includes(singular)) {
+      if (group.some((syn) => modifierTermAppearsInNormalized(normText, syn))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Counts how many requested non-dietary/non-hours content modifiers (e.g.
+ * `"quail egg"`, `"crispy"`, `"bone marrow"`) are present in candidate text.
+ */
+export function countMatchingContentModifiers(
+  candidateText: string,
+  modifiers: string[],
+): number {
+  if (!modifiers || modifiers.length === 0) return 0;
+  let matches = 0;
+  for (const m of modifiers) {
+    if (queryRequestsVegetarianOrVegan(m)) continue;
+    if (matchesQueryModifier(candidateText, m)) {
+      matches += 1;
+    }
+  }
+  return matches;
 }

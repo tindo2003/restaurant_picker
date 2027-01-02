@@ -1620,6 +1620,13 @@ a:focus-visible {
   color: var(--muted);
 }
 
+.card-chips-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 .modifier-chip {
   display: inline-block;
   align-self: flex-start;
@@ -1627,6 +1634,18 @@ a:focus-visible {
   font-weight: 700;
   border: 1px solid var(--ink);
   background: var(--chalk);
+  padding: 1px 7px;
+}
+
+.veg-chip {
+  display: inline-block;
+  align-self: flex-start;
+  font-size: 0.74rem;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  border: 1px solid #165e3b;
+  background: #eaf7f0;
+  color: #145334;
   padding: 1px 7px;
 }
 

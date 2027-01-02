@@ -122,6 +122,65 @@ export interface HeroHeadingInput {
   hasSearched: boolean;
 }
 
+function normalizeForHeadingCompare(text: string): string {
+  return text
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/đ/g, 'd')
+    .replace(/Đ/g, 'D')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+}
+
+export function formatExpansionHeadingTitle(expansion: DishExpansion): string {
+  const base = (expansion.canonicalName || expansion.rawQuery || '').trim();
+  if (!base) return '';
+  if (expansion.queryType === 'vibe' || expansion.queryType === 'non_food') {
+    return base;
+  }
+
+  const modifiers = (expansion.modifiers ?? [])
+    .map((m) => m.trim())
+    .filter(Boolean);
+  if (modifiers.length === 0) {
+    return base;
+  }
+
+  const normBase = normalizeForHeadingCompare(base);
+  const normRaw = normalizeForHeadingCompare(expansion.rawQuery || '');
+  const parts: string[] = [];
+
+  for (const mod of modifiers) {
+    const normMod = normalizeForHeadingCompare(mod);
+    if (!normMod || normBase.includes(normMod)) continue;
+
+    if (
+      /^(?:with|without|no|open|late|after|extra|less|under)\b/i.test(mod)
+    ) {
+      parts.push(mod);
+      continue;
+    }
+
+    if (
+      normRaw.includes(`with ${normMod}`) ||
+      normRaw.includes(`w ${normMod}`)
+    ) {
+      parts.push(`with ${mod}`);
+      continue;
+    }
+
+    if (/^(?:vegetarian|vegan|chay|gluten-free|halal)$/i.test(mod)) {
+      parts.push(`(${mod})`);
+      continue;
+    }
+
+    parts.push(`with ${mod}`);
+  }
+
+  return parts.length > 0 ? `${base} ${parts.join(' ')}` : base;
+}
+
 export function buildHeroHeading({
   query,
   committedLocation,
@@ -136,7 +195,8 @@ export function buildHeroHeading({
     if (expansion.queryType === 'non_food') {
       return `"${expansion.rawQuery || expansion.canonicalName}" doesn't look like food`;
     }
-    return `${expansion.canonicalName} near ${cityShort}`;
+    const title = formatExpansionHeadingTitle(expansion) || expansion.canonicalName;
+    return `${title} near ${cityShort}`;
   }
   const dishLabel =
     query.trim() ||
