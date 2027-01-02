@@ -53,7 +53,7 @@ function createPinIcon(tier: EvidenceTier, selected: boolean): L.DivIcon {
   const border = selected ? '3px solid #FFD23F' : '2px solid #000000';
   return L.divIcon({
     className: 'dishmap-pin-wrapper',
-    html: `<div class="dishmap-pin-dot" style="width:${metrics.dotSize}px;height:${metrics.dotSize}px;background:${color};border:${border};"></div>`,
+    html: `<span class="dishmap-pin-dot" style="width:${metrics.dotSize}px;height:${metrics.dotSize}px;background:${color};border:${border};"></span>`,
     iconSize: metrics.iconSize,
     iconAnchor: metrics.iconAnchor,
     popupAnchor: metrics.popupAnchor,
@@ -64,7 +64,7 @@ function createUserOriginIcon(): L.DivIcon {
   const metrics = getOriginIconMetrics();
   return L.divIcon({
     className: 'dishmap-origin-wrapper',
-    html: '<div class="dishmap-origin-dot"></div>',
+    html: '<span class="dishmap-origin-dot"></span>',
     iconSize: metrics.iconSize,
     iconAnchor: metrics.iconAnchor,
     popupAnchor: metrics.popupAnchor,
@@ -211,10 +211,13 @@ export function MapView({
     } else {
       originMarkerRef.current = L.marker([centerLat, centerLng], {
         icon: createUserOriginIcon(),
+        title: 'Search center',
+        alt: 'Search center',
         zIndexOffset: 500,
       })
         .bindTooltip('Search center', { direction: 'top' })
         .addTo(map);
+      originMarkerRef.current.getElement()?.setAttribute('aria-label', 'Search center');
     }
 
     sizingControllerRef.current?.setBoundsTarget(target);
@@ -244,10 +247,19 @@ export function MapView({
       }
 
       const isSelected = r.placeId === currentSelected;
+      const matchedLabel = (
+        r.evidence.tier === 'cuisine_only'
+          ? r.cuisineLabel
+          : r.evidence.matchedItemName || r.cuisineLabel
+      ).trim();
+      const markerLabel = matchedLabel ? `${r.name} — ${matchedLabel}` : r.name;
       const marker = L.marker([r.lat, r.lng], {
         icon: createPinIcon(r.evidence.tier, isSelected),
+        title: markerLabel,
+        alt: markerLabel,
         zIndexOffset: getPinZIndexOffset(r.evidence.tier, isSelected),
       }).addTo(map);
+      marker.getElement()?.setAttribute('aria-label', markerLabel);
 
       const primaryDish = r.matchedDishes?.[0];
       const rawDishName = primaryDish?.name || r.evidence.matchedItemName;
@@ -333,6 +345,7 @@ export function MapView({
         <div
           ref={containerRef}
           id="bay-area-map"
+          role="region"
           style={{ width: '100%', height: '100%' }}
           aria-label="Bay Area restaurant radius map"
         />
@@ -341,17 +354,17 @@ export function MapView({
         <span>
           {shortLoc}, {radiusMiles} mi straight-line radius
         </span>
-        <div className="map-legend-inline" aria-label="Map pin legend">
+        <div className="map-legend-inline" role="group" aria-label="Map pin legend">
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#197249' }} />
+            <span className="legend-dot" style={{ background: '#197249' }} aria-hidden="true" />
             On menu
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#FF4D1C' }} />
+            <span className="legend-dot" style={{ background: '#FF4D1C' }} aria-hidden="true" />
             Mentioned
           </span>
           <span className="legend-item">
-            <span className="legend-dot" style={{ background: '#000000' }} />
+            <span className="legend-dot" style={{ background: '#000000' }} aria-hidden="true" />
             Similar
           </span>
         </div>

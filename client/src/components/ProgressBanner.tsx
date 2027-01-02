@@ -133,7 +133,7 @@ export function ProgressBanner({
               onClick={onRefreshVibeIdeas}
               title="Ask for fresh dish suggestions"
             >
-              <RefreshCw size={13} />
+              <RefreshCw size={13} aria-hidden="true" />
               Refresh ideas
             </button>
           </div>
@@ -156,7 +156,7 @@ export function ProgressBanner({
                   className={`zine-chip vibe-dish-chip ${selected ? 'selected' : ''}`}
                   onClick={() => onToggleVibeDish(dish)}
                 >
-                  {selected && <Check size={13} strokeWidth={3} />}
+                  {selected && <Check size={13} strokeWidth={3} aria-hidden="true" />}
                   {dish}
                 </button>
               );
@@ -171,7 +171,7 @@ export function ProgressBanner({
               disabled={vibePicker.selectedDishes.length === 0}
               onClick={onConfirmVibeSelection}
             >
-              <Search size={15} />
+              <Search size={15} aria-hidden="true" />
               {vibePicker.selectedDishes.length === 0
                 ? 'Select at least 1 dish'
                 : vibePicker.selectedDishes.length === 1
@@ -193,14 +193,14 @@ export function ProgressBanner({
 
       {!vibePicker && expansion?.openLateRequested && (
         <div className="late-strip" role="status">
-          <Moon size={15} style={{ flexShrink: 0 }} />
+          <Moon size={15} style={{ flexShrink: 0 }} aria-hidden="true" />
           <span>Prioritizing restaurants open late (closing 10 PM or later).</span>
         </div>
       )}
 
       {widenNotice && (
         <div className="widen-strip" role="status">
-          <Compass size={17} style={{ flexShrink: 0, marginTop: 2 }} />
+          <Compass size={17} style={{ flexShrink: 0, marginTop: 2 }} aria-hidden="true" />
           <span>{formatWidenNoticeText(widenNotice)}</span>
         </div>
       )}
@@ -237,7 +237,14 @@ export function ProgressBanner({
               )}
             </div>
           </div>
-          <div className="progress-track">
+          <div
+            className="progress-track"
+            role="progressbar"
+            aria-valuenow={pct}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-label="Search verification progress"
+          >
             <div className="progress-fill" style={{ width: `${pct}%` }} />
           </div>
         </div>

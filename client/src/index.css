@@ -5,6 +5,9 @@
   --ink: #000000;
   --awning: #ff4d1c;
   --awning-hover: #df3a0d;
+  --awning-btn: #c83208;
+  --awning-btn-hover: #a82805;
+  --btn-disabled-bg: #595959;
   --cab: #ffd23f;
   --mention-band: #ffe7c2;
   --jade: #197249;
@@ -53,7 +56,45 @@ button:focus-visible,
 input:focus-visible,
 select:focus-visible,
 a:focus-visible {
-  outline: 2px solid var(--awning);
+  outline: 2px solid var(--awning-btn);
+  outline-offset: 2px;
+}
+
+[hidden] {
+  display: none !important;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: 0;
+  z-index: 1000;
+  background: var(--ink);
+  color: var(--cab);
+  border: 2px solid var(--cab);
+  padding: 10px 16px;
+  font-size: 0.9rem;
+  font-weight: 800;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  left: 12px;
+  top: 12px;
+  outline: 2px solid var(--awning-btn);
   outline-offset: 2px;
 }
 
@@ -196,17 +237,20 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
   border: none;
   background: transparent;
   color: var(--ink);
-  padding: 5px;
-  margin-left: 4px;
+  padding: 10px;
+  margin-left: 2px;
+  margin-right: -10px;
   cursor: pointer;
   flex-shrink: 0;
 }
 
 .gps-btn:hover {
-  color: var(--awning);
+  color: var(--awning-btn);
 }
 
 .zine-radius {
@@ -231,7 +275,8 @@ a:focus-visible {
 
 .zine-radius input[type='range'] {
   width: 100%;
-  accent-color: var(--awning);
+  min-height: 24px;
+  accent-color: var(--awning-btn);
   cursor: pointer;
   margin: 0;
 }
@@ -255,8 +300,9 @@ a:focus-visible {
   align-items: center;
   justify-content: center;
   gap: 7px;
+  min-height: 44px;
   border: 2px solid var(--ink);
-  background: var(--awning);
+  background: var(--awning-btn);
   color: #ffffff;
   font-size: 0.94rem;
   font-weight: 800;
@@ -266,11 +312,13 @@ a:focus-visible {
 }
 
 .zine-go:hover:not(:disabled) {
-  background: var(--awning-hover);
+  background: var(--awning-btn-hover);
 }
 
 .zine-go:disabled {
-  opacity: 0.65;
+  background: var(--btn-disabled-bg);
+  color: #ffffff;
+  opacity: 1;
   cursor: not-allowed;
 }
 
@@ -365,12 +413,16 @@ a:focus-visible {
 }
 
 .zine-chip {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 34px;
   border: 1.5px solid var(--ink);
   background: var(--chalk);
   color: var(--ink);
   font-size: 0.82rem;
   font-weight: 600;
-  padding: 4px 10px;
+  padding: 5px 11px;
   cursor: pointer;
 }
 
@@ -399,12 +451,13 @@ a:focus-visible {
 }
 
 .zine-select {
+  min-height: 34px;
   border: 1.5px solid var(--ink);
   background: var(--chalk);
   color: var(--ink);
   font-size: 0.82rem;
   font-weight: 600;
-  padding: 4px 9px;
+  padding: 5px 10px;
   cursor: pointer;
 }
 
@@ -446,15 +499,24 @@ a:focus-visible {
   font-family: var(--font-sans);
 }
 
-.leaflet-marker-icon.dishmap-pin-wrapper,
-.leaflet-marker-icon.dishmap-origin-wrapper,
 .dishmap-pin-wrapper,
 .dishmap-origin-wrapper {
-  background: transparent;
-  border: none;
   display: flex;
   align-items: center;
   justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  background: transparent;
+  border: none;
+}
+
+.leaflet-marker-icon.dishmap-pin-wrapper,
+.leaflet-marker-icon.dishmap-origin-wrapper {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
 }
 
 .leaflet-marker-icon.dishmap-pin-wrapper,
@@ -462,7 +524,14 @@ a:focus-visible {
   cursor: pointer;
 }
 
+.dishmap-pin-wrapper:focus-visible .dishmap-pin-dot,
+.dishmap-origin-wrapper:focus-visible .dishmap-origin-dot {
+  outline: 2px solid var(--awning-btn);
+  outline-offset: 3px;
+}
+
 .dishmap-pin-dot {
+  display: block;
   border-radius: 50%;
   box-shadow: 0 2px 0 rgba(0, 0, 0, 0.65);
   pointer-events: none;
@@ -470,6 +539,7 @@ a:focus-visible {
 }
 
 .dishmap-origin-dot {
+  display: block;
   width: 15px;
   height: 15px;
   border-radius: 50%;
@@ -524,6 +594,10 @@ a:focus-visible {
   gap: 14px;
   min-width: 0;
   background: var(--chalk);
+}
+
+.clippings-side:focus:not(:focus-visible) {
+  outline: none;
 }
 
 .filter-bar {
@@ -587,12 +661,13 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  min-height: 36px;
   border: 1.5px solid var(--ink);
   background: var(--chalk);
   color: var(--ink);
   font-size: 0.82rem;
   font-weight: 700;
-  padding: 5px 11px;
+  padding: 6px 12px;
   cursor: pointer;
 }
 
@@ -701,6 +776,7 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 32px;
   border: none;
   background: transparent;
   color: var(--ink);
@@ -710,11 +786,11 @@ a:focus-visible {
   text-decoration-thickness: 1.5px;
   text-underline-offset: 2px;
   cursor: pointer;
-  padding: 2px 0;
+  padding: 4px 2px;
 }
 
 .vibe-text-btn:hover {
-  color: var(--awning);
+  color: var(--awning-btn);
 }
 
 .late-strip {
@@ -866,6 +942,12 @@ a:focus-visible {
   box-shadow: 5px 5px 0 var(--ink);
 }
 
+.clipping:has(.card-select-trigger:focus-visible) {
+  outline: 3px solid var(--awning-btn);
+  outline-offset: 2px;
+  box-shadow: 5px 5px 0 var(--ink);
+}
+
 /* Boldness spent here: Cab Yellow Dish Band ABOVE the restaurant name */
 .dish-band {
   background: var(--cab);
@@ -975,6 +1057,32 @@ a:focus-visible {
   font-weight: 800;
   letter-spacing: -0.015em;
   line-height: 1.25;
+  flex: 1;
+  min-width: 0;
+}
+
+.card-select-trigger {
+  appearance: none;
+  border: none;
+  background: transparent;
+  padding: 0;
+  margin: 0;
+  font: inherit;
+  color: inherit;
+  text-align: left;
+  cursor: pointer;
+  width: 100%;
+}
+
+.card-select-trigger:hover {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
+}
+
+.card-select-trigger:focus-visible {
+  outline: 2px solid var(--awning-btn);
+  outline-offset: 2px;
 }
 
 .dist-badge {
@@ -1118,6 +1226,8 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
+  min-height: 32px;
+  padding: 4px 2px;
   color: var(--ink);
   text-decoration: underline;
   text-decoration-thickness: 1.5px;
@@ -1125,7 +1235,7 @@ a:focus-visible {
 }
 
 .links-set a:hover {
-  color: var(--awning);
+  color: var(--awning-btn);
 }
 
 /* === Sections, Secondary Controls, Empty States === */
@@ -1153,6 +1263,7 @@ a:focus-visible {
 
 .secondary-btn {
   width: 100%;
+  min-height: 44px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -1269,12 +1380,13 @@ a:focus-visible {
   }
   .mobile-tab-btn {
     flex: 1;
+    min-height: 44px;
     border: 2px solid var(--ink);
     background: var(--chalk);
     color: var(--ink);
     font-size: 0.86rem;
     font-weight: 800;
-    padding: 8px;
+    padding: 10px 12px;
     cursor: pointer;
   }
   .mobile-tab-btn.active {
@@ -1495,7 +1607,8 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 4px;
-  padding: 5px 11px;
+  min-height: 36px;
+  padding: 6px 12px;
   font-size: 0.84rem;
   font-weight: 800;
   border: 1.5px solid var(--ink);
@@ -1548,12 +1661,13 @@ a:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 5px;
+  min-height: 32px;
   border: 1.5px solid var(--hairline);
   background: var(--paper-tint);
   color: var(--ink);
   font-size: 0.78rem;
   font-weight: 700;
-  padding: 3px 9px;
+  padding: 4px 10px;
   cursor: pointer;
 }
 
@@ -1623,6 +1737,60 @@ a:focus-visible {
 .matched-dish-item.matched-dish-item--stacked .matched-dish-price {
   font-size: 0.76rem;
   color: var(--muted);
+}
+
+@media (max-width: 768px), (pointer: coarse) {
+  .zine-field {
+    min-height: 44px;
+  }
+  .gps-btn {
+    min-width: 44px;
+    min-height: 44px;
+  }
+  .mobile-tab-btn {
+    min-height: 44px;
+  }
+  .zine-chip {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 12px;
+  }
+  .grounded-dish-chip {
+    min-height: 44px;
+    min-width: 44px;
+    padding: 8px 12px;
+  }
+  .zine-select {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .refresh-live-btn {
+    min-height: 44px;
+    padding: 8px 14px;
+  }
+  .extra-dishes-toggle {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
+  .vibe-text-btn {
+    min-height: 44px;
+    padding: 8px 6px;
+  }
+  .links-set a {
+    min-height: 44px;
+    min-width: 44px;
+    justify-content: center;
+    padding: 8px 6px;
+  }
+  .card-select-trigger {
+    min-height: 44px;
+    display: inline-flex;
+    align-items: center;
+    padding: 6px 0;
+  }
+  .zine-radius input[type='range'] {
+    min-height: 44px;
+  }
 }
 
 /* === Loading Skeleton Clippings === */
@@ -1716,7 +1884,6 @@ a:focus-visible {
   width: 64px;
   height: 14px;
 }
-
 @media (prefers-reduced-motion: reduce) {
   .spin,
   .skeleton-bar,

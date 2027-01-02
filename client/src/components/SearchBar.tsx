@@ -348,7 +348,7 @@ export function SearchBar({
 
             <div className={`zine-field ${locationInvalid ? 'zine-field-invalid' : ''}`}>
               <label className="sr-only" htmlFor="location-input">
-                Location
+                City, ZIP code, or street address
               </label>
               <MapPin size={16} className="zine-field-icon" aria-hidden="true" />
               <input
@@ -471,7 +471,7 @@ export function SearchBar({
             >
               {geocoding ? (
                 <>
-                  <Loader2 size={16} className="spin" />
+                  <Loader2 size={16} className="spin" aria-hidden="true" />
                   Locating…
                 </>
               ) : loading ? (
@@ -513,40 +513,48 @@ export function SearchBar({
           <div className="chip-strip">
             <div className="chip-set" role="group" aria-label="Example dishes and cravings">
               <span className="chip-caption">Try</span>
-              {EXAMPLE_DISHES.map((dish) => (
-                <button
-                  key={dish}
-                  type="button"
-                  disabled={geocoding}
-                  className={`zine-chip ${query.trim().toLowerCase() === dish.toLowerCase() ? 'active' : ''}`}
-                  onClick={() => {
-                    dispatchMobileForm({ type: 'example_chip_selected' });
-                    onQueryChange(dish);
-                    onSubmit(dish);
-                  }}
-                >
-                  {dish}
-                </button>
-              ))}
+              {EXAMPLE_DISHES.map((dish) => {
+                const isActive = query.trim().toLowerCase() === dish.toLowerCase();
+                return (
+                  <button
+                    key={dish}
+                    type="button"
+                    disabled={geocoding}
+                    aria-pressed={isActive}
+                    className={`zine-chip ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      dispatchMobileForm({ type: 'example_chip_selected' });
+                      onQueryChange(dish);
+                      onSubmit(dish);
+                    }}
+                  >
+                    {dish}
+                  </button>
+                );
+              })}
             </div>
 
             <div className="chip-set" role="group" aria-label="Bay Area cities">
               <span className="chip-caption">Bay Area</span>
-              {presets.slice(0, 9).map((preset) => (
-                <button
-                  key={preset.id}
-                  type="button"
-                  className={`zine-chip ${activePresetId === preset.id ? 'active' : ''}`}
-                  onClick={() => {
-                    if (query.trim().length > 0) {
-                      dispatchMobileForm({ type: 'preset_selected' });
-                    }
-                    onSelectPreset(preset);
-                  }}
-                >
-                  {preset.shortLabel}
-                </button>
-              ))}
+              {presets.slice(0, 9).map((preset) => {
+                const isActive = activePresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={isActive}
+                    className={`zine-chip ${isActive ? 'active' : ''}`}
+                    onClick={() => {
+                      if (query.trim().length > 0) {
+                        dispatchMobileForm({ type: 'preset_selected' });
+                      }
+                      onSelectPreset(preset);
+                    }}
+                  >
+                    {preset.shortLabel}
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

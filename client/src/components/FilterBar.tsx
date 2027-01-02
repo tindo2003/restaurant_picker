@@ -12,6 +12,13 @@ import { formatFilterRadiusLabel } from '../utils/radiusSync';
 
 export type { FilterState, SortMode };
 
+const PRICE_TIER_LABELS: Record<'$' | '$$' | '$$$' | '$$$$', string> = {
+  $: 'Budget ($)',
+  $$: 'Moderate ($$)',
+  $$$: 'Upscale ($$$)',
+  $$$$: 'Fine dining ($$$$)',
+};
+
 interface FilterBarProps {
   filters: FilterState;
   onChange: (next: FilterState) => void;
@@ -73,7 +80,7 @@ export function FilterBar({
   return (
     <section className="filter-bar" aria-label="Result filters">
       <div className="filter-top-row">
-        <h2 className="result-summary">
+        <h2 className="result-summary" aria-live="polite" aria-atomic="true">
           {summaryText}
           <span className="result-submeta">
             {formatFilterRadiusLabel(effectiveRadiusMiles, widenNotice)}
@@ -212,6 +219,7 @@ export function FilterBar({
           <button
             key={tier}
             type="button"
+            aria-label={PRICE_TIER_LABELS[tier]}
             aria-pressed={filters.price === tier}
             className={`zine-chip yellow ${filters.price === tier ? 'active' : ''}`}
             onClick={() =>

@@ -269,14 +269,26 @@ export function RestaurantCard({
 
       <div className="clipping-body">
         <div className="place-row">
-          <h4 className="place-title">{cleanedRestaurantName}</h4>
+          <h4 className="place-title">
+            <button
+              type="button"
+              className="card-select-trigger"
+              aria-pressed={selected}
+              onClick={(e) => {
+                e.stopPropagation();
+                onSelect(restaurant.placeId);
+              }}
+            >
+              {cleanedRestaurantName}
+            </button>
+          </h4>
           <span className="dist-badge">{restaurant.distanceMiles.toFixed(1)} mi</span>
         </div>
 
         <div className="place-meta">
           {restaurant.rating !== null && (
             <span className="rating-inline">
-              <Star size={12} fill="#000000" stroke="#000000" />
+              <Star size={12} fill="#000000" stroke="#000000" aria-hidden="true" />
               {restaurant.rating.toFixed(1)} ({restaurant.ratingCount.toLocaleString()})
             </span>
           )}
@@ -331,7 +343,11 @@ export function RestaurantCard({
                 +{extraDishes.length} more matching{' '}
                 {extraDishes.length === 1 ? 'dish' : 'dishes'}
               </span>
-              {showExtraDishes ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+              {showExtraDishes ? (
+                <ChevronUp size={13} aria-hidden="true" />
+              ) : (
+                <ChevronDown size={13} aria-hidden="true" />
+              )}
             </button>
 
             {showExtraDishes && (
@@ -369,6 +385,7 @@ export function RestaurantCard({
                 href={sourceLink.url}
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label={`${sourceLink.label} for ${cleanedRestaurantName} (opens in new tab)`}
                 onClick={(e) => {
                   e.stopPropagation();
                   emitOutboundClick('menu', {
@@ -377,7 +394,7 @@ export function RestaurantCard({
                   });
                 }}
               >
-                <ExternalLink size={12} />
+                <ExternalLink size={12} aria-hidden="true" />
                 {sourceLink.label}
               </a>
             )}
@@ -386,6 +403,7 @@ export function RestaurantCard({
                 href={mapsUrl}
                 target="_blank"
                 rel="noopener noreferrer"
+                aria-label={`Google Maps for ${cleanedRestaurantName} (opens in new tab)`}
                 onClick={(e) => {
                   e.stopPropagation();
                   emitOutboundClick('maps', {
@@ -394,7 +412,7 @@ export function RestaurantCard({
                   });
                 }}
               >
-                <MapPin size={12} />
+                <MapPin size={12} aria-hidden="true" />
                 Maps
               </a>
             )}

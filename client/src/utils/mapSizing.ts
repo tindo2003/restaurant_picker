@@ -1,6 +1,6 @@
 export const MOBILE_BREAKPOINT_PX = 1024;
 export const PIN_TOUCH_TARGET_PX = 44;
-export const ORIGIN_TOUCH_TARGET_PX = 36;
+export const ORIGIN_TOUCH_TARGET_PX = 44;
 export const MAX_MERCATOR_LATITUDE = 85.051129;
 export const MAX_BOUNDS_RADIUS_MILES = 12500;
 
